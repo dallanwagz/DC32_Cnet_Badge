@@ -119,6 +119,9 @@ int volumeBeforeMute = VOL_MAX / 2;
 portMUX_TYPE audioPeakMux = portMUX_INITIALIZER_UNLOCKED;
 uint16_t audioPeak = 0;  // guarded by audioPeakMux
 std::atomic<int> avrcPlayStatus(-1);  // esp_avrc_playback_stat_t, -1 = phone hasn't said
+// Until the phone or a pad sets a volume, the library reports 0 but plays at
+// full volume (its volume control is off), so track whether a volume is set.
+std::atomic<bool> volumeSet(false);
 
 uint16_t vuThresholds[NUMPIXELS];  // peak needed to light 1..NUMPIXELS pixels
 uint8_t vuLevel = 0;
@@ -152,6 +155,10 @@ void audioLevelReader(const uint8_t *data, uint32_t len) {
 
 void playStatusChanged(esp_avrc_playback_stat_t status) {
 	avrcPlayStatus = status;
+}
+
+void remoteVolumeChanged(int) {
+	volumeSet = true;
 }
 
 void connectionStateChanged(esp_a2d_connection_state_t state, void *) {
@@ -194,30 +201,40 @@ uint32_t colorPicker(byte colorPos) {
 // Touch buttons
 // ---------------------------------------------------------------------------
 
+// The volume being played, 0..VOL_MAX
+int currentVolume() {
+	return volumeSet ? a2dp_sink.get_volume() : VOL_MAX;
+}
+
+void setVolume(int volume) {
+	a2dp_sink.set_volume(constrain(volume, 0, VOL_MAX));
+	volumeSet = true;
+}
+
 // If the phone raised the volume while we were muted, we're not muted any more
 void syncMuteState() {
-	if (muted && a2dp_sink.get_volume() != 0) muted = false;
+	if (muted && currentVolume() != 0) muted = false;
 }
 
 void changeVolume(int delta) {
 	syncMuteState();
-	int volume = a2dp_sink.get_volume();
+	int volume = currentVolume();
 	if (muted) {
 		// Changing volume while muted unmutes from the saved level
 		muted = false;
 		volume = volumeBeforeMute;
 	}
-	a2dp_sink.set_volume(constrain(volume + delta, 0, VOL_MAX));
+	setVolume(volume + delta);
 }
 
 void toggleMute() {
 	syncMuteState();
 	if (muted) {
-		a2dp_sink.set_volume(volumeBeforeMute);
+		setVolume(volumeBeforeMute);
 		muted = false;
 	} else {
-		volumeBeforeMute = a2dp_sink.get_volume();
-		a2dp_sink.set_volume(0);
+		volumeBeforeMute = currentVolume();
+		setVolume(0);
 		muted = true;
 	}
 }
@@ -367,7 +384,7 @@ void debug(uint32_t now) {
 	Serial.printf("BT:%s audioState:%d playStatus:%d vol:%d%s tx:%d-%d%s | ",
 		a2dp_sink.is_connected() ? "connected" : "waiting",
 		(int)a2dp_sink.get_audio_state(), avrcPlayStatus.load(),
-		a2dp_sink.get_volume(), muted ? " (muted)" : "",
+		currentVolume(), muted ? " (muted)" : (volumeSet ? "" : " (unset)"),
 		(int)txMin, (int)txMax, txKnown ? "" : "?");
 	for (int id = 0; id < BTN_COUNT; id++) {
 		Serial.printf("%s:%u%s ", buttons[id].name, buttons[id].raw,
@@ -413,6 +430,7 @@ void setup() {
 	a2dp_sink.set_stream_reader(audioLevelReader, true);
 	a2dp_sink.set_avrc_rn_playstatus_callback(playStatusChanged);
 	a2dp_sink.set_on_connection_state_changed(connectionStateChanged);
+	a2dp_sink.set_on_volumechange(remoteVolumeChanged);
 	a2dp_sink.start(BT_DEVICE_NAME);
 }
 
