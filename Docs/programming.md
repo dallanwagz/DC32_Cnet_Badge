@@ -65,4 +65,17 @@ The power switch selects battery power or USB power. USB power will charge the b
 
 From your phone connect to Bluetooth device “FONY BITMAN”. Sound should play through the speakers and the LED strips should react to the music. The touch pads on the top front of the badge should act as music and volume controls.
 
+### LED modes
+
+The two LED sticks show the same 8 pixels (they share one data line). With no phone connected a blue dot sweeps up and down; when the phone is paused the sticks breathe softly in teal; when muted the bottom pixel glows red. While music plays you get one of four modes:
+
+| Mode | Look |
+|---|---|
+| 0 Gradient (default) | green-to-red level bar with a white peak dot that hangs, then drops |
+| 1 Classic | the original look: a solid bar that changes to a random colour every 1.5 s |
+| 2 Rainbow | a rainbow along the sticks; brightness follows the music and it spins faster when it is loud |
+| 3 Comets | each bass beat launches a coloured comet up the sticks |
+
+Hold **Fwd** for about a second to go to the next mode, or **Rwd** for the previous one; the sticks briefly show the mode number in purple, and the badge remembers it after power-off. A quick tap on Fwd/Rwd still skips tracks (on release). Tapping volume or mute briefly shows the volume as a white bar.
+
 ![](./images/prog14.png)
