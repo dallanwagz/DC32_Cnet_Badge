@@ -34,8 +34,20 @@ struct Inputs {
   uint8_t volume;
 };
 
+// C1: runtime-tunable parameters. 255/25/600/20/15/1500 are the defaults.
+struct Config {
+  uint8_t brightness;      // 255 = unchanged output
+  uint8_t fallPxPerS;      // replaces FALL_PX_PER_S
+  uint16_t peakHoldMs;     // replaces PEAK_HOLD_MS
+  uint8_t cometPxPerS;     // replaces COMET_SPEED_PX_PER_S
+  uint8_t beatRatioX10;    // replaces BEAT_RATIO (ratio = beatRatioX10 / 10.0f)
+  uint16_t classicColorMs; // replaces CLASSIC_COLOR_MS
+};
+// {255, 25, 600, 20, 15, 1500}
+Config defaultConfig();
+
 enum Mode { MODE_GRADIENT = 0, MODE_CLASSIC, MODE_RAINBOW, MODE_COMET, MODE_COUNT };
-enum Event { EVENT_VOLUME = 0, EVENT_MUTE, EVENT_MODE };
+enum Event { EVENT_VOLUME = 0, EVENT_MUTE, EVENT_MODE, EVENT_BONDED };
 
 // 0..LEVEL_MAX for a peak (R6)
 uint16_t peakToLevel(uint16_t peak);
@@ -50,6 +62,9 @@ public:
   void nextMode(uint32_t nowMs);
   void prevMode(uint32_t nowMs);
   void notify(Event event, uint32_t nowMs);
+  void setConfig(const Config &c);
+  Config config() const;
+  void setPairing(bool open);
   void render(const Inputs &in, Rgb out[NUM_LEDS]);
 private:
   struct CometState { float pos; Rgb color; bool alive; };
@@ -63,11 +78,15 @@ private:
   void updateClassic(uint32_t dt);
   void updateRainbow(uint32_t dt);
   void updateComet(uint32_t dt, uint16_t bassPeak);
+  void updatePairing(uint32_t dt);
 
   void drawScanner(Rgb out[NUM_LEDS]) const;
   void drawBreathe(Rgb out[NUM_LEDS]) const;
   void drawMuted(Rgb out[NUM_LEDS]) const;
   void drawOverlay(const Inputs &in, Rgb out[NUM_LEDS]) const;
+  void drawBonded(Rgb out[NUM_LEDS]) const;
+  void drawPairing(Rgb out[NUM_LEDS]) const;
+  void applyBrightness(Rgb out[NUM_LEDS]) const;
   void drawGradient(Rgb out[NUM_LEDS]) const;
   void drawClassic(Rgb out[NUM_LEDS]) const;
   void drawRainbow(Rgb out[NUM_LEDS]) const;
@@ -76,6 +95,9 @@ private:
   uint8_t nextRandomByte();
 
   Mode mode_;
+  Config cfg_;
+  bool pairingOpen_;
+  uint32_t pairingPhase_;
   uint32_t rng_;
   uint32_t lastNow_;
   bool hasLast_;

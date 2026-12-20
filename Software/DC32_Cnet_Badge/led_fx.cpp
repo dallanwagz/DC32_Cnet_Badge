@@ -18,7 +18,34 @@ inline Rgb scaleRgb(Rgb c, int f) {
   return o;
 }
 
+// C1: zero is treated as 1 in these four fields, so nothing stalls or
+// divides by zero.
+inline int32_t effFall(const Config &c) {
+  return c.fallPxPerS == 0 ? 1 : (int32_t)c.fallPxPerS;
+}
+inline int32_t effComet(const Config &c) {
+  return c.cometPxPerS == 0 ? 1 : (int32_t)c.cometPxPerS;
+}
+inline float effBeatRatio(const Config &c) {
+  int32_t x = c.beatRatioX10 == 0 ? 1 : (int32_t)c.beatRatioX10;
+  return (float)x / 10.0f;
+}
+inline int32_t effClassicMs(const Config &c) {
+  return c.classicColorMs == 0 ? 1 : (int32_t)c.classicColorMs;
+}
+
 }  // namespace
+
+Config defaultConfig() {
+  Config c;
+  c.brightness = 255;
+  c.fallPxPerS = 25;
+  c.peakHoldMs = 600;
+  c.cometPxPerS = 20;
+  c.beatRatioX10 = 15;
+  c.classicColorMs = 1500;
+  return c;
+}
 
 uint16_t peakToLevel(uint16_t peak) {
   if (peak == 0) return 0;
@@ -56,6 +83,9 @@ Rgb wheel(uint8_t pos) {
 
 Renderer::Renderer(uint32_t seed)
     : mode_(MODE_GRADIENT),
+      cfg_(defaultConfig()),
+      pairingOpen_(false),
+      pairingPhase_(0),
       rng_(seed == 0u ? 1u : seed),
       lastNow_(0),
       hasLast_(false),
@@ -90,6 +120,13 @@ void Renderer::setMode(int mode) {
 }
 
 Mode Renderer::mode() const { return mode_; }
+
+// B5: the struct is stored verbatim; zero-as-1 applies where values are used.
+void Renderer::setConfig(const Config &c) { cfg_ = c; }
+Config Renderer::config() const { return cfg_; }
+
+// C3: pairing is a plain flag, no time involved.
+void Renderer::setPairing(bool open) { pairingOpen_ = open; }
 
 void Renderer::nextMode(uint32_t nowMs) {
   mode_ = (Mode)(((int)mode_ + 1) % MODE_COUNT);
@@ -126,7 +163,7 @@ void Renderer::updateLevel(uint32_t dt, uint16_t peak) {
   if (t >= level_) {
     level_ = (int)t;
   } else {
-    int32_t fall = (int32_t)FALL_PX_PER_S * 256 * (int32_t)dt / 1000;
+    int32_t fall = effFall(cfg_) * 256 * (int32_t)dt / 1000;
     int32_t nl = (int32_t)level_ - fall;
     level_ = (int)(nl < t ? t : nl);
   }
@@ -142,9 +179,12 @@ void Renderer::updatePeakHold(uint32_t dt) {
     return;
   }
   peakHeld_ += dt;
-  if (peakHeld_ >= PEAK_HOLD_MS) {
-    int k = peakHoldK_ - 1 - (int)((peakHeld_ - PEAK_HOLD_MS) / PEAK_FALL_MS);
+  int32_t holdMs = (int32_t)cfg_.peakHoldMs;
+  if (peakHeld_ >= (uint32_t)holdMs) {
+    int k = peakHoldK_ - 1 - (int)((int32_t)(peakHeld_ - (uint32_t)holdMs) / (int32_t)PEAK_FALL_MS);
     if (k < -1) k = -1;
+    // B7: K never rises except when a new top is >= K.
+    if (k > peakK_) k = peakK_;
     peakK_ = k;
   }
 }
@@ -166,10 +206,17 @@ void Renderer::updateClassic(uint32_t dt) {
     return;
   }
   classicTimer_ += dt;
-  if (classicTimer_ >= CLASSIC_COLOR_MS) {
-    classicTimer_ -= CLASSIC_COLOR_MS;
+  int32_t period = effClassicMs(cfg_);
+  if (classicTimer_ >= (uint32_t)period) {
+    // B6: at most one pick per render.
+    classicTimer_ %= (uint32_t)period;
     classicColor_ = wheel(nextRandomByte());
   }
+}
+
+// C4: the PAIRING phase advances on every render (R5).
+void Renderer::updatePairing(uint32_t dt) {
+  pairingPhase_ = (pairingPhase_ + dt) % 1000u;
 }
 
 // A4: advance hueBase after L has been updated.
@@ -189,14 +236,14 @@ void Renderer::updateComet(uint32_t dt, uint16_t bassPeak) {
   sinceBeatMs_ = ns;
 
   bool beat = (bassPeak >= BEAT_MIN) &&
-              ((float)bassPeak > beatAvg_ * BEAT_RATIO) &&
+              ((float)bassPeak > beatAvg_ * effBeatRatio(cfg_)) &&
               (!hasBeat_ || sinceBeatMs_ >= BEAT_GAP_MS);
 
   float a = (float)dt / (float)BEAT_AVG_MS;
   if (a > 1.0f) a = 1.0f;
   beatAvg_ += ((float)bassPeak - beatAvg_) * a;
 
-  float adv = (float)(COMET_SPEED_PX_PER_S * (int32_t)dt) / 1000.0f;
+  float adv = (float)(effComet(cfg_) * (int32_t)dt) / 1000.0f;
   for (int i = 0; i < MAX_COMETS; ++i) {
     if (!comets_[i].alive) continue;
     comets_[i].pos += adv;
@@ -249,6 +296,35 @@ void Renderer::drawMuted(Rgb out[NUM_LEDS]) const {
   fillOff(out);
   Rgb c = { 40, 0, 0 };
   out[0] = c;
+}
+
+// C4 step 0a: the bonded overlay.
+void Renderer::drawBonded(Rgb out[NUM_LEDS]) const {
+  Rgb c = { 0, 120, 0 };
+  for (int i = 0; i < NUM_LEDS; ++i) out[i] = c;
+}
+
+// C4 step 0b: the pairing picture.
+void Renderer::drawPairing(Rgb out[NUM_LEDS]) const {
+  int32_t phase = (int32_t)pairingPhase_;
+  int32_t d = phase <= 500 ? phase : 1000 - phase;
+  int32_t k = 10 + (d * 110 + 250) / 500;
+  if (k < 0) k = 0;
+  if (k > 255) k = 255;
+  Rgb c = { 0, 0, (uint8_t)k };
+  for (int i = 0; i < NUM_LEDS; ++i) out[i] = c;
+}
+
+// C2: brightness is applied to the finished frame.
+void Renderer::applyBrightness(Rgb out[NUM_LEDS]) const {
+  int32_t b = (int32_t)cfg_.brightness;
+  if (b == 255) return;
+  if (b < 0) b = 0;
+  for (int i = 0; i < NUM_LEDS; ++i) {
+    out[i].r = (uint8_t)((int32_t)out[i].r * b / 255);
+    out[i].g = (uint8_t)((int32_t)out[i].g * b / 255);
+    out[i].b = (uint8_t)((int32_t)out[i].b * b / 255);
+  }
 }
 
 void Renderer::drawOverlay(const Inputs &in, Rgb out[NUM_LEDS]) const {
@@ -357,34 +433,35 @@ void Renderer::render(const Inputs &in, Rgb out[NUM_LEDS]) {
   updateClassic(dt);
   updateRainbow(dt);
   updateComet(dt, in.bassPeak);
+  updatePairing(dt);
 
-  // A12: once an expired overlay has been observed, clear it.
+  // A12/B9: once an expired overlay has been observed, clear it.
   if (hasOverlay_ && (uint32_t)(in.nowMs - overlayStart_) >= OVERLAY_MS) {
     hasOverlay_ = false;
   }
 
-  if (!in.connected) {
+  const bool overlay = overlayActive(in.nowMs);
+  if (overlay && overlayEvent_ == EVENT_BONDED) {
+    drawBonded(out);
+  } else if (pairingOpen_) {
+    drawPairing(out);
+  } else if (!in.connected) {
     drawScanner(out);
-    return;
-  }
-  if (overlayActive(in.nowMs)) {
+  } else if (overlay) {
     drawOverlay(in, out);
-    return;
-  }
-  if (in.muted) {
+  } else if (in.muted) {
     drawMuted(out);
-    return;
-  }
-  if (!in.playing) {
+  } else if (!in.playing) {
     drawBreathe(out);
-    return;
+  } else {
+    switch (mode_) {
+      case MODE_GRADIENT: drawGradient(out); break;
+      case MODE_CLASSIC: drawClassic(out); break;
+      case MODE_RAINBOW: drawRainbow(out); break;
+      default: drawComet(out); break;
+    }
   }
-  switch (mode_) {
-    case MODE_GRADIENT: drawGradient(out); break;
-    case MODE_CLASSIC: drawClassic(out); break;
-    case MODE_RAINBOW: drawRainbow(out); break;
-    default: drawComet(out); break;
-  }
+  applyBrightness(out);
 }
 
 }  // namespace ledfx
