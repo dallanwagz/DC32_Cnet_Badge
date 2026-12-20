@@ -1,1 +1,22 @@
-Private/
+# Build output (Visual Micro / Microchip Studio / Arduino)
+Software/**/Debug/
+Software/**/Release/
+Software/**/build/
+*.elf
+*.map
+*.o
+*.d
+
+# IDE and per-user state
+.vs/
+__vm/
+*.atsuo
+.vscode/
+.DS_Store
+
+# KiCad backups and caches
+*.bak
+*-backups/
+fp-info-cache
+\#auto_saved_files#
+_autosave-*
