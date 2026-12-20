@@ -331,7 +331,6 @@ void scanTouchButtons(uint32_t now) {
 // LEDs
 // ---------------------------------------------------------------------------
 
-// is there a way to alter the LED bars behavior based on the volume - challenge anyone?
 void updateLeds(uint32_t now) {
 	portENTER_CRITICAL(&audioPeakMux);
 	uint16_t peak = audioPeak;
