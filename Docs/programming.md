@@ -17,7 +17,7 @@ a.	https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
 ![](./images/prog3.png)
 
-6)	Install the ESP32-A2DP Bluetooth library from the pschatzmann folder via Sketch->Include Library->Add ZIP Library.
+6)	Install the ESP32-A2DP Bluetooth library version 1.7.4 via Sketch->Include Library->Add ZIP Library. Download the zip from https://github.com/pschatzmann/ESP32-A2DP/archive/refs/tags/v1.7.4.zip. Version 1.8 and later changed the I2S API and will not compile with this sketch.
 
 ![](./images/prog4.png)
 
@@ -53,7 +53,7 @@ a.	https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
 ![](./images/prog12b.png)
 
-14)	If you want to see the debug messages click “Tools > Serial Monitor” and set the Serial Monitor speed to “921600”.
+14)	If you want to see the debug messages click “Tools > Serial Monitor” and set the Serial Monitor speed to “921600”. Twice a second it prints the Bluetooth state, volume and the raw reading of each touch pad (a `*` marks a pad that counts as pressed). Readings drop when you touch a pad; if a pad misfires or never triggers, adjust `TOUCH_THRESHOLD` near the top of the sketch. Set `DEBUG_SERIAL` to 0 to turn the messages off.
 
 ![](./images/prog13.png)
 
