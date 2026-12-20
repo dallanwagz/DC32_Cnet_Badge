@@ -152,24 +152,54 @@ def selftest():
 
 PAIR_HINT = ("The badge refused to pair. Hold Play on the badge for 3 seconds (the lights pulse blue), "
              "then run the command again within a minute.")
+STALE_HINT = ("This computer still remembers an old pairing that the badge has forgotten (after `forget`, "
+              "or a badge reflash). Remove it on this computer: on a Mac, open System Settings > Bluetooth, "
+              "find FONY BITMAN and choose Forget This Device. Then hold Play on the badge for 3 seconds "
+              "and run the command again.")
 
 
-async def find_badge(timeout, name):
+async def find_badge(timeout, name, first=False):
+    """Badges heard within `timeout` seconds, strongest first. With first=True, stop at the first one heard:
+    the badge advertises only every 500 ms (to leave the radio to audio), so a scan can take a few seconds."""
     from bleak import BleakScanner
-    found = await BleakScanner.discover(timeout=timeout, service_uuids=[SERVICE], return_adv=True)
-    badges = [(d, a) for d, a in found.values() if SERVICE in [u.lower() for u in a.service_uuids]]
-    if name:
-        badges = [(d, a) for d, a in badges if (d.name or "").lower() == name.lower() or d.address == name]
-    return sorted(badges, key=lambda da: -da[1].rssi)
+    badges = {}
+    heard = asyncio.Event()
+
+    def seen(d, a):
+        if SERVICE not in [u.lower() for u in a.service_uuids]:
+            return
+        if name and (d.name or "").lower() != name.lower() and d.address != name:
+            return
+        badges[d.address] = (d, a)
+        heard.set()
+
+    async with BleakScanner(detection_callback=seen, service_uuids=[SERVICE]):
+        if first:
+            try:
+                await asyncio.wait_for(heard.wait(), timeout)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(timeout)
+    return sorted(badges.values(), key=lambda da: -da[1].rssi)
 
 
 async def connect(args):
     from bleak import BleakClient
-    badges = await find_badge(args.timeout, args.name)
+    badges = await find_badge(args.timeout, args.name, first=True)
     if not badges:
         raise SystemExit("No badge found. Is it on and in range? (Try `scan`, or a longer --timeout.)")
     client = BleakClient(badges[0][0])
-    await client.connect()
+    try:
+        await client.connect()
+    except Exception as e:  # CoreBluetooth error 14: the badge no longer has the key this computer holds
+        try:  # drop the half-open link, or macOS hides the badge from the next scan for a few seconds
+            await client.disconnect()
+        except Exception:
+            pass
+        if "Code=14" in str(e) or "removed pairing" in str(e):
+            raise SystemExit(f"{STALE_HINT}\n({type(e).__name__}: {e})")
+        raise
     return client
 
 
@@ -241,7 +271,9 @@ async def run(args):
                 return 1
             await read_settings(client)  # pairs first if needed
             await client.write_gatt_char(COMMAND, bytes([1 if args.cmd == "reset" else 2]), response=True)
-            print("Done.")
+            print("Done." if args.cmd == "reset" else
+                  "Done. To pair this computer again, first remove the badge from its Bluetooth settings "
+                  "(on a Mac: System Settings > Bluetooth > FONY BITMAN > Forget This Device).")
             if args.cmd == "reset":
                 await asyncio.sleep(0.4)
                 show_settings(await read_settings(client))
@@ -256,7 +288,7 @@ def main():
     p.add_argument("cmd", choices=["status", "get", "set", "mode", "pads", "reset", "forget", "scan", "selftest"])
     p.add_argument("values", nargs="*", help="for set: name=value ...; for mode: a mode name or number")
     p.add_argument("--name", help="badge name or address, when several are in range")
-    p.add_argument("--timeout", type=float, default=4.0, help="seconds to scan (default 4)")
+    p.add_argument("--timeout", type=float, default=10.0, help="most seconds to look for the badge (default 10)")
     p.add_argument("--yes", action="store_true", help="do not ask before reset/forget")
     args = p.parse_args()
     if args.cmd == "selftest":
