@@ -57,6 +57,14 @@ class PairingRefusedException extends BadgeLinkException {
   String toString() => 'PairingRefusedException: $message';
 }
 
+/// Bluetooth on the phone is off, not allowed for this app, or missing.
+class BluetoothNotReadyException extends BadgeLinkException {
+  const BluetoothNotReadyException(super.message);
+
+  @override
+  String toString() => message;
+}
+
 /// The key fragments of a platform error text that mean "pairing refused".
 const List<String> pairingErrorKeywords = <String>[
   'auth',
@@ -159,9 +167,30 @@ class ReactiveBleBadgeLink implements BadgeLink {
       _characteristic(_commandUuid, _id);
 
   @override
-  Stream<List<FoundBadge>> scan() {
+  Stream<List<FoundBadge>> scan() async* {
     final found = <String, FoundBadge>{};
-    return _ble
+    // A scan started before Bluetooth is ready (on iOS, while the permission
+    // prompt is still up) never reports anything, so wait for ready first.
+    // Off or not allowed is reported, and the wait goes on: the scan starts
+    // as soon as the person fixes it.
+    BleStatus? reported;
+    await for (final status in _ble.statusStream) {
+      if (status == BleStatus.ready) break;
+      final problem = switch (status) {
+        BleStatus.poweredOff => 'Bluetooth is off. Turn it on to find your badge.',
+        BleStatus.unauthorized =>
+          'This app is not allowed to use Bluetooth. Allow it in Settings.',
+        BleStatus.unsupported => 'This phone does not support Bluetooth LE.',
+        BleStatus.locationServicesDisabled =>
+          'Location services are off; Android needs them to scan.',
+        _ => null,
+      };
+      if (problem != null && status != reported) {
+        reported = status;
+        yield* Stream<List<FoundBadge>>.error(BluetoothNotReadyException(problem));
+      }
+    }
+    yield* _ble
         .scanForDevices(withServices: <Uuid>[_serviceUuid])
         .map((device) {
       found[device.id] = FoundBadge(
