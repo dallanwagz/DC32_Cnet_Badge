@@ -15,8 +15,8 @@ snapshot of it. If the Paper MCP tools are available, read exact values from the
 ## Direction
 
 A hi-fi cassette deck front panel. The badge is a Walkman parody, so the app is a black instrument panel
-with one orange accent. The only other colour on screen is the LED colours themselves. The 8-pixel LED
-meter is the hero of every screen.
+with one orange accent. The only other colours on screen are the badge's own: its picture and its LEDs. The badge
+itself, with its LEDs live, is the hero.
 
 The bar to clear: this is the app for a $150 RGB Bluetooth speaker. Controls respond on the same frame as
 the finger, nothing blocks on the radio, and every state (searching, pairing, reconnecting, updating,
@@ -60,11 +60,14 @@ Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `F
 
 ## Components
 
-- **LED meter.** Two mirrored vertical sticks of 8 rounded pixels (26 px, radius 8, gap 7) on a `surface`
-  capsule. Lit pixels glow (blur 18, the pixel colour at 60%). Unlit pixels are `surface2`. Pixel 0 of the
-  hardware is at the top; a bar grows upward. The meter animates at 60 fps from a Dart preview of the
-  selected mode, and from the badge's own frames when the firmware provides them.
-- **LED strip.** The same 8 pixels laid out horizontally, used in Studio as the palette preview.
+- **Badge illustration.** The real badge, drawn in code (`lib/ui/badge_illustration.dart`) from board positions in
+  millimetres; 230 : 140, full width on Live. Board `#23683B`, pad band `#1D5731`, speakers `#111214`, silver print
+  `#C9CCD1`, cassette `#D7B539`. Both sticks show the same 8 pixels: pixel 0 at the top, a bar grows upward, lit ones glow,
+  unlit ones are `surface2`. They animate at 60 fps from a Dart preview of the selected mode, and from the badge's own
+  frames when the firmware provides them. The reels turn while music plays. Pads: touched is `text`, the one to use
+  next is `accent` with a ring. A compact version without fine lines is used where it is small. Mock-ups:
+  `05-live-badge-hero.jpg`, `05-badge-illustration.jpg`; rules: SPEC-APP BI1..BI9.
+- **LED strip.** The same 8 pixels laid out horizontally, used in Studio and the palette editor as the preview.
 - **Mode card.** 112 × 92, radius 18, a 4-dot mini preview and the name. Selected: `accent` fill, black
   text. They sit in a horizontally scrolling rail that bleeds off the right edge.
 - **Fill slider.** Control-centre style: 64 high, radius 20, the fill is the value. Label left, mono
@@ -81,8 +84,8 @@ Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `F
 - **Update card.** `accent` fill, black text, black button. The only large area of accent in the app,
   shown only when an update is available.
 - **Sound prompt.** Compact `surface` card, radius 20, between the hero and the mode rail while no phone is connected for
-  music: item title, one `muted` sentence, and on Android a 44 high primary button. The meter shrinks to 168 high (140 below
-  360 pt width) to make room, so nothing of it is below the fold. The first run has a full screen with the same steps, numbered (mono
+  music: item title, one `muted` sentence, and on Android a 44 high primary button. The badge shrinks to 256 wide (230 below
+  360 pt width, less with large text) to make room, so nothing of it is below the fold. The first run has a full screen with the same steps, numbered (mono
   numbers in `muted`), as step 2 (SPEC-APP AC1..AC8).
 - **Tab bar.** Live, Studio, Device. Active is `accent`; 1 px `line` on top.
 - **Link chip.** Top right of Live: dot plus `Connected`, `Reconnecting…` or `Offline`.
@@ -95,7 +98,7 @@ Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `F
 - **Haptics.** Selection click on mode and palette change, light impact at slider ends and on switches,
   success and error notifications for pairing and updates.
 - **Motion.** 150–250 ms, ease-out, for selection and screen changes. The mode card selection and the hero
-  title change together. Respect the OS reduce-motion setting (the meter still shows, without glow pulse).
+  title change together. Respect the OS reduce-motion setting (the LEDs still show, without glow; reels and pulses stand still).
 - **Connection.** Remember the last badge and reconnect on launch without showing Connect. While
   reconnecting, keep the last screen, dim the controls and show `Reconnecting…` in the link chip. Connect
   is shown for first run, after Forget, or when reconnection fails for a while.
@@ -109,7 +112,7 @@ Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `F
 Items marked (fw) need firmware that is being added in parallel; the UI must hide or disable them when
 the connected badge does not report support, never show a dead control.
 
-- **Live:** live LED meter, current mode name and one-line description, mode rail, brightness, volume
+- **Live:** the badge with its live LEDs, current mode name, mode rail, brightness, volume
   and mute (fw: set from the app), now-playing title and artist with play/pause/skip (fw).
 - **Studio / Music:** palette choice and custom colours (fw), fall speed, peak hold, comet speed, beat
   sensitivity, beat flash (fw). Presets saved in the app.

@@ -10,7 +10,7 @@ import 'package:fony_bitman/screens/connect_screen.dart';
 import 'package:fony_bitman/screens/home_shell.dart';
 import 'package:fony_bitman/screens/sound_screen.dart';
 import 'package:fony_bitman/ui/components.dart';
-import 'package:fony_bitman/ui/led_views.dart';
+import 'package:fony_bitman/ui/badge_illustration.dart';
 
 import 'support.dart';
 
@@ -91,7 +91,7 @@ void main() {
             final fold = tester.getTopLeft(find.byType(AppTabBar)).dy;
             final prompt = tester.getRect(_prompt);
             final modes = tester.getRect(find.byKey(const Key('mode-card-0')));
-            expect(prompt.top, greaterThan(tester.getBottomLeft(find.byType(LedMeter)).dy));
+            expect(prompt.top, greaterThan(tester.getBottomLeft(find.byType(BadgeIllustration)).dy));
             expect(prompt.bottom, lessThanOrEqualTo(fold));
             expect(modes.top, greaterThan(prompt.bottom));
             if (size.width == 390 && scale == 1) {

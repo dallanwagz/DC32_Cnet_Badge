@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../app/badge_controller.dart';
 import '../app/pad_calibration.dart';
 import '../protocol.dart';
+import '../ui/badge_illustration.dart';
 import '../ui/catalog.dart';
 import '../ui/components.dart';
 import '../ui/sliders.dart';
@@ -117,6 +118,13 @@ class _PadsPageState extends State<PadsPage> {
         builder: (context, _) => _pad == null ? _overview(context) : _guide(context, _pad!, _calibration!),
       );
 
+  /// The pads where they are on the badge, lit while touched (BI6). The bars say the same to screen readers.
+  Widget _badge({int? highlight}) => BadgeIllustration(
+        touched: _pads?.pressed ?? const <bool>[],
+        highlight: highlight,
+        semanticLabel: 'Your badge. The pads from left to right: ${padLabels.join(', ')}.',
+      );
+
   Widget _guide(BuildContext context, int pad, PadCalibration cal) {
     final name = padLabels[pad];
     final (title, body) = _noTouch
@@ -138,11 +146,13 @@ class _PadsPageState extends State<PadsPage> {
       title: title,
       intro: body,
       children: <Widget>[
-        const SizedBox(height: 32),
+        const SizedBox(height: 20),
+        _badge(highlight: failed || cal.step == CalibrationStep.done ? null : pad),
+        const SizedBox(height: 24),
         Eyebrow('Pad ${pad + 1} of $padCount', color: AppColors.accent, header: false),
         const SizedBox(height: 14),
         PadBar(index: pad, reading: _pads, threshold: _c.settings.touchThreshold[pad]),
-        const SizedBox(height: 40),
+        const SizedBox(height: 24),
         if (failed)
           PrimaryButton(key: const Key('calibrate-retry'), label: 'Try again', onTap: () => _calibrate(pad)),
         QuietButton(
@@ -168,7 +178,9 @@ class _PadsPageState extends State<PadsPage> {
         LinkGate(
           controller: _c,
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
-            const SizedBox(height: 24),
+            const SizedBox(height: 20),
+            _badge(),
+            const SizedBox(height: 20),
             PrimaryButton(key: const Key('calibrate-button'), label: 'Calibrate', onTap: () => _calibrate(0)),
             const SizedBox(height: 12),
             for (var i = 0; i < padCount; i++) ...<Widget>[
