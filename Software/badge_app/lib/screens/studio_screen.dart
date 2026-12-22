@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../app/badge_controller.dart';
+import '../app/palettes.dart';
 import '../app/presets.dart';
 import '../protocol.dart';
 import '../ui/catalog.dart';
@@ -10,7 +11,9 @@ import '../ui/led_preview.dart';
 import '../ui/led_views.dart';
 import '../ui/sliders.dart';
 import '../ui/tokens.dart';
+import 'device_screen.dart' show openPage;
 import 'home_shell.dart';
+import 'palette_screen.dart';
 
 /// Tuning: how the lights react to music, what they do without it, and saved looks.
 class StudioScreen extends StatefulWidget {
@@ -100,6 +103,7 @@ class _StudioScreenState extends State<StudioScreen> {
         LinkGate(
           controller: _c,
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
+            if (_c.player.hasPalette) ..._paletteRail(s),
             if (_idle) ..._idleControls(s) else ..._musicControls(s),
             _presets(s),
           ]),
@@ -108,23 +112,60 @@ class _StudioScreenState extends State<StudioScreen> {
     );
   }
 
+  // ---------------------------------------------------------------------------
+  // The palette (SPEC-V3 A33): it colors the music modes and the idle animations
+  // ---------------------------------------------------------------------------
+
+  List<Widget> _paletteRail(BadgeSettings s) {
+    final inUse = presetOf(s.activePalette), own = _c.ownPalette;
+    return <Widget>[
+      Padding(
+        padding: const EdgeInsets.fromLTRB(kSide, 14, 12, 0),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Row(children: <Widget>[
+            const Expanded(child: Eyebrow('Palette')),
+            if (inUse == null) QuietButton(key: const Key('palette-edit'), label: 'Edit', onTap: _editPalette),
+          ]),
+        ),
+      ),
+      SingleChildScrollView(
+        key: const Key('palette-rail'),
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: kSide),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, spacing: 14, children: <Widget>[
+          for (final p in palettePresets)
+            PaletteSwatch(
+              key: Key('palette-${p.name}'),
+              name: p.name,
+              colors: p.stops.isEmpty ? originalColors : paletteColors(p.stops),
+              selected: p == inUse,
+              onTap: () => _c.choosePalette(p.stops),
+            ),
+          if (own.isEmpty)
+            AddSwatch(
+              key: const Key('palette-own'),
+              label: 'Make your own palette',
+              name: 'Yours',
+              onTap: _editPalette,
+            )
+          else
+            PaletteSwatch(
+              key: const Key('palette-own'),
+              name: 'Yours',
+              colors: paletteColors(own),
+              selected: inUse == null,
+              onTap: () => _c.choosePalette(own),
+            ),
+        ]),
+      ),
+    ];
+  }
+
+  void _editPalette() => openPage<void>(
+      context, PalettePage(controller: _c, kind: _idle ? PreviewKind.idle : PreviewKind.music));
+
   List<Widget> _musicControls(BadgeSettings s) => <Widget>[
-        if (_c.extras.palettes case final palettes?) ...<Widget>[
-          const Padding(padding: EdgeInsets.fromLTRB(kSide, 28, kSide, 12), child: Eyebrow('Palette')),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: kSide),
-            child: Row(spacing: 14, children: <Widget>[
-              for (final (i, p) in palettes.palettes.indexed)
-                PaletteSwatch(
-                  name: p.name,
-                  colors: p.colors,
-                  selected: palettes.selected == i,
-                  onTap: () => palettes.select(i),
-                ),
-            ]),
-          ),
-        ],
         Padding(
           padding: const EdgeInsets.fromLTRB(kSide, 26, kSide, 0),
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
@@ -138,12 +179,20 @@ class _StudioScreenState extends State<StudioScreen> {
                 (s, v) => s.cometPxPerS = v),
             _slider('beat-sensitivity-slider', 'Beat sensitivity', SettingsLimits.beatRatioX10, s.beatRatioX10,
                 beatWord, (s, v) => s.beatRatioX10 = v,
-                description: 'What counts as a beat for Comets'),
+                description: _c.player.hasBeatFlash
+                    ? 'What counts as a beat for Comets and Beat flash'
+                    : 'What counts as a beat for Comets'),
             _slider('classic-period-slider', 'New color every', SettingsLimits.classicColor100ms,
                 s.classicColor100ms, (v) => seconds(v / 10), (s, v) => s.classicColor100ms = v,
-                description: 'For the Classic mode', divider: _c.extras.studioSwitches.isNotEmpty),
-            for (final sw in _c.extras.studioSwitches)
-              SwitchRow(label: sw.label, description: sw.description, on: sw.on, onChanged: sw.onChanged),
+                description: 'For the Classic mode', divider: _c.player.hasBeatFlash),
+            if (_c.player.hasBeatFlash)
+              SwitchRow(
+                key: const Key('beat-flash-switch'),
+                label: 'Beat flash',
+                description: 'The top light pops white on the beat. Comets and Bass pulse already show it.',
+                on: s.beatFlash,
+                onChanged: (on) => _c.edit((s) => s.beatFlash = on),
+              ),
           ]),
         ),
       ];
@@ -181,7 +230,8 @@ class _StudioScreenState extends State<StudioScreen> {
     final cycle = i == idleCycleAll;
     final selected = s.idleAnim == i;
     // Full brightness and normal speed, so every card can be told apart whatever the sliders say.
-    _idlePreviews[i].settings = BadgeSettings(idleAnim: cycle ? (_c.status?.idleAnim ?? 0) : i);
+    _idlePreviews[i].settings = BadgeSettings(
+        idleAnim: cycle ? (_c.status?.idleAnim ?? 0) : i, paletteStops: s.paletteStops, palette: s.palette);
     return SelectCard(
       key: Key(cycle ? 'idle-mode-card-cycle' : 'idle-mode-card-$i'),
       name: idleName(i),
@@ -223,7 +273,7 @@ class _StudioScreenState extends State<StudioScreen> {
                 key: Key('preset-${p.name}'),
                 name: p.name,
                 dots: modeInfo(p.values['mode'] ?? 0).dots,
-                selected: p.matches(s),
+                selected: _c.presetMatches(p),
                 onTap: () => _c.applyPreset(p),
               ),
             Pressable(

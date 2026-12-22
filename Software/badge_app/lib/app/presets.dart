@@ -25,16 +25,32 @@ class LightingPreset {
     'idleSpeedX10': ((s) => s.idleSpeedX10, (s, v) => s.idleSpeedX10 = v),
     'idleCycleMin': ((s) => s.idleCycleMin, (s, v) => s.idleCycleMin = v),
     'idleBrightness': ((s) => s.idleBrightness, (s, v) => s.idleBrightness = v),
+    'beatFlash': ((s) => s.beatFlash ? 1 : 0, (s, v) => s.beatFlash = v != 0),
+    'paletteStops': ((s) => s.paletteStops, (s, v) => s.paletteStops = v),
+    for (var i = 0; i < maxPaletteStops; i++)
+      'palette$i': ((s) => s.palette[i], (s, v) => s.palette = <int>[...s.palette]..[i] = v),
   };
 
-  factory LightingPreset.capture(String name, BadgeSettings s) => LightingPreset(
-      name, <String, int>{for (final e in fields.entries) e.key: e.value.$1(s)});
+  /// Fields a badge without the feature does not have (SPEC-V3 VA3): neither saved from it nor applied to it.
+  static bool _has(String field, {required bool palette, required bool beatFlash}) =>
+      field.startsWith('palette') ? palette : field != 'beatFlash' || beatFlash;
 
-  void applyTo(BadgeSettings s) {
-    values.forEach((k, v) => fields[k]?.$2(s, v));
+  factory LightingPreset.capture(String name, BadgeSettings s, {required bool palette, required bool beatFlash}) {
+    final unused = <String>{for (var i = s.paletteStops; i < maxPaletteStops; i++) 'palette$i'};
+    return LightingPreset(name, <String, int>{
+      for (final e in fields.entries)
+        if (_has(e.key, palette: palette, beatFlash: beatFlash) && !unused.contains(e.key)) e.key: e.value.$1(s),
+    });
   }
 
-  bool matches(BadgeSettings s) => values.entries.every((e) => fields[e.key]?.$1(s) == e.value);
+  void applyTo(BadgeSettings s, {required bool palette, required bool beatFlash}) {
+    values.forEach((k, v) {
+      if (_has(k, palette: palette, beatFlash: beatFlash)) fields[k]?.$2(s, v);
+    });
+  }
+
+  bool matches(BadgeSettings s, {required bool palette, required bool beatFlash}) => values.entries.every(
+      (e) => !_has(e.key, palette: palette, beatFlash: beatFlash) || fields[e.key]?.$1(s) == e.value);
 
   Map<String, dynamic> toJson() => <String, dynamic>{'name': name, 'values': values};
 

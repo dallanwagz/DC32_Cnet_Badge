@@ -33,10 +33,16 @@ class PlayerSync {
   bool get hasVolume => _state.hasVolume;
   bool get hasNowPlaying => _state.hasNowPlaying;
   bool get hasSleepTimer => _state.hasSleepTimer;
+  bool get hasPalette => _state.hasPalette;
+  bool get hasBeatFlash => _state.hasBeatFlash;
+  bool get hasIdleDim => _state.hasIdleDim;
   NowPlaying get track => _track;
   SleepState get sleepState => _state.sleepState;
   bool get asleep => _state.sleepState == SleepState.asleep;
   int get sleepMinutesSet => _state.sleepMinutesSet;
+
+  /// The idle lights are dimmed to off (SPEC-V3 VA12).
+  bool get lightsOff => _state.lightsOff;
 
   // --- Link ----------------------------------------------------------------------------------------------------
 

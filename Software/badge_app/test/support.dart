@@ -4,7 +4,6 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:fony_bitman/app/extras.dart';
 import 'package:fony_bitman/app/firmware_bundle.dart';
 import 'package:fony_bitman/app/screen_awake.dart';
 import 'package:fony_bitman/app/store.dart';
@@ -26,7 +25,7 @@ BadgeStatus status({
   int idleAnim = 0,
 }) =>
     BadgeStatus(
-      protoVersionValue: protoVersion,
+      protoVersionValue: statusVersion,
       mode: mode,
       a2dpConnected: a2dp,
       playing: playing,
@@ -81,7 +80,6 @@ Future<void> pumpApp(
   FakeBadgeLink link, {
   MemoryStore? store,
   BundledFirmware? bundle,
-  BadgeExtrasBuilder extras = noExtras,
   FakeScreen? screen,
   double textScale = 1,
   Size size = const Size(390, 844),
@@ -97,7 +95,6 @@ Future<void> pumpApp(
     link: link,
     store: store ?? rememberedStore(),
     firmwareLoader: () async => bundle,
-    extrasBuilder: extras,
     screenAwake: screen ?? FakeScreen(),
     otaSleep: (_) async {},
   ));

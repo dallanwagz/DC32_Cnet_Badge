@@ -135,6 +135,24 @@ void main() {
         expect(r.sync.current.mode, 3);
       }));
 
+  test('A35 a palette is one value: two phones never mix their colors', () => _run((t, r) {
+        r.badge.activePalette = <int>[1, 2, 3, 4]; // another phone
+        r.sync.markStale();
+        r.sync.edit((s) => s.activePalette = <int>[0xFF0000]);
+        ms(t, 1000);
+        expect(r.badge.palette, <int>[0xFF0000, ...defaultPalette.skip(1)]);
+        expect(r.badge.paletteStops, 1);
+      }));
+
+  test('A35 another edit leaves a palette from elsewhere alone', () => _run((t, r) {
+        r.badge.activePalette = <int>[1, 2, 3, 4];
+        r.sync.markStale();
+        r.sync.edit((s) => s.brightness = 90);
+        ms(t, 1000);
+        expect(r.badge.activePalette, <int>[1, 2, 3, 4]);
+        expect(r.badge.brightness, 90);
+      }));
+
   test('M2 after 2 s of silence the next write reads first', () => _run((t, r) {
         ms(t, 2100);
         r.badge.volStep = 5; // another phone

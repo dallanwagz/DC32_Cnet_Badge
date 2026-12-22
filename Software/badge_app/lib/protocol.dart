@@ -32,9 +32,13 @@ const String badgeAdvertisedName = 'FONY BITMAN';
 // P2: version and command bytes
 // ---------------------------------------------------------------------------
 
-/// Protocol version byte.
-const int protoVersion = 2;
+/// Version byte of SETTINGS (SPEC-V3 V1).
+const int protoVersion = 3;
+const int protoVersionV2 = 2;
 const int protoVersionV1 = 1;
+
+/// Version byte of STATUS and INFO, which did not change with v3 (SPEC-V3 V7, VA10).
+const int statusVersion = 2;
 
 /// Command: reset settings to defaults (applied and saved).
 const int commandResetSettings = 0x01;
@@ -46,8 +50,17 @@ const int commandForgetAllPhones = 0x02;
 const int modeCount = 7;
 
 /// Size of a SETTINGS value in bytes.
-const int settingsLength = 20;
+const int settingsLength = 36;
+const int settingsLengthV2 = 20;
 const int settingsLengthV1 = 16;
+
+/// The palette's bytes in a SETTINGS value: how many stops are in use, then four times r, g, b (SPEC-V3 V1).
+const int paletteOffset = 20;
+const int maxPaletteStops = 4;
+const int paletteEnd = paletteOffset + 1 + 3 * maxPaletteStops;
+
+/// The colors of the stops when nothing was ever chosen; not in use until [BadgeSettings.paletteStops] says so.
+const List<int> defaultPalette = <int>[0x3A1FFF, 0xC81FE0, 0xFF2E88, 0xFF9A2E];
 
 /// Size of a STATUS value in bytes.
 const int statusLength = 10;
@@ -126,6 +139,12 @@ class SettingsLimits {
       FieldLimits(1, 60, 2, 'Minutes per animation');
   static const FieldLimits idleBrightness =
       FieldLimits(8, 255, 255, 'Idle brightness');
+  static const FieldLimits paletteStops =
+      FieldLimits(0, maxPaletteStops, 0, 'Palette colors');
+  static const FieldLimits beatFlash = FieldLimits(0, 1, 0, 'Beat flash');
+  static const FieldLimits dimAfterMin =
+      FieldLimits(0, 240, 0, 'Dim lights when idle');
+  static const FieldLimits dimLevel = FieldLimits(0, 255, 32, 'Dim to');
 
   /// Every settings field, keyed by the P4 field name.
   static const Map<String, FieldLimits> all = <String, FieldLimits>{
@@ -143,6 +162,10 @@ class SettingsLimits {
     'idleSpeedX10': idleSpeedX10,
     'idleCycleMin': idleCycleMin,
     'idleBrightness': idleBrightness,
+    'paletteStops': paletteStops,
+    'beatFlash': beatFlash,
+    'dimAfterMin': dimAfterMin,
+    'dimLevel': dimLevel,
   };
 }
 
@@ -155,10 +178,10 @@ enum DecodeStatus {
   /// The bytes were valid.
   ok,
 
-  /// The byte count was not 16 or 20.
+  /// The byte count was not 16, 20 or 36.
   badLength,
 
-  /// Byte 0 was not [protoVersion] or [protoVersionV1].
+  /// Byte 0 was not the version that has this length.
   badVersion,
 }
 
@@ -178,7 +201,7 @@ class DecodeResult {
   bool get isOk => status == DecodeStatus.ok;
 }
 
-/// The 20-byte SETTINGS value of the badge (P4).
+/// The SETTINGS value of the badge (P4, SPEC-IDLE Q1, SPEC-V3 V1).
 class BadgeSettings {
   int mode;
   int brightness;
@@ -197,6 +220,26 @@ class BadgeSettings {
   int idleCycleMin;
   int idleBrightness;
 
+  /// Stops of [palette] in use; 0 = every mode keeps its built-in colors.
+  int paletteStops;
+
+  /// Four 0xRRGGBB stops, also the ones not in use.
+  List<int> palette;
+  bool beatFlash;
+
+  /// Minutes until the idle lights dim; 0 = never.
+  int dimAfterMin;
+
+  /// How bright they stay, of 255.
+  int dimLevel;
+
+  /// The stops in use. Setting them leaves the others alone (SPEC-V3 VA4).
+  List<int> get activePalette => palette.sublist(0, paletteStops.clamp(0, maxPaletteStops));
+  set activePalette(List<int> stops) {
+    paletteStops = stops.length;
+    palette = <int>[...stops, ...palette.skip(stops.length)];
+  }
+
   BadgeSettings({
     this.mode = 0,
     this.brightness = 255,
@@ -212,11 +255,15 @@ class BadgeSettings {
     this.idleSpeedX10 = 10,
     this.idleCycleMin = 2,
     this.idleBrightness = 255,
+    this.paletteStops = 0,
+    this.palette = defaultPalette,
+    this.beatFlash = false,
+    this.dimAfterMin = 0,
+    this.dimLevel = 32,
   }) : touchThreshold =
             touchThreshold ?? List<int>.filled(padCount, 20, growable: false);
 
-  /// The P4 default settings (V1 encodes to
-  /// `01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03`).
+  /// The default settings (SPEC-V3 VV1).
   static BadgeSettings defaults() => BadgeSettings();
 
   /// A copy of this settings object.
@@ -235,11 +282,26 @@ class BadgeSettings {
         idleSpeedX10: idleSpeedX10,
         idleCycleMin: idleCycleMin,
         idleBrightness: idleBrightness,
+        paletteStops: paletteStops,
+        palette: palette,
+        beatFlash: beatFlash,
+        dimAfterMin: dimAfterMin,
+        dimLevel: dimLevel,
       );
 
-  /// Encodes to 20 bytes with little-endian multi-byte integers (P2).
+  /// The length of a SETTINGS value by version (SPEC-V3 V2).
+  static const Map<int, int> lengths = <int, int>{
+    protoVersionV1: settingsLengthV1,
+    protoVersionV2: settingsLengthV2,
+    protoVersion: settingsLength,
+  };
+
+  /// The wire value. A badge takes only versions it knows, so write the one it was read in (SPEC-V3 V4).
   /// Every field is clamped to its limits first; mode out of range -> 0.
-  Uint8List encode() {
+  Uint8List encode([int version = protoVersion]) =>
+      Uint8List.sublistView(_encodeAll(), 0, lengths[version])..[0] = version;
+
+  Uint8List _encodeAll() {
     final out = Uint8List(settingsLength);
     out[0] = protoVersion;
     out[1] = _clampMode(mode);
@@ -261,25 +323,26 @@ class BadgeSettings {
     out[17] = _clamp(idleSpeedX10, SettingsLimits.idleSpeedX10);
     out[18] = _clamp(idleCycleMin, SettingsLimits.idleCycleMin);
     out[19] = _clamp(idleBrightness, SettingsLimits.idleBrightness);
+    out[paletteOffset] = _clamp(paletteStops, SettingsLimits.paletteStops);
+    for (var i = 0; i < maxPaletteStops; i++) {
+      final at = paletteOffset + 1 + 3 * i;
+      out[at] = palette[i] >> 16; // Uint8List keeps the low 8 bits
+      out[at + 1] = palette[i] >> 8;
+      out[at + 2] = palette[i];
+    }
+    out[33] = beatFlash ? 1 : 0;
+    out[34] = _clamp(dimAfterMin, SettingsLimits.dimAfterMin);
+    out[35] = _clamp(dimLevel, SettingsLimits.dimLevel);
     return out;
   }
 
-  /// Decodes 16 or 20 bytes per P4: length != 16/20 -> badLength,
-  /// byte 0 != protoVersion/protoVersionV1 -> badVersion, otherwise
-  /// every field is clamped to its limits, except mode which becomes 0 when out of range.
+  /// Decodes a v1, v2 or v3 value (SPEC-V3 V2): another length -> badLength, a version that does not have this
+  /// length -> badVersion, otherwise every field is clamped to its limits, except mode which becomes 0 when out of
+  /// range. Fields the value does not carry get their defaults.
   static DecodeResult decode(List<int> bytes) {
-    if (bytes.length != settingsLength && bytes.length != settingsLengthV1) {
-      return const DecodeResult.badLength();
-    }
-    if (bytes.length == settingsLength) {
-      if (bytes[0] != protoVersion) {
-        return const DecodeResult.badVersion();
-      }
-    } else {
-      if (bytes[0] != protoVersionV1) {
-        return const DecodeResult.badVersion();
-      }
-    }
+    if (!lengths.containsValue(bytes.length)) return const DecodeResult.badLength();
+    if (lengths[bytes[0]] != bytes.length) return const DecodeResult.badVersion();
+    final v2 = bytes.length >= settingsLengthV2, v3 = bytes.length >= settingsLength;
     final thresholds = <int>[
       for (var i = 0; i < padCount; i++)
         _clamp(bytes[9 + i] & 0xFF, SettingsLimits.touchThreshold),
@@ -296,19 +359,29 @@ class BadgeSettings {
       volStep: _clamp(bytes[8] & 0xFF, SettingsLimits.volStep),
       touchThreshold: thresholds,
       touchHysteresis: _clamp(bytes[15] & 0xFF, SettingsLimits.touchHysteresis),
-      idleAnim: bytes.length == settingsLength
+      idleAnim: v2
           ? _clampIdleAnim(bytes[16] & 0xFF)
           : SettingsLimits.idleAnim.defaultValue,
-      idleSpeedX10: bytes.length == settingsLength
+      idleSpeedX10: v2
           ? _clamp(bytes[17] & 0xFF, SettingsLimits.idleSpeedX10)
           : SettingsLimits.idleSpeedX10.defaultValue,
-      idleCycleMin: bytes.length == settingsLength
+      idleCycleMin: v2
           ? _clamp(bytes[18] & 0xFF, SettingsLimits.idleCycleMin)
           : SettingsLimits.idleCycleMin.defaultValue,
-      idleBrightness: bytes.length == settingsLength
+      idleBrightness: v2
           ? _clamp(bytes[19] & 0xFF, SettingsLimits.idleBrightness)
           : SettingsLimits.idleBrightness.defaultValue,
     );
+    if (v3) {
+      settings
+        ..paletteStops = _clamp(bytes[paletteOffset], SettingsLimits.paletteStops)
+        ..palette = List<int>.unmodifiable(<int>[
+          for (var i = paletteOffset + 1; i < paletteEnd; i += 3) bytes[i] << 16 | bytes[i + 1] << 8 | bytes[i + 2],
+        ])
+        ..beatFlash = bytes[33] != 0
+        ..dimAfterMin = _clamp(bytes[34], SettingsLimits.dimAfterMin)
+        ..dimLevel = _clamp(bytes[35], SettingsLimits.dimLevel);
+    }
     return DecodeResult.ok(settings);
   }
 
@@ -641,18 +714,22 @@ class PlayerState {
   /// The minutes the timer was set to; 0 when off.
   final int sleepMinutesSet;
 
+  /// "Dim lights when idle" has faded the idle lights to off (SPEC-V3 VA12). Older firmware does not say.
+  final bool lightsOff;
+
   const PlayerState({
     required this.capabilities,
     this.sleepState = SleepState.off,
     this.sleepSecondsLeft = 0,
     this.sleepMinutesSet = 0,
+    this.lightsOff = false,
   });
 
   /// A badge without the PLAYER characteristic: none of these features (N3).
   static const PlayerState unsupported = PlayerState(capabilities: 0);
 
   /// Every capability this app knows.
-  static const int allCapabilities = 0x1F;
+  static const int allCapabilities = 0xFF;
 
   bool get hasTransport => capabilities & 0x01 != 0;
   bool get hasVolume => capabilities & 0x02 != 0;
@@ -660,14 +737,20 @@ class PlayerState {
   bool get hasLedFrames => capabilities & 0x08 != 0;
   bool get hasSleepTimer => capabilities & 0x10 != 0;
 
+  // SPEC-V3 V8
+  bool get hasPalette => capabilities & 0x20 != 0;
+  bool get hasBeatFlash => capabilities & 0x40 != 0;
+  bool get hasIdleDim => capabilities & 0x80 != 0;
+
   Uint8List encode() {
-    final out = Uint8List(9);
+    final out = Uint8List(10);
     out[0] = 1;
     _putU32(out, 1, capabilities);
     out[5] = sleepState.index;
     out[6] = sleepSecondsLeft & 0xFF;
     out[7] = (sleepSecondsLeft >> 8) & 0xFF;
     out[8] = sleepMinutesSet;
+    out[9] = lightsOff ? 1 : 0;
     return out;
   }
 
@@ -679,6 +762,7 @@ class PlayerState {
       sleepState: bytes[5] < SleepState.values.length ? SleepState.values[bytes[5]] : SleepState.off,
       sleepSecondsLeft: bytes[6] | bytes[7] << 8,
       sleepMinutesSet: bytes[8],
+      lightsOff: bytes.length > 9 && bytes[9] & 1 != 0,
     );
   }
 

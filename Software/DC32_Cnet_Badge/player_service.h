@@ -21,7 +21,7 @@ void sourceConnected();
 // From loop() only
 bool nextCommand(uint32_t nowMs, player::Command *out); // N9
 player::SleepTimer &sleepTimer();
-void loop(uint32_t nowMs, bool sourceConnected);        // publishes PLAYER and NOW_PLAYING
+void loop(uint32_t nowMs, bool sourceConnected, bool lightsOff);  // publishes PLAYER and NOW_PLAYING
 void frameShown(uint32_t nowMs, const ledfx::Rgb frame[ledfx::NUM_LEDS], bool paused);  // N13
 
 }  // namespace playersvc

@@ -8,13 +8,17 @@
 namespace player {
 
 // N2, N3
-const int STATE_LEN = 9;
+const int STATE_LEN = 10;
 const uint32_t CAP_TRANSPORT = 1u << 0;
 const uint32_t CAP_VOLUME = 1u << 1;
 const uint32_t CAP_NOW_PLAYING = 1u << 2;
 const uint32_t CAP_LED_FRAMES = 1u << 3;
 const uint32_t CAP_SLEEP_TIMER = 1u << 4;
-const uint32_t CAPABILITIES = CAP_TRANSPORT | CAP_VOLUME | CAP_NOW_PLAYING | CAP_LED_FRAMES | CAP_SLEEP_TIMER;
+const uint32_t CAP_PALETTE = 1u << 5;     // SPEC-V3 V8
+const uint32_t CAP_BEAT_FLASH = 1u << 6;
+const uint32_t CAP_DIM_IDLE = 1u << 7;
+const uint32_t CAPABILITIES = CAP_TRANSPORT | CAP_VOLUME | CAP_NOW_PLAYING | CAP_LED_FRAMES | CAP_SLEEP_TIMER |
+  CAP_PALETTE | CAP_BEAT_FLASH | CAP_DIM_IDLE;
 
 enum SleepState { SLEEP_OFF = 0, SLEEP_RUNNING, SLEEP_FADING, SLEEP_ASLEEP };
 
@@ -23,6 +27,7 @@ struct State {
   uint8_t sleepState;
   uint16_t secondsLeft;
   uint8_t minutesSet;
+  bool lightsOff;       // SPEC-V3 VA12: the idle dimming has the lights off
 };
 void encodeState(const State &s, uint8_t out[STATE_LEN]);
 

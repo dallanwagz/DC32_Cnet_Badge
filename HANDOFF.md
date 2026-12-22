@@ -79,16 +79,16 @@ $A upload  --fqbn $FQBN --input-dir /tmp/badge-build -p /dev/cu.usbserial-XXXX S
   (`cb:<longest us>us/<largest call>B x<calls> bands:<analysis on>`). Lines starting `[ble]` and `[ota]` are event logs.
   Set `DEBUG_SERIAL 0` to silence them.
 
-### Host tests (about 970 checks, all must pass)
+### Host tests (about 1750 checks, all must pass)
 
-`Software/led_fx_tests/run_host_tests.sh` builds and runs all eleven suites in parallel. By hand:
+`Software/led_fx_tests/run_host_tests.sh` builds and runs all twelve suites in parallel. By hand:
 
 ```sh
 cd Software/led_fx_tests; S=../DC32_Cnet_Badge
-for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p; do
+for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p test_v3; do
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 202 app tests
+cd ../badge_app && flutter analyze && flutter test        # 262 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -133,7 +133,7 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 | `DC32_Cnet_Badge.ino` | Sketch: setup/loop, pads, audio callbacks, BLE GATT server, settings persistence, LEDs out | no (hardware) |
 | `led_fx.h/.cpp` | LED renderer: music modes (gradient, classic, rainbow, comets, spectrum, bass pulse, mirror), 8 idle animations, overlays, pairing and link pictures. Pure C++ | yes |
 | `audio_bands.h/.cpp` | 8-band spectrum of the decoded audio, fixed point (`SPEC.md` F1..F12, Y1..Y12). Runs in the A2DP callback only while a band mode is showing. Pure C++ | yes |
-| `badge_settings.h/.cpp` | Settings blob encode/decode (protocol v2, v1 accepted), STATUS/PADS encoders, pairing gate. Pure C++ | yes |
+| `badge_settings.h/.cpp` | Settings blob encode/decode (v3; v1 and v2 accepted), STATUS/PADS encoders, pairing gate. Pure C++ | yes |
 | `badge_ota.h/.cpp` | OTA transfer state machine and SHA-256. Pure C++ behind an `OtaFlash` interface | yes |
 | `ota_service.h/.cpp` | ESP-IDF glue: OTA characteristics, OTA task, health check and rollback, LED progress | no (hardware) |
 | `badge_player.h/.cpp` | Player link: command queue, now-playing batching, frame scheduling, sleep timer. Pure C++ | yes |
@@ -153,8 +153,11 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
   > bonded flash > pairing pulse > link flash > volume/mute/mode overlay > muted > idle animation > music mode
 
   The OTA progress picture overrides all of these.
-- **Settings:** 20-byte blob in Preferences (namespace `ledfx`, key `settings`), saved 2 s after the last change.
-  A stored 16-byte v1 blob still loads.
+- **Settings:** two blobs in Preferences (namespace `ledfx`), saved 2 s after the last change: `settings` (20-byte v2,
+  so firmware before v3 can still read it after a rollback) and `settings3` (36-byte v3). On load `settings` wins for
+  the fields both have (`SPEC-V3.md` B32). A stored 16-byte v1 blob still loads.
+- **Dim when idle** (`SPEC-V3.md` Z): scales only the idle animation; pads, playback, commands, settings writes and a
+  phone connecting wake it. PLAYER byte 9 tells the app when it has faded to off. The sleep timer scales the finished frame, so it ranks above.
 
 **Budgets as of build 6:**
 
@@ -172,13 +175,13 @@ One primary service, `3be38360-8c57-4f88-8836-1d8f82cade6e`, advertised every 50
 | Char (…`-8c57-4f88-8836-1d8f82cade6e`) | Name | Props | Security | Size | Spec |
 |---|---|---|---|---|---|
 | `3be38361` | STATUS | read, notify | open | 10 B | SPEC-BLE P3 + SPEC-IDLE Q2 |
-| `3be38362` | SETTINGS | read, write | encrypted | 20 B (16 B v1 accepted on write) | SPEC-BLE P4 + SPEC-IDLE Q1 |
+| `3be38362` | SETTINGS | read, write | encrypted | 36 B (16 B v1 and 20 B v2 accepted on write) | SPEC-BLE P4 + SPEC-IDLE Q1 + SPEC-V3 V1 |
 | `3be38363` | PADS | read, notify | encrypted | 13 B | SPEC-BLE P5 |
 | `3be38364` | COMMAND | write | encrypted | 1-2 B: `01` reset settings, `02` forget all phones, `20`..`26` player | SPEC-BLE P6, SPEC-PLAYER N4 |
 | `3be38365` | INFO | read | open | 40 B (build, slot, image state, OTA state, version) | SPEC-OTA T1 |
 | `3be38366` | OTA_CONTROL | read, write, notify | encrypted | commands in, 6 B status out | SPEC-OTA T2/T4, G3 |
 | `3be38367` | OTA_DATA | write without response | encrypted | offset + up to 508 B | SPEC-OTA T3, G2 |
-| `3be38368` | PLAYER | read, notify | open | 9 B: capability bits, sleep timer | SPEC-PLAYER N2, N3 |
+| `3be38368` | PLAYER | read, notify | open | 10 B: capability bits, sleep timer, lights resting | SPEC-PLAYER N2, N3, SPEC-V3 VA12 |
 | `3be38369` | NOW_PLAYING | read, notify | encrypted | 8..180 B: duration, title, artist, album | SPEC-PLAYER N5 |
 | `3be3836a` | LED_FRAME | notify | encrypted | 25 B: the 8 pixels shown, at most 10 per second | SPEC-PLAYER N7, N13 |
 
@@ -195,8 +198,9 @@ them. If you change the protocol, add vectors first.
 
 **Extending the protocol:**
 
-- **New setting:** append bytes, bump the version (v3), and keep decoding older lengths as the firmware does for
-  v1. Update the three implementations (`badge_settings.cpp`, `protocol.dart`, `badgectl.py`) and the vectors.
+- **New setting:** append bytes, bump the version (v4), and keep taking older lengths, which change only the fields
+  they carry (`mergeSettings`). Clients write in the version they read, because older firmware drops others. New fields
+  go into the `settings3` blob; `settings` stays v2. Update the three implementations (`badge_settings.cpp`, `protocol.dart`, `badgectl.py`) and the vectors.
 - **New feature:** give it the next capability bit in PLAYER (SPEC-PLAYER N3), so apps need not guess from the
   build number.
 - **New characteristic:** add its UUID in `badge_link.dart` `connect()` → `servicesWithCharacteristicsToDiscover`,
@@ -250,13 +254,13 @@ Behaviour rules: `Software/led_fx_tests/SPEC-APP.md`. Look: `Docs/app-design/DES
 
 | File | What |
 |---|---|
-| `lib/protocol.dart` | Pure Dart protocol: UUIDs, `BadgeSettings` (v2, v1 decode), `BadgeStatus`, `PadReadings`, limits table, OTA packets, `BadgeInfo`, `OtaStatus`, `FirmwareManifest` |
+| `lib/protocol.dart` | Pure Dart protocol: UUIDs, `BadgeSettings` (v3; reads and writes v1 and v2), `BadgeStatus`, `PadReadings`, limits table, OTA packets, `BadgeInfo`, `OtaStatus`, `FirmwareManifest` |
 | `lib/badge_link.dart` | `BadgeLink` interface; `ReactiveBleBadgeLink` (real); `FakeBadgeLink` (in-memory badge, including a simulated OTA target) for tests |
 | `lib/ota_updater.dart` | The update sequence (independent of the UI, tested with the fake) |
-| `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, storage, pad calibration, and `extras.dart` (features the firmware does not offer yet; null hides them) |
+| `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, palettes, storage, pad calibration |
 | `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, LED views and the LED preview |
-| `lib/screens/` | Connect, Live, Studio (music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
-| `test/` | Protocol vectors, link, screens, player, updater (202 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
+| `lib/screens/` | Connect, Live, Studio (palette and its editor, music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
+| `test/` | Protocol vectors, link, screens, player, palettes, updater (262 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
 
 **Building and installing on an iPhone from the command line:**
 
@@ -279,6 +283,7 @@ A `uv run` script using `bleak`.
 |---|---|
 | `status`, `get`, `set name=value…` | Read status, read all settings, change settings |
 | `mode rainbow`, `idle twinkle` | Choose the music mode or the idle animation |
+| `set palette=ff0000,ffaa00 beat-flash=on dim-after=10 dim-level=0` | Palette (or `off`), beat flash, dim when idle |
 | `pads` | Live touch readings, for tuning thresholds |
 | `reset`, `forget` | Reset settings; forget all paired phones |
 | `play`, `next`, `prev`, `mute`, `vol 64` | Transport and volume |
@@ -349,7 +354,6 @@ The first use pairs: hold Play for 3 s first.
 
 - **More idle animations:** add to `IdleAnim` and `drawIdle()` with exact integer rules (follow E3–E9), and add
   names in the app and badgectl. Protocol limit: `idleAnim` 0..N, with cycle as N+1.
-- **User-designed colours or palettes:** new settings bytes (protocol v3) consumed by the renderer.
 - **Clock-based quiet hours:** the app sets the time on connect; needs a new command or characteristic. Note the
   badge has no RTC.
 - **Badge-to-badge effects over BLE advertising:** link budget and coexistence need measuring.

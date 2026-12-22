@@ -58,7 +58,7 @@ class AppStore {
 
   final KeyValueStore _store;
 
-  static const String badgeKey = 'badge', settingsKey = 'settings', presetsKey = 'presets';
+  static const String badgeKey = 'badge', settingsKey = 'settings', presetsKey = 'presets', paletteKey = 'palette';
 
   Future<T?> _load<T>(String key, T? Function(Object? json) parse) async {
     try {
@@ -87,6 +87,16 @@ class AppStore {
       _load(settingsKey, (j) => BadgeSettings.decode((j as List).cast<int>().toList()).settings);
 
   Future<void> saveSettings(BadgeSettings? s) => _save(settingsKey, s?.encode().toList());
+
+  /// The person's own palette (SPEC-V3 A33); empty when there is none.
+  Future<List<int>> loadPalette() async =>
+      await _load(paletteKey, (j) {
+        final stops = (j as List).cast<int>().toList();
+        return stops.length > maxPaletteStops ? null : stops;
+      }) ??
+      <int>[];
+
+  Future<void> savePalette(List<int> stops) => _save(paletteKey, stops);
 
   Future<List<LightingPreset>> loadPresets() async =>
       await _load(presetsKey, (j) => <LightingPreset>[

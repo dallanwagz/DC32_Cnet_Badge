@@ -186,7 +186,8 @@ bool bleAuthSuccess = false;          // guarded by bleMux
 esp_bd_addr_t bleAuthAddr = {};       // guarded by bleMux
 bool bleSettingsPending = false;      // guarded by bleMux
 uint8_t bleSettingsBuf[badge::SETTINGS_LEN] = {};  // guarded by bleMux
-size_t bleSettingsLen = 0;            // 16 (v1) or 20 (v2) bytes (SPEC-IDLE E12); guarded by bleMux
+size_t bleSettingsLen = 0;            // 16 (v1), 20 (v2) or 36 (v3) bytes; guarded by bleMux
+bool bleSettingsTouched = false;      // a write replaced the readable value (SPEC-V3 VA1); guarded by bleMux
 
 // BLE GATT objects, created once in startBle()
 BLEServer *bleServer = nullptr;
@@ -320,13 +321,15 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 class BadgeSettingsCallbacks : public BLECharacteristicCallbacks {
 	void onWrite(BLECharacteristic *chr) {
 		std::string value = chr->getValue();
-		// Only v1 (16) and v2 (20) byte writes are queued; the real length goes to the decoder (SPEC-IDLE E12)
+		// Only v1, v2 and v3 lengths are queued; the real length goes to the decoder (SPEC-V3 B31)
 		size_t n = value.size();
-		if (n != (size_t)badge::SETTINGS_LEN && n != (size_t)badge::SETTINGS_LEN_V1) return;
 		portENTER_CRITICAL(&bleMux);
-		memcpy(bleSettingsBuf, value.data(), n);
-		bleSettingsLen = n;
-		bleSettingsPending = true;
+		bleSettingsTouched = true;
+		if (badge::settingsLength(n)) {
+			memcpy(bleSettingsBuf, value.data(), n);
+			bleSettingsLen = n;
+			bleSettingsPending = true;
+		}
 		portEXIT_CRITICAL(&bleMux);
 	}
 };
@@ -399,19 +402,22 @@ void applySettings() {
 	volStep = settings.volStep;
 }
 
+// A stored settings value, 0 bytes when there is none of a known length
+size_t loadBlob(const char *key, uint8_t out[badge::SETTINGS_LEN]) {
+	if (!prefs.isKey(key)) return 0;
+	size_t n = prefs.getBytesLength(key);
+	return badge::settingsLength(n) && prefs.getBytes(key, out, n) == n ? n : 0;
+}
+
 // Boot: load the blob, or start from defaults (with the old "mode" key as the
 // migration fallback for badges that never saw a settings write)
 void loadSettings() {
-	// A stored v1 (16-byte) value still loads, with the idle defaults; it is saved as v2 next time (SPEC-IDLE E12)
-	uint8_t buf[badge::SETTINGS_LEN];
-	badge::Settings loaded;
-	size_t n = prefs.getBytesLength("settings");
-	if ((n == (size_t)badge::SETTINGS_LEN || n == (size_t)badge::SETTINGS_LEN_V1) &&
-			prefs.getBytes("settings", buf, n) == n &&
-			badge::decodeSettings(buf, n, &loaded) == badge::DECODE_OK) {
-		settings = loaded;
-		return;
-	}
+	// "settings" holds the fields older firmware knows too, "settings3" everything (SPEC-V3 B32)
+	uint8_t common[badge::SETTINGS_LEN];
+	uint8_t v3[badge::SETTINGS_LEN];
+	size_t commonLen = loadBlob("settings", common);
+	size_t v3Len = loadBlob("settings3", v3);
+	if (badge::loadStored(common, commonLen, v3, v3Len, &settings)) return;
 	settings = badge::defaults();
 	if (prefs.isKey("mode")) {
 		uint8_t oldMode = prefs.getUChar("mode", (uint8_t)ledfx::MODE_GRADIENT);
@@ -425,10 +431,20 @@ void saveSettings() {
 		settingsDirty = true;
 		return;
 	}
+	// The v2 value first: it wins on load, and firmware the badge may roll back to can read it (SPEC-V3 B32, VA8)
+	uint8_t common[badge::SETTINGS_LEN_V2];
+	badge::encodeSettingsV2(settings, common);
+	prefs.putBytes("settings", common, sizeof(common));
 	uint8_t buf[badge::SETTINGS_LEN];
 	badge::encodeSettings(settings, buf);
-	prefs.putBytes("settings", buf, badge::SETTINGS_LEN);
+	prefs.putBytes("settings3", buf, sizeof(buf));
 	settingsDirty = false;
+}
+
+// Somebody is here: ends a fading or asleep sleep timer (SPEC-PLAYER N15) and the idle dimming (SPEC-V3 Z5)
+void wakeLights() {
+	playersvc::sleepTimer().wake();
+	renderer.wake();
 }
 
 // Saves SETTINGS_SAVE_MS after the last change
@@ -565,7 +581,7 @@ void scanTouchButtons(uint32_t now) {
 				b.nextRepeatAt = now + VOL_REPEAT_DELAY_MS;
 				b.pressedAt = now;
 				b.holdDone = false;
-				playersvc::sleepTimer().wake();  // SPEC-PLAYER N15
+				wakeLights();
 				onButtonPress((ButtonId)id, now);
 			} else {
 				// A hold already acted on the press, so its release does nothing
@@ -737,7 +753,7 @@ void dropBleLink(int index) {
 
 // Runs one COMMAND from the app (P6, I18, SPEC-PLAYER N4)
 void runCommand(const player::Command &command, uint32_t now) {
-	playersvc::sleepTimer().wake();  // before the command, so it can start a new timer (NA9)
+	wakeLights();  // before the command, so it can start a new timer (NA9)
 	switch (command.op) {
 		case player::OP_RESET_SETTINGS: {
 			settings = badge::defaults();
@@ -779,7 +795,7 @@ void playerLoop(uint32_t now) {
 	if (playersvc::nextCommand(now, &command)) runCommand(command, now);
 
 	if (playersvc::sleepTimer().tick(now, isPlaying()) && a2dp_sink.is_connected()) a2dp_sink.pause();  // N14
-	playersvc::loop(now, a2dp_sink.is_connected());
+	playersvc::loop(now, a2dp_sink.is_connected(), renderer.dimmedOff());
 }
 
 void bleLoop(uint32_t now) {
@@ -833,15 +849,18 @@ void bleLoop(uint32_t now) {
 	portEXIT_CRITICAL(&bleMux);
 
 	if (authPending) {
+		const badge::AuthActions todo = badge::authActions(authSuccess, pairingGate.isOpen(now));
 		for (int i = 0; i < MAX_BLE_LINKS; i++) {
 			if (bleLinks[i].used &&
 					memcmp(bleLinks[i].addr, authAddr, ESP_BD_ADDR_LEN) == 0) {
-				bleLinks[i].encrypted = authSuccess;
+				bleLinks[i].encrypted = todo.encrypted;
 			}
 		}
+		// Only the dimming: a phone that reconnects by itself does not end the sleep timer (SPEC-V3 VA11)
+		if (todo.wakeLights) renderer.wake();
 		// A pairing completed while the gate was open: close the gate and
 		// show the bonded overlay
-		if (authSuccess && pairingGate.isOpen(now)) {
+		if (todo.bonded) {
 			pairingGate.close();
 			pairingOpen = false;
 			renderer.notify(ledfx::EVENT_BONDED, now);
@@ -861,9 +880,10 @@ void bleLoop(uint32_t now) {
 
 	if (settingsPending) {
 		badge::Settings decoded;
-		if (badge::decodeSettings(settingsBuf, settingsLen, &decoded) == badge::DECODE_OK) {
+		// Fields an older app does not know keep their values (SPEC-V3 V3)
+		if (badge::mergeSettings(settingsBuf, settingsLen, settings, &decoded) == badge::DECODE_OK) {
 			settings = decoded;
-			playersvc::sleepTimer().wake();  // SPEC-PLAYER N15
+			wakeLights();
 			applySettings();
 			markSettingsChanged(now);
 			// Echo the clamped values back so the app sees what was accepted
@@ -909,10 +929,19 @@ void bleLoop(uint32_t now) {
 	st.idleAnim = (uint8_t)renderer.idleAnim();   // SPEC-IDLE Q2
 	uint8_t statusBuf[badge::STATUS_LEN];
 	badge::encodeStatus(st, statusBuf);
-	// The SETTINGS value can also change from a pad (mode), so refresh it here
+	// The SETTINGS value can also change from a pad, and any write replaces it. Otherwise it is left alone: setting it
+	// between the end of a write and onWrite() would lose that write (SPEC-V3 VA1).
+	static uint8_t lastSettings[badge::SETTINGS_LEN] = {};
 	uint8_t settingsOut[badge::SETTINGS_LEN];
 	badge::encodeSettings(settings, settingsOut);
-	bleSettingsChar->setValue(settingsOut, badge::SETTINGS_LEN);
+	portENTER_CRITICAL(&bleMux);
+	bool settingsTouched = bleSettingsTouched && !bleSettingsPending;
+	if (settingsTouched) bleSettingsTouched = false;
+	portEXIT_CRITICAL(&bleMux);
+	if (settingsTouched || memcmp(settingsOut, lastSettings, badge::SETTINGS_LEN) != 0) {
+		memcpy(lastSettings, settingsOut, badge::SETTINGS_LEN);
+		bleSettingsChar->setValue(settingsOut, badge::SETTINGS_LEN);
+	}
 
 	bool statusChanged = memcmp(statusBuf, lastStatus, badge::STATUS_LEN) != 0;
 	memcpy(lastStatus, statusBuf, badge::STATUS_LEN);

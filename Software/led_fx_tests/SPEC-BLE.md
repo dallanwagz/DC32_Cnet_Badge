@@ -4,6 +4,8 @@ The badge (ESP32, Bluedroid, A2DP already running) adds a BLE GATT server so a p
 and other settings. A pairing gate keeps strangers out: new phones can pair only during a 60 s window opened by
 holding the Play pad for 3 s. Bonded phones reconnect at any time.
 
+Amended 2026-12-22 by `SPEC-V3.md`: SETTINGS is 36 bytes; 16 and 20 byte writes stay valid.
+
 ## P. The protocol (the contract between firmware and app)
 
 - P1 UUIDs (lower case): service `3be38360-8c57-4f88-8836-1d8f82cade6e`; characteristics STATUS

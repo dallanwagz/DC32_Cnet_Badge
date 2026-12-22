@@ -119,7 +119,7 @@ void refreshInfo() {
   const esp_partition_t *run = esp_ota_get_running_partition();
   uint8_t slot = (run != NULL && run->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) ? 1 : 0;
   uint8_t info[ota::INFO_LEN];
-  ota::encodeInfo(badge::PROTO_VERSION, FW_BUILD, slot, imgState, otaStateNow.load(), FW_VERSION, info);
+  ota::encodeInfo(badge::STATUS_VERSION, FW_BUILD, slot, imgState, otaStateNow.load(), FW_VERSION, info);
   infoChar->setValue(info, ota::INFO_LEN);
 }
 

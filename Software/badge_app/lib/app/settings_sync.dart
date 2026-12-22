@@ -109,6 +109,12 @@ class SettingsSync {
     for (var i = 1; i < settingsLength; i++) {
       if (after[i] != before[i]) _dirty[i] = after[i];
     }
+    // A palette is one value: never mix its bytes with another phone's (SPEC-V3 A35)
+    if (<int>[for (var i = paletteOffset; i < paletteEnd; i++) i].any((i) => after[i] != before[i])) {
+      for (var i = paletteOffset; i < paletteEnd; i++) {
+        _dirty[i] = after[i];
+      }
+    }
     _readBackTimer?.cancel();
     _readBackTimer = null;
     if (done) _final = true;

@@ -5,6 +5,9 @@ a live mirror of the LEDs, a sleep timer, and a way to tell which of these a bad
 and the OTA characteristics do not change. Integers are little-endian. Audio comes first: every rate below is a
 ceiling, not a target.
 
+Amended 2026-12-22 by `SPEC-V3.md`: capability bits 5 palette, 6 beat flash, 7 dim when idle, and a tenth
+PLAYER byte that says the idle lights are off (VA12).
+
 ## Protocol
 
 - N1 New characteristics in the badge service (UUIDs differ from the service only in the first group):

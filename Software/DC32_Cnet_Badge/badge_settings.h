@@ -5,10 +5,13 @@
 
 namespace badge {
 
-const uint8_t PROTO_VERSION = 2;
-const uint8_t PROTO_VERSION_V1 = 1;   // 16-byte values still decode (SPEC-IDLE Q1)
+const uint8_t PROTO_VERSION = 3;      // of SETTINGS (SPEC-V3 V1)
+const uint8_t PROTO_VERSION_V2 = 2;   // 20-byte values still decode
+const uint8_t PROTO_VERSION_V1 = 1;   // and 16-byte ones (SPEC-IDLE Q1)
+const uint8_t STATUS_VERSION = 2;     // of STATUS and INFO, which did not change with v3 (SPEC-V3 V7, VA10)
 const int NUM_PADS = 6;
-const int SETTINGS_LEN = 20;
+const int SETTINGS_LEN = 36;
+const int SETTINGS_LEN_V2 = 20;
 const int SETTINGS_LEN_V1 = 16;
 const int PADS_LEN = 13;
 const int STATUS_LEN = 10;
@@ -19,6 +22,10 @@ struct Settings {
   uint8_t touchThreshold[NUM_PADS];
   uint8_t touchHysteresis;
   uint8_t idleAnim, idleSpeedX10, idleCycleMin, idleBrightness;  // SPEC-IDLE Q1
+  // SPEC-V3 V1
+  uint8_t paletteStops;
+  ledfx::Rgb palette[ledfx::MAX_STOPS];
+  uint8_t beatFlash, dimAfterMin, dimLevel;
 };
 
 struct Status {
@@ -34,9 +41,17 @@ enum Command { CMD_RESET_SETTINGS = 1, CMD_FORGET_BONDS = 2 };
 
 Settings defaults();
 bool equal(const Settings &a, const Settings &b);
-// len SETTINGS_LEN (v2) or SETTINGS_LEN_V1 (v1, idle fields = defaults); on error *out is unchanged
+// True for the length of a v1, v2 or v3 value
+bool settingsLength(size_t len);
+// Fields the value does not carry come from `base` (SPEC-V3 V3); on error *out is unchanged. out may be &base.
+DecodeResult mergeSettings(const uint8_t *data, size_t len, const Settings &base, Settings *out);
+// mergeSettings on top of the defaults
 DecodeResult decodeSettings(const uint8_t *data, size_t len, Settings *out);
 void encodeSettings(const Settings &s, uint8_t out[SETTINGS_LEN]);
+// The v2 value of the same settings, which older firmware can read (SPEC-V3 B32)
+void encodeSettingsV2(const Settings &s, uint8_t out[SETTINGS_LEN_V2]);
+// The stored settings: `v3` first, then `common` on top. False, and *out unchanged, when neither is valid (B32, VA8).
+bool loadStored(const uint8_t *common, size_t commonLen, const uint8_t *v3, size_t v3Len, Settings *out);
 void encodePads(const uint16_t raw[NUM_PADS], uint8_t pressedMask, uint8_t out[PADS_LEN]);
 void encodeStatus(const Status &st, uint8_t out[STATUS_LEN]);
 ledfx::Config toRendererConfig(const Settings &s);
@@ -53,5 +68,9 @@ private:
   bool open_;
   uint32_t openedAt_;
 };
+
+// What loop() does with the result of a BLE authentication (I12, SPEC-V3 VA11)
+struct AuthActions { bool encrypted, wakeLights, bonded; };
+AuthActions authActions(bool success, bool pairingOpen);
 
 }  // namespace badge

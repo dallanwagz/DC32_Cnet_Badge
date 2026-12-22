@@ -72,7 +72,9 @@ Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `F
 - **Line slider.** 6 px track, 22 px thumb, label and human-readable value above (`Snappy`, `0.6 s`), not
   raw numbers. Used for tuning in Studio.
 - **Palette swatch.** 64 px circle with the palette gradient, name below. Selected: 2 px `text` ring with
-  a 3 px black gap.
+  a 3 px black gap. "Yours" is a dashed circle with a plus until the person has made one.
+- **Color slider.** A line slider whose 24 px track shows the colors it chooses from; the 28 px thumb is filled
+  with the chosen one. Hue, saturation and brightness in the palette editor.
 - **Row.** 16 px label, optional 14 px `muted` description, value and chevron right, 1 px `line` divider.
   No boxed cards around lists.
 - **Primary button.** 60 high, radius 999, `text` fill, black label. One per screen.
@@ -107,6 +109,6 @@ the connected badge does not report support, never show a dead control.
   and mute (fw: set from the app), now-playing title and artist with play/pause/skip (fw).
 - **Studio / Music:** palette choice and custom colours (fw), fall speed, peak hold, comet speed, beat
   sensitivity, beat flash (fw). Presets saved in the app.
-- **Studio / Idle:** idle animation grid with previews, speed, cycle time, idle brightness.
+- **Studio / Idle:** the same palette choice (fw), idle animation grid with previews, speed, cycle time, idle brightness.
 - **Device:** firmware update card and progress, touch pads (live readings, guided calibration), sleep
   timer (fw), dim when idle (fw), paired phones, volume pad step, reset, about.

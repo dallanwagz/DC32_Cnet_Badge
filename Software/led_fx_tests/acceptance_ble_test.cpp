@@ -139,14 +139,14 @@ void test_defaults_and_equal() {
   endTest();
 }
 
-// P7 V1, amended by SPEC-IDLE Q4 W1: encode(defaults) is now the 20-byte v2 value
-// "02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF"
+// P7 V1, amended by SPEC-IDLE Q4 W1 and SPEC-V3 VV1 (2026-12-22): encode(defaults) is now the 36-byte v3 value
 void test_p7_v1_encode_defaults() {
   beginTest("p7_v1_encode_defaults");
   const uint8_t expected[badge::SETTINGS_LEN] = {
-    0x02, 0x00, 0xFF, 0x19, 0x3C, 0x14, 0x0F, 0x0F,
+    0x03, 0x00, 0xFF, 0x19, 0x3C, 0x14, 0x0F, 0x0F,
     0x0A, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x03,
-    0x08, 0x0A, 0x02, 0xFF
+    0x08, 0x0A, 0x02, 0xFF,
+    0x00, 0x3A, 0x1F, 0xFF, 0xC8, 0x1F, 0xE0, 0xFF, 0x2E, 0x88, 0xFF, 0x9A, 0x2E, 0x00, 0x00, 0x20
   };
   uint8_t out[badge::SETTINGS_LEN];
   memset(out, 0xAA, sizeof(out));
@@ -158,15 +158,16 @@ void test_p7_v1_encode_defaults() {
 // P7 V2: "V2 decode(01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF) = OK, and encoding the result gives 01 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14"
 void test_p7_v2_decode_clamp_and_reencode() {
   beginTest("p7_v2_decode_clamp_and_reencode");
-  // SPEC-IDLE Q1/E12: the 16-byte v1 input still decodes; it re-encodes as v2 with the idle defaults.
+  // SPEC-IDLE Q1/E12: the 16-byte v1 input still decodes; it re-encodes as v3 with the idle and v3 defaults (SPEC-V3 V2).
   const uint8_t raw[badge::SETTINGS_LEN_V1] = {
     0x01, 0x07, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0xFF, 0x00, 0xFF, 0x05, 0x78, 0x79, 0x04, 0xFF
   };
   const uint8_t expected[badge::SETTINGS_LEN] = {
-    0x02, 0x00, 0x08, 0x64, 0xC8, 0x3C, 0x28, 0x64,
+    0x03, 0x00, 0x08, 0x64, 0xC8, 0x3C, 0x28, 0x64,
     0x20, 0x05, 0x78, 0x05, 0x78, 0x78, 0x05, 0x14,
-    0x08, 0x0A, 0x02, 0xFF
+    0x08, 0x0A, 0x02, 0xFF,
+    0x00, 0x3A, 0x1F, 0xFF, 0xC8, 0x1F, 0xE0, 0xFF, 0x2E, 0x88, 0xFF, 0x9A, 0x2E, 0x00, 0x00, 0x20
   };
   badge::Settings s = badge::defaults();
   CHECK(badge::decodeSettings(raw, sizeof(raw), &s) == badge::DECODE_OK);
@@ -435,6 +436,15 @@ void test_p7_v6_decode_v1_and_random_roundtrip() {
     s.idleSpeedX10 = randRange(rng, 2, 40);
     s.idleCycleMin = randRange(rng, 1, 60);
     s.idleBrightness = randRange(rng, 8, 255);
+    s.paletteStops = randRange(rng, 0, 4);       // SPEC-V3 V1
+    for (int p = 0; p < 4; ++p) {
+      s.palette[p].r = randRange(rng, 0, 255);
+      s.palette[p].g = randRange(rng, 0, 255);
+      s.palette[p].b = randRange(rng, 0, 255);
+    }
+    s.beatFlash = randRange(rng, 0, 1);
+    s.dimAfterMin = randRange(rng, 0, 240);
+    s.dimLevel = randRange(rng, 0, 255);
 
     uint8_t buf[badge::SETTINGS_LEN];
     badge::encodeSettings(s, buf);

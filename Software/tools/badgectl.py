@@ -31,10 +31,12 @@ comet (px/s 5-60), beat (beat ratio 1.1-4.0), classic (colour period, s 0.3-10),
 hysteresis (1-20), threshold (all pads, 5-120), or one pad: play, rwd, fwd, vdn, vup, mute (5-120).
 Idle (no music): idle (as above), idle-speed (0.2-4.0, x normal speed), idle-minutes (1-60, per animation
 while cycling), idle-brightness (8-255).
+Newer firmware: palette (1-4 colours, e.g. palette=ff0000,ffaa00, or off for the built-in ones), beat-flash (on | off),
+dim-after (minutes without music or touch until the idle lights dim, 1-240, or off), dim-level (0-255, 0 = dark).
 
 The first time, pair: hold Play on the badge for 3 s (the lights pulse blue), then run any command
 that reads settings; macOS pairs on its own. The protocol is SPEC-BLE.md part P, amended to v2 by
-SPEC-IDLE.md part Q, in Software/led_fx_tests.
+SPEC-IDLE.md part Q and to v3 by SPEC-V3.md, in Software/led_fx_tests.
 """
 import argparse
 import asyncio
@@ -52,7 +54,8 @@ OTA_DATA = "3be38367-8c57-4f88-8836-1d8f82cade6e"
 PLAYER = "3be38368-8c57-4f88-8836-1d8f82cade6e"       # SPEC-PLAYER N1
 NOW_PLAYING = "3be38369-8c57-4f88-8836-1d8f82cade6e"
 LED_FRAME = "3be3836a-8c57-4f88-8836-1d8f82cade6e"
-CAPABILITIES = ["transport", "volume", "now playing", "LED frames", "sleep timer"]  # bits 0.. (N3)
+CAPABILITIES = ["transport", "volume", "now playing", "LED frames", "sleep timer", "palettes", "beat flash",
+                "dim when idle"]  # bits 0.. (SPEC-PLAYER N3, SPEC-V3 V8)
 SLEEP_STATES = ["off", "running", "fading", "asleep"]
 # command: (COMMAND byte, capability bit) (N4)
 PLAYER_COMMANDS = {"play": (0x20, 0), "next": (0x21, 0), "prev": (0x22, 0), "mute": (0x23, 1), "vol": (0x24, 1),
@@ -67,14 +70,20 @@ IMAGE_STATES = ["valid", "pending confirmation", "unknown"]
 MODES = ["gradient", "classic", "rainbow", "comets", "spectrum", "pulse", "mirror"]
 PAD_NAMES = ["play", "rwd", "fwd", "vdn", "vup", "mute"]
 IDLE_ANIMS = ["rainbow", "theater", "wipe", "scanner", "twinkle", "fire", "breathe", "comets", "cycle"]
-PROTO_VERSION, PROTO_VERSION_V1, SETTINGS_LEN, SETTINGS_LEN_V1, STATUS_LEN = 2, 1, 20, 16, 10
+PROTO_VERSION, STATUS_LEN = 3, 10
+SETTINGS_LENS = {1: 16, 2: 20, 3: 36}  # by version (SPEC-V3 V2)
+# setting: capability bit (SPEC-V3 V8)
+V3_SETTINGS = {"palette": 5, "beat-flash": 6, "dim-after": 7, "dim-level": 7}
 
-# byte: (name, min, max, default) -- SPEC-BLE.md P4 + SPEC-IDLE.md Q1
-FIELDS = [("version", 2, 2, 2), ("mode", 0, len(MODES) - 1, 0), ("brightness", 8, 255, 255), ("fallPxPerS", 5, 100, 25),
+# byte: (name, min, max, default) -- SPEC-BLE.md P4 + SPEC-IDLE.md Q1 + SPEC-V3.md V1
+FIELDS = [("version", 1, 3, 3), ("mode", 0, len(MODES) - 1, 0), ("brightness", 8, 255, 255), ("fallPxPerS", 5, 100, 25),
           ("peakHold10ms", 0, 200, 60), ("cometPxPerS", 5, 60, 20), ("beatRatioX10", 11, 40, 15),
           ("classicColor100ms", 3, 100, 15), ("volStep", 1, 32, 10)] + \
          [(f"touch_{p}", 5, 120, 20) for p in PAD_NAMES] + [("touchHysteresis", 1, 20, 3)] + \
-         [("idleAnim", 0, 8, 8), ("idleSpeedX10", 2, 40, 10), ("idleCycleMin", 1, 60, 2), ("idleBrightness", 8, 255, 255)]
+         [("idleAnim", 0, 8, 8), ("idleSpeedX10", 2, 40, 10), ("idleCycleMin", 1, 60, 2), ("idleBrightness", 8, 255, 255)] + \
+         [("paletteStops", 0, 4, 0)] + \
+         [(f"palette{i // 3}{'rgb'[i % 3]}", 0, 255, d) for i, d in enumerate(bytes.fromhex("3a1fffc81fe0ff2e88ff9a2e"))] + \
+         [("beatFlash", 0, 1, 0), ("dimAfterMin", 0, 240, 0), ("dimLevel", 0, 255, 32)]
 
 
 def clamp_field(i, v):
@@ -89,24 +98,19 @@ def defaults():
 
 
 def encode(values):
-    """Always the 20-byte v2 value (SPEC-IDLE Q1)."""
-    out = [clamp_field(i, v) for i, v in enumerate(values)]
-    out[0] = PROTO_VERSION
-    return bytes(out)
+    """The value in the version of values[0]: decode() keeps the one the badge uses, because older firmware drops
+    any other (SPEC-V3 V4)."""
+    return bytes(clamp_field(i, v) for i, v in enumerate(values[:SETTINGS_LENS[values[0]]]))
 
 
 def decode(data):
-    """-> (status, values): status 'ok' | 'badLength' | 'badVersion'. A 16-byte v1 value decodes with the idle
-    defaults (SPEC-IDLE Q1)."""
-    if data is None or len(data) not in (SETTINGS_LEN, SETTINGS_LEN_V1):
+    """-> (status, values): status 'ok' | 'badLength' | 'badVersion'. Always every field: those an older value does
+    not carry are the defaults. values[0] is the version that was read."""
+    if data is None or len(data) not in SETTINGS_LENS.values():
         return "badLength", None
-    v1 = len(data) == SETTINGS_LEN_V1
-    if data[0] != (PROTO_VERSION_V1 if v1 else PROTO_VERSION):
+    if SETTINGS_LENS.get(data[0]) != len(data):
         return "badVersion", None
-    values = [clamp_field(i, v) for i, v in enumerate(data)] if not v1 else \
-        [clamp_field(i, v) for i, v in enumerate(data)] + defaults()[SETTINGS_LEN_V1:]
-    values[0] = PROTO_VERSION
-    return "ok", values
+    return "ok", [clamp_field(i, v) for i, v in enumerate(data)] + defaults()[len(data):]
 
 
 def decode_status(data):
@@ -162,10 +166,11 @@ def player_command(cmd, value=None):
 
 
 def decode_player(data):
-    """SPEC-PLAYER N2: 9 bytes or more -> (capability bits, sleep state, seconds left, minutes set)."""
+    """SPEC-PLAYER N2: 9 bytes or more -> (capability bits, sleep state, seconds left, minutes set, lights
+    resting). Byte 9 is SPEC-V3 VA12; older firmware does not send it."""
     if len(data) < 9 or data[0] == 0:
         return None
-    return struct.unpack("<IBHB", bytes(data[1:9]))
+    return (*struct.unpack("<IBHB", bytes(data[1:9])), len(data) > 9 and bool(data[9] & 1))
 
 
 def decode_now_playing(data):
@@ -196,10 +201,12 @@ def show_now_playing(n):
 
 
 def show_player(p):
-    caps, state, left, minutes = p
+    caps, state, left, minutes, resting = p
     print("supports     " + (", ".join(c for i, c in enumerate(CAPABILITIES) if caps >> i & 1) or "nothing"))
     print(f"sleep timer  {SLEEP_STATES[state] if state < 4 else state}"
           + (f", {left // 60}:{left % 60:02d} left of {minutes} min" if state == 1 else ""))
+    if resting:
+        print("lights       resting (dimmed to off)")
 
 
 def show_settings(v):
@@ -217,10 +224,25 @@ def show_settings(v):
     print(f"idle-speed  {v[17] / 10:.1f}x")
     print(f"idle-minutes {v[18]}")
     print(f"idle-brightness {v[19]}")
+    if v[0] >= 3:
+        print("palette     " + (",".join(bytes(v[21 + 3 * i:24 + 3 * i]).hex() for i in range(v[20])) or "off"))
+        print(f"beat-flash  {'on' if v[33] else 'off'}")
+        print(f"dim-after   {f'{v[34]} min' if v[34] else 'off'}")
+        print(f"dim-level   {v[35]}")
+
+
+def parse_palette(text):
+    """'ff0000,#00ff00' -> [[255, 0, 0], [0, 255, 0]]; 'off' -> []"""
+    if text.lower() == "off":
+        return []
+    colours = [c.strip().lstrip("#") for c in text.split(",")]
+    if not 1 <= len(colours) <= 4 or any(len(c) != 6 or set(c.lower()) - set("0123456789abcdef") for c in colours):
+        raise SystemExit("palette takes 1 to 4 colours like ff0000,ffaa00, or off")
+    return [list(bytes.fromhex(c)) for c in colours]
 
 
 def apply_assignment(v, key, val):
-    """Set one `key=value` from the command line into the 20-value list (before clamping)."""
+    """Set one `key=value` from the command line into the list of values (before clamping)."""
     key = key.lower().replace("_", "-")
     if key == "mode":
         v[1] = MODES.index(val.lower()) if val.lower() in MODES else int(val)
@@ -253,6 +275,19 @@ def apply_assignment(v, key, val):
         v[18] = int(val)
     elif key == "idle-brightness":
         v[19] = int(val)
+    elif key == "palette":
+        stops = parse_palette(val)
+        v[20] = len(stops)
+        for i, stop in enumerate(stops):
+            v[21 + 3 * i:24 + 3 * i] = stop
+    elif key == "beat-flash":
+        if val.lower() not in ("on", "off"):
+            raise SystemExit("beat-flash takes on or off")
+        v[33] = int(val.lower() == "on")
+    elif key == "dim-after":
+        v[34] = 0 if val.lower() == "off" else int(val)
+    elif key == "dim-level":
+        v[35] = int(val)
     else:
         raise SystemExit(f"unknown setting '{key}' (see --help)")
 
@@ -269,8 +304,26 @@ def selftest():
     # SPEC-IDLE Q4 (protocol v2); the P7 v1 vectors remain valid decode inputs.
     w1 = h("02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF")
     v1 = h("01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03")
-    check("W1", encode(defaults()) == w1)
-    check("W2", decode(v1) == ("ok", defaults()) and decode(w1) == ("ok", defaults()))
+    vv1 = h("03 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20")
+    check("VV1", encode(defaults()) == vv1 and decode(vv1) == ("ok", defaults()))
+    check("W2", decode(v1) == ("ok", [1] + defaults()[1:]) and decode(w1) == ("ok", [2] + defaults()[1:]))
+    check("W1 and V1 are written back in their own version (SPEC-V3 V4)",
+          encode(decode(w1)[1]) == w1 and encode(decode(v1)[1]) == v1)
+    vv2 = h("03 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08 04 01 02 03 04 05 06 07 08 09 0A 0B FF 01 F0 FF")
+    st, v = decode(h("03 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00 05 01 02 03 04 05 06 07 08 09 0A 0B FF 02"
+                     " F1 FF"))
+    check("VV2", st == "ok" and encode(v) == vv2)
+    check("VV3", all(decode(bytes([k]) + bytes(n - 1))[0] == "badLength" for n in (15, 17, 19, 21, 35, 37) for k in (1, 2, 3))
+          and decode(b"\x02" + vv1[1:])[0] == decode(b"\x03" + w1[1:])[0] == decode(b"\x03" + v1[1:])[0] == "badVersion")
+    check("VV5", encode([2] + v[1:]) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"))
+    check("VV6", decode_player(h("01 FF 00 00 00 00 00 00 00")) == (0xFF, 0, 0, 0, False) and len(CAPABILITIES) == 8)
+    vv8 = h("01 FF 00 00 00 00 00 00 00 01")
+    check("VV8", decode_player(vv8) == (0xFF, 0, 0, 0, True) and not decode_player(vv8[:9])[4]
+          and not decode_player(vv8[:9] + b"\xFE")[4])
+    v = defaults()
+    for kv in (("palette", "#FF0000,00ff7f"), ("beat-flash", "on"), ("dim-after", "5"), ("dim-level", "0")):
+        apply_assignment(v, *kv)
+    check("v3 settings", encode(v) == vv1[:20] + h("02 FF 00 00 00 FF 7F FF 2E 88 FF 9A 2E 01 05 00"))
     st, v = decode(h("02 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00"))
     check("W3", st == "ok" and encode(v) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"))
     check("W4", decode(w1[:19])[0] == "badLength" and decode(w1 + b"\0")[0] == "badLength"
@@ -286,14 +339,14 @@ def selftest():
     st, v = decode(x2)
     check("X2", st == "ok" and v[1] == 6 and encode(v) == x2 and decode(bytes([w1[0], 7]) + w1[2:])[1][1] == 0)
     st, v = decode(h("01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF"))
-    check("V2 as v1 input", st == "ok" and encode(v) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF"))
+    check("V2 as v1 input", st == "ok" and encode(v) == h("01 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14"))
     check("V4", decode_pads(h("3D 00 4B 00 39 00 E8 03 FF FF 00 00 21")) ==
           ([61, 75, 57, 1000, 65535, 0], [True, False, False, False, False, True]))
     # SPEC-PLAYER NV1..NV7
     nv1, nv2 = h("01 1F 00 00 00 00 00 00 00"), h("01 1F 00 00 00 01 08 07 1E")
-    check("NV1", decode_player(nv1) == (0x1F, 0, 0, 0))
-    check("NV2", decode_player(nv2) == (0x1F, 1, 1800, 30))
-    check("NV3", decode_player(nv2 + b"\xAA") == (0x1F, 1, 1800, 30) and decode_player(nv1[:8]) is None
+    check("NV1", decode_player(nv1) == (0x1F, 0, 0, 0, False))
+    check("NV2", decode_player(nv2) == (0x1F, 1, 1800, 30, False))
+    check("NV3", decode_player(nv2 + b"\xAA") == (0x1F, 1, 1800, 30, False) and decode_player(nv1[:8]) is None
           and decode_player(b"\0" + nv1[1:]) is None
           and decode_player(h("01 1F 00 00 80 00 00 00 00"))[0] == 0x8000001F)
     check("NV4", decode_now_playing(h("01 00 00 00 00 00 00 00")) == ("", "", "", 0))
@@ -521,7 +574,7 @@ async def read_player(client, bit=None):
     p = None
     if client.services.get_characteristic(PLAYER) is not None:
         p = decode_player(await client.read_gatt_char(PLAYER))
-    p = p or (0, 0, 0, 0)
+    p = p or (0, 0, 0, 0, False)
     if bit is not None and not p[0] >> bit & 1:
         raise SystemExit(f"This badge's firmware does not support this ({CAPABILITIES[bit]}). Update it first.")
     return p
@@ -595,6 +648,9 @@ async def run(args):
             for kv in pairs:
                 if len(kv) != 2:
                     raise SystemExit(f"expected name=value, got '{kv[0]}'")
+                bit = V3_SETTINGS.get(kv[0].lower().replace("_", "-"))
+                if bit is not None:
+                    await read_player(client, bit)  # exits when this badge does not have it
                 apply_assignment(v, *kv)
             if any(kv[0].lower() == "mode" for kv in pairs):
                 s = decode_status(await client.read_gatt_char(STATUS))

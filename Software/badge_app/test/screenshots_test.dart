@@ -76,6 +76,14 @@ void main() {
     await _shot(tester, '02e-live-older-firmware');
   });
 
+  testWidgets('live: lights resting', (tester) async {
+    final l = link(now: status(playing: false, idleAnim: 5));
+    await pumpApp(tester, l);
+    l.pushPlayerState(const PlayerState(capabilities: PlayerState.allCapabilities, lightsOff: true));
+    await settle(tester);
+    await _shot(tester, '02f-live-resting');
+  });
+
   testWidgets('sleep timer', (tester) async {
     await pumpApp(tester, link());
     await tapKey(tester, 'tab-device');
@@ -110,6 +118,24 @@ void main() {
     await settle(tester);
     await tapKey(tester, 'segment-idle');
     await _shot(tester, '03c-studio-idle');
+  });
+
+  testWidgets('palette and dimming', (tester) async {
+    final l = link(settings: BadgeSettings(mode: 0, brightness: 158, fallPxPerS: 50, beatFlash: true, dimAfterMin: 10)
+      ..activePalette = <int>[0x20C0FF, 0xB020FF, 0xFF6020]);
+    await pumpApp(tester, l);
+    await tapKey(tester, 'tab-studio');
+    await _shot(tester, '03d-studio-palette');
+    await tester.drag(find.byKey(const Key('palette-Ocean')), const Offset(-800, 0));
+    await settle(tester);
+    await _shot(tester, '03e-studio-palette-yours');
+    await tapKey(tester, 'palette-edit');
+    await tapKey(tester, 'color-1');
+    await _shot(tester, '03f-palette-editor');
+    await tapKey(tester, 'palette-done');
+    await tapKey(tester, 'tab-device');
+    await tapKey(tester, 'row-dim');
+    await _shot(tester, '04g-dim-when-idle');
   });
 
   testWidgets('device', (tester) async {

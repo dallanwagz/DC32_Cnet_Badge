@@ -9,8 +9,8 @@ import 'package:flutter/services.dart';
 import '../badge_link.dart';
 import '../ota_updater.dart';
 import '../protocol.dart';
-import 'extras.dart';
 import 'firmware_bundle.dart';
+import 'palettes.dart';
 import 'player.dart';
 import 'presets.dart';
 import 'screen_awake.dart';
@@ -53,7 +53,6 @@ class BadgeController extends ChangeNotifier {
     required this.link,
     required KeyValueStore store,
     this.firmwareLoader = loadBundledFirmware,
-    this.extrasBuilder = noExtras,
     this.screenAwake = const PhoneScreenAwake(),
   }) : _store = AppStore(store) {
     _sync = SettingsSync(
@@ -91,7 +90,6 @@ class BadgeController extends ChangeNotifier {
 
   final BadgeLink link;
   final BundledFirmwareLoader firmwareLoader;
-  final BadgeExtrasBuilder extrasBuilder;
   final ScreenAwake screenAwake;
   final AppStore _store;
   late final SettingsSync _sync;
@@ -114,6 +112,7 @@ class BadgeController extends ChangeNotifier {
   bool _updatesUnavailable = false;
   BundledFirmware? _bundle;
   List<LightingPreset> _presets = <LightingPreset>[];
+  List<int> _ownPalette = <int>[];
   bool _updating = false;
 
   /// The link's own last word; matters after an update, which hides losses from [_onLost].
@@ -138,7 +137,11 @@ class BadgeController extends ChangeNotifier {
   bool get updatesUnavailable => _updatesUnavailable;
   BundledFirmware? get bundle => _bundle;
   List<LightingPreset> get presets => List<LightingPreset>.unmodifiable(_presets);
-  BadgeExtras get extras => extrasBuilder(link, _status, _info);
+
+  /// The person's own palette (SPEC-V3 A33, VA5): the one on the badge when that is not a preset, else the one kept on
+  /// the phone. Empty when there is none.
+  List<int> get ownPalette => _paletteIsOwn ? settings.activePalette : _ownPalette;
+  bool get _paletteIsOwn => presetOf(settings.activePalette) == null;
 
   bool get updateAvailable =>
       _info != null && _bundle != null && _bundle!.manifest.build > _info!.build;
@@ -152,8 +155,16 @@ class BadgeController extends ChangeNotifier {
   /// The badge is showing an idle animation now (L7).
   bool get idleShowing {
     final s = _status;
-    return connected && !player.asleep && s != null && !(s.a2dpConnected && s.playing) && !(s.a2dpConnected && s.muted);
+    return connected && !player.asleep && !player.lightsOff && s != null && _idlePicture(s);
   }
+
+  /// The badge's lights are dark on purpose: asleep, or dimmed to off while idle (SPEC-V3 VA13).
+  bool get lightsResting {
+    final s = _status;
+    return connected && s != null && (player.asleep || player.lightsOff && _idlePicture(s));
+  }
+
+  static bool _idlePicture(BadgeStatus s) => !(s.a2dpConnected && (s.playing || s.muted));
 
   void _changed() {
     if (!_disposed) notifyListeners();
@@ -170,6 +181,7 @@ class BadgeController extends ChangeNotifier {
   Future<void> start() async {
     _badge = await _store.loadBadge();
     _presets = await _store.loadPresets();
+    _ownPalette = await _store.loadPalette();
     final last = await _store.loadSettings();
     if (_disposed) return;
     if (last != null) _sync.show(last);
@@ -555,7 +567,7 @@ class BadgeController extends ChangeNotifier {
     _presets = <LightingPreset>[
       for (final p in _presets)
         if (p.name != name) p,
-      LightingPreset.capture(name, settings),
+      LightingPreset.capture(name, settings, palette: player.hasPalette, beatFlash: player.hasBeatFlash),
     ];
     _presetsChanged();
   }
@@ -568,7 +580,35 @@ class BadgeController extends ChangeNotifier {
     _presetsChanged();
   }
 
-  void applyPreset(LightingPreset preset) => edit(preset.applyTo);
+  void applyPreset(LightingPreset preset) {
+    _keepOwnPalette();
+    edit((s) => preset.applyTo(s, palette: player.hasPalette, beatFlash: player.hasBeatFlash));
+  }
+
+  bool presetMatches(LightingPreset preset) =>
+      preset.matches(settings, palette: player.hasPalette, beatFlash: player.hasBeatFlash);
+
+  /// Uses [stops], which may be none; the person's own palette stays available (SPEC-V3 A32, A33).
+  void choosePalette(List<int> stops) {
+    _keepOwnPalette();
+    edit((s) => s.activePalette = stops);
+  }
+
+  /// A change in the editor: it is the person's own palette now (A34).
+  void editPalette(List<int> stops, {bool done = true}) {
+    if (done) _saveOwnPalette(stops);
+    edit((s) => s.activePalette = stops, done: done);
+  }
+
+  /// Before another one replaces it: a palette that came from elsewhere is kept if the phone has none (VA5).
+  void _keepOwnPalette() {
+    if (_paletteIsOwn && _ownPalette.isEmpty) _saveOwnPalette(settings.activePalette);
+  }
+
+  void _saveOwnPalette(List<int> stops) {
+    _ownPalette = <int>[...stops];
+    unawaited(_store.savePalette(_ownPalette));
+  }
 
   void _presetsChanged() {
     unawaited(_store.savePresets(_presets));
