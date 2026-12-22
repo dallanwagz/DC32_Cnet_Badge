@@ -6,12 +6,15 @@ import '../badge_link.dart';
 import '../protocol.dart';
 import 'firmware_section.dart';
 
-/// The four LED modes of the badge, in settings order (P4 byte 1).
+/// The LED modes of the badge, in settings order (P4 byte 1).
 const List<String> ledModeNames = <String>[
   'Gradient',
   'Classic',
   'Rainbow',
   'Comets',
+  'Spectrum',
+  'Bass pulse',
+  'Mirror',
 ];
 
 /// Pad names in pad order (P4, P5).
@@ -393,7 +396,8 @@ class _BadgeScreenState extends State<BadgeScreen>
           spacing: 12,
           runSpacing: 12,
           children: <Widget>[
-            for (var i = 0; i < ledModeNames.length; i++)
+            // Only the modes this badge has (SPEC.md Y12); every firmware has the first four
+            for (var i = 0; i < ledModeNames.length && i < (_status?.modes ?? 4); i++)
               _ModeCard(
                 key: Key('mode-card-$i'),
                 name: ledModeNames[i],

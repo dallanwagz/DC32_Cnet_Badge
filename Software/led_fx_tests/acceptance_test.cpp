@@ -643,10 +643,12 @@ void test_r11_mode_overlay_and_wraps() {
   r.setMode(ledfx::MODE_GRADIENT);
   ledfx::Rgb out[ledfx::NUM_LEDS];
 
-  const ledfx::Mode expectedNext[4] = {
-      ledfx::MODE_CLASSIC, ledfx::MODE_RAINBOW, ledfx::MODE_COMET, ledfx::MODE_GRADIENT};
+  // SPEC M1 (2026-12-22): seven modes
+  const ledfx::Mode expectedNext[7] = {
+      ledfx::MODE_CLASSIC, ledfx::MODE_RAINBOW, ledfx::MODE_COMET, ledfx::MODE_SPECTRUM,
+      ledfx::MODE_PULSE, ledfx::MODE_MIRROR, ledfx::MODE_GRADIENT};
   uint32_t t = 0u;
-  for (int step = 0; step < 4; ++step) {
+  for (int step = 0; step < 7; ++step) {
     t += 2000u;
     r.nextMode(t);
     CHECK(r.mode() == expectedNext[step]);
@@ -659,9 +661,9 @@ void test_r11_mode_overlay_and_wraps() {
     }
   }
 
-  const ledfx::Mode expectedPrev[4] = {
-      ledfx::MODE_COMET, ledfx::MODE_RAINBOW, ledfx::MODE_CLASSIC, ledfx::MODE_GRADIENT};
-  for (int step = 0; step < 4; ++step) {
+  const ledfx::Mode expectedPrev[7] = {
+      ledfx::MODE_MIRROR, ledfx::MODE_PULSE, ledfx::MODE_SPECTRUM, ledfx::MODE_COMET, ledfx::MODE_RAINBOW, ledfx::MODE_CLASSIC, ledfx::MODE_GRADIENT};
+  for (int step = 0; step < 7; ++step) {
     t += 2000u;
     r.prevMode(t);
     CHECK(r.mode() == expectedPrev[step]);

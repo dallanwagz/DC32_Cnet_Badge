@@ -11,7 +11,7 @@ struct FieldLimit { uint8_t min, max, def; };
 // byte 0 is the version, fixed at PROTO_VERSION. Bytes 16..19 are v2 (SPEC-IDLE Q1).
 const FieldLimit kLimits[SETTINGS_LEN] = {
   { 1,   1,   1 },  // 0  version
-  { 0,   3,   0 },  // 1  mode
+  { 0,   ledfx::MODE_COUNT - 1, 0 },  // 1  mode
   { 8,   255, 255 },  // 2  brightness
   { 5,   100, 25 },   // 3  fallPxPerS
   { 0,   200, 60 },   // 4  peakHold10ms
@@ -32,7 +32,7 @@ const FieldLimit kLimits[SETTINGS_LEN] = {
   { 8,   255, 255 },  // 19 idleBrightness
 };
 
-// P4: every field is clamped to its limits, except mode, which becomes 0 when > 3.
+// P4: every field is clamped to its limits, except mode, which becomes 0 when out of range.
 // (idleAnim above 8 clamps to 8, which is its max, so the general rule covers it.)
 uint8_t clampField(int index, uint8_t v) {
   const FieldLimit &l = kLimits[index];
@@ -152,7 +152,7 @@ void encodePads(const uint16_t raw[NUM_PADS], uint8_t pressedMask, uint8_t out[P
 
 void encodeStatus(const Status &st, uint8_t out[STATUS_LEN]) {
   out[0] = PROTO_VERSION;
-  out[1] = st.mode > 3 ? 0 : st.mode;
+  out[1] = st.mode >= (uint8_t)ledfx::MODE_COUNT ? 0 : st.mode;
   out[2] = st.connected ? 1 : 0;
   out[3] = st.playing ? 1 : 0;
   out[4] = st.muted ? 1 : 0;

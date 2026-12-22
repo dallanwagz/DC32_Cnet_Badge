@@ -42,7 +42,7 @@ const int commandResetSettings = 0x01;
 const int commandForgetAllPhones = 0x02;
 
 /// Number of LED modes.
-const int modeCount = 4;
+const int modeCount = 7;
 
 /// Size of a SETTINGS value in bytes.
 const int settingsLength = 20;
@@ -98,7 +98,7 @@ class SettingsLimits {
   const SettingsLimits._();
 
   static const FieldLimits mode =
-      FieldLimits(0, 3, 0, 'Mode');
+      FieldLimits(0, modeCount - 1, 0, 'Mode');
   static const FieldLimits brightness =
       FieldLimits(8, 255, 255, 'Brightness');
   static const FieldLimits fallPxPerS =
@@ -265,7 +265,7 @@ class BadgeSettings {
 
   /// Decodes 16 or 20 bytes per P4: length != 16/20 -> badLength,
   /// byte 0 != protoVersion/protoVersionV1 -> badVersion, otherwise
-  /// every field is clamped to its limits, except mode which becomes 0 when > 3.
+  /// every field is clamped to its limits, except mode which becomes 0 when out of range.
   static DecodeResult decode(List<int> bytes) {
     if (bytes.length != settingsLength && bytes.length != settingsLengthV1) {
       return const DecodeResult.badLength();

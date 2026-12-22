@@ -23,6 +23,7 @@ ESP32-A2DP 1.7.x (see Software/Notes.txt and Docs/programming.md).
 #include <BLESecurity.h>
 #include "BluetoothA2DPSink.h"
 #include "led_fx.h"
+#include "audio_bands.h"
 #include "badge_settings.h"
 #include "ota_service.h"
 #include "fw_version.h"
@@ -135,6 +136,17 @@ int volumeBeforeMute = VOL_MAX / 2;
 portMUX_TYPE audioPeakMux = portMUX_INITIALIZER_UNLOCKED;
 uint16_t audioPeak = 0;      // guarded by audioPeakMux
 uint16_t audioBassPeak = 0;  // guarded by audioPeakMux, low-passed peak
+uint8_t audioBands[bands::NUM_BANDS] = {};  // guarded by audioPeakMux, band levels (SPEC F8)
+bool audioBandsFresh = false;               // guarded by audioPeakMux
+uint32_t audioBandsTag = 0;                 // guarded by audioPeakMux, the bandsGeneration they belong to
+uint32_t audioCbMaxUs = 0;     // guarded by audioPeakMux, callback cost since the last debug line (I22)
+uint32_t audioCbMaxBytes = 0;  // guarded by audioPeakMux
+uint32_t audioCbCount = 0;     // guarded by audioPeakMux
+std::atomic<bool> bandsWanted(false);  // written by loop(): a band mode is showing music (I20)
+// Goes up whenever the audio before and after must not mix: analysis switched on (loop()), or the stream or
+// connection changed state (Bluetooth callbacks). The analyser then starts afresh (Y11).
+std::atomic<uint32_t> bandsGeneration(0);
+bands::Analyzer bandAnalyzer;  // only the Bluetooth task touches it
 std::atomic<int> avrcPlayStatus(-1);  // esp_avrc_playback_stat_t, -1 = phone hasn't said
 // Until the phone or a pad sets a volume, the library reports 0 but plays at
 // full volume (its volume control is off), so track whether a volume is set.
@@ -205,6 +217,7 @@ uint8_t cassetteIndex = 2;  // first step lights CASSPIN_C
 void audioLevelReader(const uint8_t *data, uint32_t len) {
 	// Low-pass filter state, kept across calls to give a cheap bass band
 	static float lp = 0.0f;
+	const uint32_t startedAt = micros();
 
 	const int16_t *samples = (const int16_t *)data;
 	uint32_t count = len / sizeof(int16_t);
@@ -227,7 +240,29 @@ void audioLevelReader(const uint8_t *data, uint32_t len) {
 	if (peak > 32767) peak = 32767;
 	if (bassPeak > 32767) bassPeak = 32767;
 
+	// The spectrum, only while a mode shows it (I20). A new generation or sample rate starts it afresh (Y11).
+	uint8_t levels[bands::NUM_BANDS];
+	int ticks = 0;
+	uint32_t generation = 0;
+	if (bandsWanted) {
+		generation = bandsGeneration;  // read after bandsWanted: loop() raises it first
+		bandAnalyzer.sync(generation, a2dp_sink.sample_rate());
+		ticks = bandAnalyzer.process(samples, count / 2, levels);
+	}
+	const uint32_t tookUs = micros() - startedAt;
+
 	portENTER_CRITICAL(&audioPeakMux);
+	if (ticks > 0) {
+		const bool merge = audioBandsFresh && audioBandsTag == generation;
+		for (int i = 0; i < bands::NUM_BANDS; i++) {
+			if (!merge || levels[i] > audioBands[i]) audioBands[i] = levels[i];
+		}
+		audioBandsFresh = true;
+		audioBandsTag = generation;
+	}
+	if (tookUs > audioCbMaxUs) audioCbMaxUs = tookUs;
+	if (len > audioCbMaxBytes) audioCbMaxBytes = len;
+	audioCbCount++;
 	if (peak > audioPeak) audioPeak = peak;
 	if (bassPeak > audioBassPeak) audioBassPeak = bassPeak;
 	portEXIT_CRITICAL(&audioPeakMux);
@@ -246,6 +281,13 @@ void connectionStateChanged(esp_a2d_connection_state_t state, void *) {
 	if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
 		avrcPlayStatus = -1;
 	}
+	bandsGeneration++;
+}
+
+// The stream started, stopped or was suspended. The phone may keep reporting "playing" throughout, and it can all
+// happen between two LED frames, so loop() cannot be the one to notice (Y11).
+void audioStateChanged(esp_a2d_audio_state_t, void *) {
+	bandsGeneration++;
 }
 
 
@@ -375,7 +417,7 @@ void loadSettings() {
 	settings = badge::defaults();
 	if (prefs.isKey("mode")) {
 		uint8_t oldMode = prefs.getUChar("mode", (uint8_t)ledfx::MODE_GRADIENT);
-		settings.mode = oldMode > 3 ? 0 : oldMode;
+		settings.mode = oldMode > 3 ? 0 : oldMode;  // those badges had four modes (I23)
 	}
 }
 
@@ -861,11 +903,16 @@ void bleLoop(uint32_t now) {
 // ---------------------------------------------------------------------------
 
 void updateLeds(uint32_t now) {
+	uint8_t newBands[bands::NUM_BANDS];
 	portENTER_CRITICAL(&audioPeakMux);
 	uint16_t peak = audioPeak;
 	uint16_t bassPeak = audioBassPeak;
 	audioPeak = 0;
 	audioBassPeak = 0;
+	bool bandsFresh = audioBandsFresh;
+	uint32_t bandsTag = audioBandsTag;
+	audioBandsFresh = false;
+	memcpy(newBands, audioBands, sizeof(newBands));
 	portEXIT_CRITICAL(&audioPeakMux);
 
 	ledfx::Inputs in;
@@ -876,6 +923,15 @@ void updateLeds(uint32_t now) {
 	in.playing = isPlaying();
 	in.muted = muted;
 	in.volume = (uint8_t)currentVolume();
+
+	// Switch the band analysis on and off with what is shown (I20, Y11)
+	static bands::Hold bandHold;
+	const bool wantBands = ledfx::modeUsesBands(renderer.mode()) && in.connected && in.playing && !in.muted;
+	if (wantBands != bandsWanted) {
+		if (wantBands) bandsGeneration++;  // before bandsWanted, so the callback sees both
+		bandsWanted = wantBands;
+	}
+	bandHold.update(bandsFresh && wantBands, bandsTag, bandsGeneration, newBands, now, in.bands);
 
 	ledfx::Rgb frame[ledfx::NUM_LEDS];
 	renderer.render(in, frame);
@@ -940,6 +996,12 @@ void debug(uint32_t now) {
 	if (now - lastPrint < DEBUG_INTERVAL_MS) return;
 	lastPrint = now;
 
+	// Audio callback cost since the last line (I22)
+	portENTER_CRITICAL(&audioPeakMux);
+	uint32_t cbUs = audioCbMaxUs, cbBytes = audioCbMaxBytes, cbCount = audioCbCount;
+	audioCbMaxUs = audioCbMaxBytes = audioCbCount = 0;
+	portEXIT_CRITICAL(&audioPeakMux);
+
 	esp_power_level_t txMin = ESP_PWR_LVL_N12, txMax = ESP_PWR_LVL_N12;
 	bool txKnown = esp_bredr_tx_power_get(&txMin, &txMax) == ESP_OK;
 
@@ -952,10 +1014,11 @@ void debug(uint32_t now) {
 		Serial.printf("%s:%u%s ", buttons[id].name, buttons[id].raw,
 			buttons[id].pressed ? "*" : "");
 	}
-	Serial.printf("| led:%d ble:%d pair:%d bonds:%d ota:%d img:%d fw:%s\n", (int)renderer.mode(),
+	Serial.printf("| led:%d ble:%d pair:%d bonds:%d ota:%d img:%d fw:%s cb:%uus/%uB x%u bands:%d\n", (int)renderer.mode(),
 		bleServer != nullptr ? bleServer->getConnectedCount() : 0,
 		(int)pairingGate.secondsLeft(now),
-		(int)esp_ble_get_bond_device_num(), (int)otasvc::otaState(), (int)otasvc::imageState(), FW_VERSION);
+		(int)esp_ble_get_bond_device_num(), (int)otasvc::otaState(), (int)otasvc::imageState(), FW_VERSION,
+		(unsigned)cbUs, (unsigned)cbBytes, (unsigned)cbCount, bandsWanted.load() ? 1 : 0);
 #endif
 }
 
@@ -999,6 +1062,7 @@ void setup() {
 	a2dp_sink.set_stream_reader(audioLevelReader, true);
 	a2dp_sink.set_avrc_rn_playstatus_callback(playStatusChanged);
 	a2dp_sink.set_on_connection_state_changed(connectionStateChanged);
+	a2dp_sink.set_on_audio_state_changed(audioStateChanged);
 	a2dp_sink.set_on_volumechange(remoteVolumeChanged);
 	a2dp_sink.start(BT_DEVICE_NAME);
 

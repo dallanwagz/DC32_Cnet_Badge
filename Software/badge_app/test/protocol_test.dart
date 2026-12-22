@@ -129,7 +129,14 @@ void main() {
       expect(status.muted, isTrue);
       expect(status.volume, 127);
       expect(status.pairingSecondsLeft, 60);
-      expect(status.modes, 4);
+      expect(status.modes, 4); // a badge from before the band modes
+    });
+
+    test('X1 status with seven modes (SPEC.md, band modes)', () {
+      final status = BadgeStatus.decode(hex('02 02 01 00 01 7F 3C 07 08 05'));
+      expect(status!.mode, 2);
+      expect(status.modes, modeCount);
+      expect(modeCount, 7);
     });
 
     test('V6 decode(V1) = defaults, and round trip of many settings', () {
@@ -146,7 +153,7 @@ void main() {
 
       for (var n = 0; n < 500; n++) {
         final s = BadgeSettings(
-          mode: next(0, 3),
+          mode: next(0, 6),
           brightness: next(8, 255),
           fallPxPerS: next(5, 100),
           peakHold10ms: next(0, 200),
@@ -234,10 +241,11 @@ void main() {
       if (max + 1 <= 255) checkByte(index, max + 1, max);
     }
 
-    test('mode: 0..3, out of range -> 0', () {
+    test('mode: 0..6, out of range -> 0', () {
       checkByte(1, 0, 0);
       checkByte(1, 3, 3);
-      checkByte(1, 4, 0);
+      checkByte(1, 6, 6); // X2
+      checkByte(1, 7, 0);
       checkByte(1, 255, 0);
     });
 
@@ -291,7 +299,7 @@ void main() {
   group('limits table', () {
     test('matches P4', () {
       expect(SettingsLimits.mode.min, 0);
-      expect(SettingsLimits.mode.max, 3);
+      expect(SettingsLimits.mode.max, 6);
       expect(SettingsLimits.mode.defaultValue, 0);
 
       expect(SettingsLimits.brightness.min, 8);

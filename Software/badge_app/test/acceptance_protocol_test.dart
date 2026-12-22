@@ -47,7 +47,7 @@ void main() {
   test('V6 decode(V1) == defaults and round trip', () {
     final d = BadgeSettings.decode(hex('01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03')).settings!;
     expect(d.encode().toList(), BadgeSettings.defaults().encode().toList());
-    for (var m = 0; m < 4; m++) {
+    for (var m = 0; m < 7; m++) {
       for (final b in [8, 100, 255]) {
         final s = BadgeSettings.defaults()..mode = m..brightness = b..touchThreshold = [5, 6, 7, 118, 119, 120];
         expect(BadgeSettings.decode(s.encode()).settings!.encode().toList(), s.encode().toList());
