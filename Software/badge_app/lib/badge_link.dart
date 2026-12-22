@@ -112,6 +112,27 @@ abstract class BadgeLink {
   /// badge refuses pairing.
   Future<void> sendCommand(int command);
 
+  /// Writes a whole COMMAND value (SPEC-PLAYER N4). Prefer the named methods in [BadgePlayerCommands].
+  Future<void> writeCommand(List<int> bytes);
+
+  /// Reads PLAYER (N2). [PlayerState.unsupported] when the badge has no such characteristic; never pairs.
+  Future<PlayerState> readPlayerState();
+
+  /// PLAYER notifications (N17), starting with the current value. Only on a badge that has PLAYER.
+  Stream<PlayerState> playerStateUpdates();
+
+  /// Reads NOW_PLAYING (N5). Needs [PlayerState.hasNowPlaying].
+  Future<NowPlaying> readNowPlaying();
+
+  /// NOW_PLAYING notifications, starting with the current value. Needs [PlayerState.hasNowPlaying]. Emits a
+  /// [PairingRefusedException] error when the badge refuses pairing.
+  Stream<NowPlaying> nowPlayingUpdates();
+
+  /// What the LEDs show, up to 10 per second (N13). Needs [PlayerState.hasLedFrames]. Listen only while a live
+  /// meter is visible (N21). Silent during firmware updates. Emits a [PairingRefusedException] error when the badge
+  /// refuses pairing.
+  Stream<LedFrame> ledFrames();
+
   /// STATUS notifications (P3).
   Stream<BadgeStatus> statusUpdates();
 
@@ -142,6 +163,21 @@ abstract class BadgeLink {
 
   /// Asks for a large ATT MTU and returns the one in use (G9).
   Future<int> negotiateMtu();
+}
+
+/// The player commands (SPEC-PLAYER N4). They have no reply: watch STATUS and PLAYER for the effect.
+extension BadgePlayerCommands on BadgeLink {
+  Future<void> playPause() => writeCommand(const <int>[commandPlayPause]);
+  Future<void> nextTrack() => writeCommand(const <int>[commandNextTrack]);
+  Future<void> previousTrack() => writeCommand(const <int>[commandPreviousTrack]);
+  Future<void> toggleMute() => writeCommand(const <int>[commandMuteToggle]);
+
+  /// Sets the volume, 0..127. During a drag the badge keeps only the newest value it has not applied yet.
+  Future<void> setVolume(int volume) => writeCommand(setVolumeCommand(volume));
+
+  /// Starts (or restarts) the sleep timer, 1..240 minutes.
+  Future<void> startSleepTimer(int minutes) => writeCommand(sleepStartCommand(minutes));
+  Future<void> cancelSleepTimer() => writeCommand(const <int>[commandSleepCancel]);
 }
 
 /// The badge offers no firmware update characteristics, or this phone still has the badge's old Bluetooth
@@ -179,6 +215,9 @@ class ReactiveBleBadgeLink implements BadgeLink {
   static final Uuid _infoUuid = Uuid.parse(infoCharacteristicUuid);
   static final Uuid _otaControlUuid = Uuid.parse(otaControlCharacteristicUuid);
   static final Uuid _otaDataUuid = Uuid.parse(otaDataCharacteristicUuid);
+  static final Uuid _playerUuid = Uuid.parse(playerCharacteristicUuid);
+  static final Uuid _nowPlayingUuid = Uuid.parse(nowPlayingCharacteristicUuid);
+  static final Uuid _ledFrameUuid = Uuid.parse(ledFrameCharacteristicUuid);
 
   String? _deviceId;
   StreamSubscription<ConnectionStateUpdate>? _connectionSub;
@@ -311,6 +350,9 @@ class ReactiveBleBadgeLink implements BadgeLink {
               _infoUuid,
               _otaControlUuid,
               _otaDataUuid,
+              _playerUuid,
+              _nowPlayingUuid,
+              _ledFrameUuid,
             ],
           },
           connectionTimeout: const Duration(seconds: 15),
@@ -377,12 +419,63 @@ class ReactiveBleBadgeLink implements BadgeLink {
       });
 
   @override
-  Future<void> sendCommand(int command) => _guard(() async {
-        await _ble.writeCharacteristicWithResponse(
-          _commandChar,
-          value: Uint8List.fromList(<int>[command & 0xFF]),
-        );
+  Future<void> sendCommand(int command) => writeCommand(<int>[command & 0xFF]);
+
+  @override
+  Future<void> writeCommand(List<int> bytes) => _guard(() async {
+        await _ble.writeCharacteristicWithResponse(_commandChar, value: bytes);
       });
+
+  @override
+  Future<PlayerState> readPlayerState() async {
+    // The service table decides, not the wording of a read error (N19)
+    final services = await _ble.getDiscoveredServices(_id);
+    final present = services.any((service) =>
+        service.id == _serviceUuid && service.characteristics.any((c) => c.id == _playerUuid));
+    if (!present) return PlayerState.unsupported;
+    final bytes = await _ble.readCharacteristic(_characteristic(_playerUuid, _id));
+    final state = PlayerState.decode(bytes);
+    if (state == null) throw BadgeLinkException('Bad PLAYER value, ${bytes.length} bytes');
+    return state;
+  }
+
+  @override
+  Stream<PlayerState> playerStateUpdates() => _ble
+      .subscribeToCharacteristic(_characteristic(_playerUuid, _id))
+      .map(PlayerState.decode)
+      .where((s) => s != null)
+      .cast<PlayerState>();
+
+  @override
+  Future<NowPlaying> readNowPlaying() => _guard(() async {
+        final bytes = await _ble.readCharacteristic(_characteristic(_nowPlayingUuid, _id));
+        final now = NowPlaying.decode(bytes);
+        if (now == null) throw BadgeLinkException('Bad NOW_PLAYING value, ${bytes.length} bytes');
+        return now;
+      });
+
+  @override
+  Stream<NowPlaying> nowPlayingUpdates() async* {
+    final characteristic = _characteristic(_nowPlayingUuid, _id);
+    await negotiateMtu();  // N20
+    // A value cut short by a small MTU does not decode: read the whole one instead (N5)
+    yield* _ble
+        .subscribeToCharacteristic(characteristic)
+        .handleError(_throwPairingRefused)
+        .asyncMap((bytes) async => NowPlaying.decode(bytes) ?? await readNowPlaying());
+  }
+
+  @override
+  Stream<LedFrame> ledFrames() async* {
+    final characteristic = _characteristic(_ledFrameUuid, _id);
+    await negotiateMtu();  // N20: below 28 the badge sends no frames
+    yield* _ble
+        .subscribeToCharacteristic(characteristic)
+        .handleError(_throwPairingRefused)
+        .map(LedFrame.decode)
+        .where((f) => f != null)
+        .cast<LedFrame>();
+  }
 
   @override
   Stream<BadgeStatus> statusUpdates() =>
@@ -401,6 +494,13 @@ class ReactiveBleBadgeLink implements BadgeLink {
     await _connectionSub?.cancel();
     _connectionSub = null;
     _deviceId = null;
+  }
+
+  /// The stream counterpart of [_guard].
+  static void _throwPairingRefused(Object error, StackTrace stack) {
+    final text = error.toString();
+    if (error is! PairingRefusedException && isPairingErrorText(text)) throw PairingRefusedException(text);
+    Error.throwWithStackTrace(error, stack);
   }
 
   /// Runs [action], turning platform pairing/encryption failures into
@@ -541,9 +641,150 @@ class FakeBadgeLink implements BadgeLink {
   }
 
   @override
-  Future<void> sendCommand(int command) async {
+  Future<void> sendCommand(int command) => writeCommand(<int>[command & 0xFF]);
+
+  @override
+  Future<void> writeCommand(List<int> bytes) async {
     _throwIfRefusing();
-    commands.add(command);
+    commandWrites.add(List<int>.unmodifiable(bytes));
+    if (bytes.isEmpty) return;
+    commands.add(bytes[0]);
+    if (playerState.capabilities != 0) _runPlayerCommand(bytes);
+  }
+
+  // --- Player simulation (SPEC-PLAYER) -------------------------------------------------------------------------
+
+  /// Every COMMAND value written, whole, in order.
+  final List<List<int>> commandWrites = <List<int>>[];
+
+  /// What PLAYER reports. Set to [PlayerState.unsupported] to play an older badge, which ignores the new commands.
+  PlayerState playerState = const PlayerState(capabilities: PlayerState.allCapabilities);
+
+  /// What NOW_PLAYING reports.
+  NowPlaying nowPlaying = NowPlaying.empty;
+
+  int _volumeBeforeMute = maxVolume ~/ 2;
+  final StreamController<PlayerState> _playerController = StreamController<PlayerState>.broadcast();
+  final StreamController<NowPlaying> _nowPlayingController = StreamController<NowPlaying>.broadcast();
+  final StreamController<LedFrame> _framesController = StreamController<LedFrame>.broadcast();
+
+  /// True while something listens to [ledFrames] (N21).
+  bool get ledFramesSubscribed => _framesController.hasListener;
+
+  /// Changes the player state and notifies (e.g. the sleep timer running down).
+  void pushPlayerState(PlayerState state) {
+    playerState = state;
+    _playerController.add(state);
+  }
+
+  /// Changes the track and notifies.
+  void pushNowPlaying(NowPlaying now) {
+    nowPlaying = now;
+    _nowPlayingController.add(now);
+  }
+
+  /// Sends one LED frame.
+  void pushFrame(LedFrame frame) => _framesController.add(frame);
+
+  /// The badge's side of the commands, with its length and range rules (N4, N10, N15).
+  void _runPlayerCommand(List<int> bytes) {
+    final op = bytes[0];
+    final takesArgument = op == commandSetVolume || op == commandSleepStart;
+    final known = op == commandResetSettings || op == commandForgetAllPhones ||
+        (op >= commandPlayPause && op <= commandSleepCancel);
+    if (!known || bytes.length != (takesArgument ? 2 : 1)) return;
+    if (op == commandSleepStart && bytes[1] == 0) return;
+    final s = currentStatus;
+    if (playerState.sleepState == SleepState.fading || playerState.sleepState == SleepState.asleep) {
+      _setSleep(SleepState.off, 0);
+    }
+    switch (op) {
+      case commandPlayPause:
+        if (s.a2dpConnected) _pushPlayback(playing: !s.playing);
+      case commandMuteToggle:
+        if (s.muted) {
+          _pushPlayback(muted: false, volume: _volumeBeforeMute);
+        } else {
+          _volumeBeforeMute = s.volume;
+          _pushPlayback(muted: true, volume: 0);
+        }
+      case commandSetVolume:
+        _pushPlayback(muted: false, volume: bytes[1].clamp(0, maxVolume));
+      case commandSleepStart:
+        _setSleep(SleepState.running, bytes[1].clamp(1, maxSleepMinutes));
+      case commandSleepCancel:
+        _setSleep(SleepState.off, 0);
+    }
+  }
+
+  void _setSleep(SleepState state, int minutes) => pushPlayerState(PlayerState(
+        capabilities: playerState.capabilities,
+        sleepState: state,
+        sleepSecondsLeft: minutes * 60,
+        sleepMinutesSet: minutes,
+      ));
+
+  void _pushPlayback({bool? playing, bool? muted, int? volume}) {
+    final s = currentStatus;
+    pushStatus(BadgeStatus(
+      protoVersionValue: s.protoVersionValue,
+      mode: s.mode,
+      a2dpConnected: s.a2dpConnected,
+      playing: playing ?? s.playing,
+      muted: muted ?? s.muted,
+      volume: volume ?? s.volume,
+      pairingSecondsLeft: s.pairingSecondsLeft,
+      modes: s.modes,
+      idleAnimations: s.idleAnimations,
+      idleAnim: s.idleAnim,
+    ));
+  }
+
+  @override
+  Future<PlayerState> readPlayerState() async => playerState;
+
+  @override
+  Stream<PlayerState> playerStateUpdates() => _startingWith(() => playerState, _playerController);
+
+  @override
+  Future<NowPlaying> readNowPlaying() async {
+    _throwIfRefusing();
+    return nowPlaying;
+  }
+
+  @override
+  Stream<NowPlaying> nowPlayingUpdates() => _startingWith(() {
+        _throwIfRefusing();
+        return nowPlaying;
+      }, _nowPlayingController);
+
+  @override
+  Stream<LedFrame> ledFrames() => Stream<LedFrame>.multi((out) {
+        try {
+          _throwIfRefusing();
+        } on PairingRefusedException catch (error) {
+          out.addError(error);
+          out.close();
+          return;
+        }
+        _forward(_framesController, out);
+      });
+
+  /// A new subscriber gets the current value first (NA2). [current] may throw: the listener gets the error.
+  static Stream<T> _startingWith<T>(T Function() current, StreamController<T> updates) => Stream<T>.multi((out) {
+        try {
+          out.add(current());
+        } on PairingRefusedException catch (error) {
+          out.addError(error);
+          out.close();
+          return;
+        }
+        _forward(updates, out);
+      });
+
+  static void _forward<T>(StreamController<T> from, MultiStreamController<T> to) {
+    final subscription = from.stream.listen(to.add, onDone: to.close);
+    to.onCancel = subscription.cancel;
   }
 
   @override
@@ -692,6 +933,9 @@ class FakeBadgeLink implements BadgeLink {
     await _otaController.close();
     await _statusController.close();
     await _padsController.close();
+    await _playerController.close();
+    await _nowPlayingController.close();
+    await _framesController.close();
   }
 
   void _throwIfRefusing() {

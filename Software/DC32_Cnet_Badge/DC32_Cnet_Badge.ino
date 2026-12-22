@@ -26,6 +26,7 @@ ESP32-A2DP 1.7.x (see Software/Notes.txt and Docs/programming.md).
 #include "audio_bands.h"
 #include "badge_settings.h"
 #include "ota_service.h"
+#include "player_service.h"
 #include "fw_version.h"
 #include "esp_gap_ble_api.h"
 
@@ -186,8 +187,6 @@ esp_bd_addr_t bleAuthAddr = {};       // guarded by bleMux
 bool bleSettingsPending = false;      // guarded by bleMux
 uint8_t bleSettingsBuf[badge::SETTINGS_LEN] = {};  // guarded by bleMux
 size_t bleSettingsLen = 0;            // 16 (v1) or 20 (v2) bytes (SPEC-IDLE E12); guarded by bleMux
-bool bleCommandPending = false;       // guarded by bleMux
-uint8_t bleCommand = 0;               // guarded by bleMux
 
 // BLE GATT objects, created once in startBle()
 BLEServer *bleServer = nullptr;
@@ -280,6 +279,9 @@ void connectionStateChanged(esp_a2d_connection_state_t state, void *) {
 	// Forget the last phone's play status; the next one may never report it
 	if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
 		avrcPlayStatus = -1;
+		playersvc::sourceDisconnected();  // SPEC-PLAYER N12
+	} else if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+		playersvc::sourceConnected();
 	}
 	bandsGeneration++;
 }
@@ -332,11 +334,7 @@ class BadgeSettingsCallbacks : public BLECharacteristicCallbacks {
 class BadgeCommandCallbacks : public BLECharacteristicCallbacks {
 	void onWrite(BLECharacteristic *chr) {
 		std::string value = chr->getValue();
-		if (value.empty()) return;
-		portENTER_CRITICAL(&bleMux);
-		bleCommand = (uint8_t)value[0];
-		bleCommandPending = true;
-		portEXIT_CRITICAL(&bleMux);
+		playersvc::queueCommand((const uint8_t *)value.data(), value.size());  // SPEC-PLAYER N4, N8
 	}
 };
 
@@ -482,6 +480,12 @@ void toggleMute() {
 	}
 }
 
+// An absolute volume from the app (SPEC-PLAYER N10)
+void setVolumeFromApp(int volume) {
+	muted = false;
+	setVolume(volume);
+}
+
 void onButtonPress(ButtonId id, uint32_t now) {
 	switch (id) {
 		case BTN_VDN:
@@ -561,6 +565,7 @@ void scanTouchButtons(uint32_t now) {
 				b.nextRepeatAt = now + VOL_REPEAT_DELAY_MS;
 				b.pressedAt = now;
 				b.holdDone = false;
+				playersvc::sleepTimer().wake();  // SPEC-PLAYER N15
 				onButtonPress((ButtonId)id, now);
 			} else {
 				// A hold already acted on the press, so its release does nothing
@@ -634,7 +639,7 @@ void startBle() {
 	bleServer = BLEDevice::createServer();
 	bleServer->setCallbacks(new BadgeServerCallbacks());
 
-	BLEService *service = bleServer->createService(BLEUUID(BLE_SERVICE_UUID), 32);
+	BLEService *service = bleServer->createService(BLEUUID(BLE_SERVICE_UUID), 40);  // 27 used (SPEC-PLAYER N18)
 
 	// STATUS: plain read and notify (P3)
 	bleStatusChar = service->createCharacteristic(BLE_STATUS_UUID,
@@ -666,6 +671,9 @@ void startBle() {
 
 	// INFO, OTA_CONTROL and OTA_DATA, and the OTA task (SPEC-OTA T1)
 	otasvc::begin(service);
+
+	// PLAYER, NOW_PLAYING and LED_FRAME (SPEC-PLAYER N1)
+	playersvc::begin(service);
 
 	service->start();
 
@@ -725,6 +733,53 @@ void dropBleLink(int index) {
 	uint16_t connId = bleLinks[index].connId;
 	bleLinks[index].used = false;
 	if (bleServer != nullptr) bleServer->disconnect(connId);
+}
+
+// Runs one COMMAND from the app (P6, I18, SPEC-PLAYER N4)
+void runCommand(const player::Command &command, uint32_t now) {
+	playersvc::sleepTimer().wake();  // before the command, so it can start a new timer (NA9)
+	switch (command.op) {
+		case player::OP_RESET_SETTINGS: {
+			settings = badge::defaults();
+			applySettings();
+			uint8_t out[badge::SETTINGS_LEN];
+			badge::encodeSettings(settings, out);
+			bleSettingsChar->setValue(out, badge::SETTINGS_LEN);
+			markSettingsChanged(now);
+			saveSettings();
+			break;
+		}
+		case player::OP_FORGET_BONDS:
+			if (otasvc::active()) break;  // refused during an update (G6)
+			forgetBleBonds();
+			for (int i = 0; i < MAX_BLE_LINKS; i++) {
+				if (bleLinks[i].used) dropBleLink(i);
+			}
+			break;
+		case player::OP_PLAY_PAUSE: onButtonRelease(BTN_PLAY); break;
+		case player::OP_NEXT:
+		case player::OP_PREVIOUS:
+			if (otasvc::active()) break;  // a skip can start the music (NA11)
+			onButtonRelease(command.op == player::OP_NEXT ? BTN_FWD : BTN_RWD);
+			break;
+		case player::OP_MUTE_TOGGLE: onButtonPress(BTN_MUTE, now); break;
+		case player::OP_SET_VOLUME:
+			setVolumeFromApp(command.arg);
+			renderer.notify(ledfx::EVENT_VOLUME, now);
+			break;
+		case player::OP_SLEEP_START: playersvc::sleepTimer().start(command.arg, now); break;
+		case player::OP_SLEEP_CANCEL: playersvc::sleepTimer().cancel(); break;
+		default: break;
+	}
+}
+
+// Commands, the sleep timer and the player characteristics (SPEC-PLAYER)
+void playerLoop(uint32_t now) {
+	player::Command command;
+	if (playersvc::nextCommand(now, &command)) runCommand(command, now);
+
+	if (playersvc::sleepTimer().tick(now, isPlaying()) && a2dp_sink.is_connected()) a2dp_sink.pause();  // N14
+	playersvc::loop(now, a2dp_sink.is_connected());
 }
 
 void bleLoop(uint32_t now) {
@@ -808,38 +863,13 @@ void bleLoop(uint32_t now) {
 		badge::Settings decoded;
 		if (badge::decodeSettings(settingsBuf, settingsLen, &decoded) == badge::DECODE_OK) {
 			settings = decoded;
+			playersvc::sleepTimer().wake();  // SPEC-PLAYER N15
 			applySettings();
 			markSettingsChanged(now);
 			// Echo the clamped values back so the app sees what was accepted
 			uint8_t out[badge::SETTINGS_LEN];
 			badge::encodeSettings(settings, out);
 			bleSettingsChar->setValue(out, badge::SETTINGS_LEN);
-		}
-	}
-
-	// COMMAND write from the app (P6, I18)
-	bool commandPending;
-	uint8_t command;
-	portENTER_CRITICAL(&bleMux);
-	commandPending = bleCommandPending;
-	bleCommandPending = false;
-	command = bleCommand;
-	portEXIT_CRITICAL(&bleMux);
-
-	if (commandPending) {
-		if (command == badge::CMD_RESET_SETTINGS) {
-			settings = badge::defaults();
-			applySettings();
-			uint8_t out[badge::SETTINGS_LEN];
-			badge::encodeSettings(settings, out);
-			bleSettingsChar->setValue(out, badge::SETTINGS_LEN);
-			markSettingsChanged(now);
-			saveSettings();
-		} else if (command == badge::CMD_FORGET_BONDS && !otasvc::active()) {  // refused during an update (G6)
-			forgetBleBonds();
-			for (int i = 0; i < MAX_BLE_LINKS; i++) {
-				if (bleLinks[i].used) dropBleLink(i);
-			}
 		}
 	}
 
@@ -942,7 +972,16 @@ void updateLeds(uint32_t now) {
 			frame[i].g = (uint8_t)((uint32_t)frame[i].g * settings.brightness / 255);
 			frame[i].b = (uint8_t)((uint32_t)frame[i].b * settings.brightness / 255);
 		}
+	} else {
+		// The sleep timer's fade (SPEC-PLAYER N16)
+		uint32_t scale = playersvc::sleepTimer().scale(now);
+		for (int i = 0; scale < 255 && i < ledfx::NUM_LEDS; i++) {
+			frame[i].r = (uint8_t)(frame[i].r * scale / 255);
+			frame[i].g = (uint8_t)(frame[i].g * scale / 255);
+			frame[i].b = (uint8_t)(frame[i].b * scale / 255);
+		}
 	}
+	playersvc::frameShown(now, frame, otasvc::active());  // the app's live meter (SPEC-PLAYER N13)
 
 	// The sticks are wired in parallel, so pixel i goes to the far end first
 	bool changed = false;
@@ -1064,6 +1103,8 @@ void setup() {
 	a2dp_sink.set_on_connection_state_changed(connectionStateChanged);
 	a2dp_sink.set_on_audio_state_changed(audioStateChanged);
 	a2dp_sink.set_on_volumechange(remoteVolumeChanged);
+	a2dp_sink.set_avrc_metadata_attribute_mask(player::ATTR_ALL);  // SPEC-PLAYER N11
+	a2dp_sink.set_avrc_metadata_callback(playersvc::metadata);
 	a2dp_sink.start(BT_DEVICE_NAME);
 
 	// The BLE control channel comes up after the A2DP sink (I10)
@@ -1086,6 +1127,7 @@ void loop() {
 	}
 
 	bleLoop(now);
+	playerLoop(now);
 	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
 	otasvc::healthLoop(now);
 

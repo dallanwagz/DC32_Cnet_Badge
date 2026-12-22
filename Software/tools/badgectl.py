@@ -18,6 +18,12 @@
     badgectl.py info                         firmware version and update state
     badgectl.py ota FILE.bin                 install firmware over BLE (stop music first; a FILE.json manifest next
                                              to it, from bundle_firmware.sh, gives the expected build)
+    badgectl.py play | next | prev | mute    play/pause toggle, skip, mute toggle
+    badgectl.py vol 64                       set the volume (0-127)
+    badgectl.py now                          the track that is playing, if the phone says
+    badgectl.py sleep 30 | off               pause and go dark after 1-240 minutes / cancel
+    badgectl.py player                       what this badge supports, and its sleep timer
+    badgectl.py frames                       live LED colours (Ctrl-C stops)
     badgectl.py selftest                     check the protocol code against the spec's vectors (no badge)
 
 Settings for `set`: mode, brightness (8-255), fall (bar fall speed, px/s 5-100), peak-hold (ms 0-2000),
@@ -43,6 +49,14 @@ COMMAND = "3be38364-8c57-4f88-8836-1d8f82cade6e"
 INFO = "3be38365-8c57-4f88-8836-1d8f82cade6e"         # SPEC-OTA T1
 OTA_CONTROL = "3be38366-8c57-4f88-8836-1d8f82cade6e"
 OTA_DATA = "3be38367-8c57-4f88-8836-1d8f82cade6e"
+PLAYER = "3be38368-8c57-4f88-8836-1d8f82cade6e"       # SPEC-PLAYER N1
+NOW_PLAYING = "3be38369-8c57-4f88-8836-1d8f82cade6e"
+LED_FRAME = "3be3836a-8c57-4f88-8836-1d8f82cade6e"
+CAPABILITIES = ["transport", "volume", "now playing", "LED frames", "sleep timer"]  # bits 0.. (N3)
+SLEEP_STATES = ["off", "running", "fading", "asleep"]
+# command: (COMMAND byte, capability bit) (N4)
+PLAYER_COMMANDS = {"play": (0x20, 0), "next": (0x21, 0), "prev": (0x22, 0), "mute": (0x23, 1), "vol": (0x24, 1),
+                   "sleep": (0x25, 4)}
 OTA_SLOT_SIZE = 0x1E0000
 OTA_STATES = ["idle", "receiving", "verifying", "done", "error", "preparing"]
 OTA_ERRORS = ["none", "busy (another phone is updating)", "music is playing: stop it first", "bad size",
@@ -135,6 +149,59 @@ def decode_pads(data):
     return raw, [bool(data[12] >> i & 1) for i in range(6)]
 
 
+def player_command(cmd, value=None):
+    """The COMMAND bytes for play | next | prev | mute | vol N | sleep MINUTES|off (SPEC-PLAYER N4)."""
+    if cmd == "sleep" and str(value).lower() == "off":
+        return bytes([0x26])
+    op = PLAYER_COMMANDS[cmd][0]
+    if cmd == "vol":
+        return bytes([op, min(max(int(value), 0), 127)])
+    if cmd == "sleep":
+        return bytes([op, min(max(int(value), 1), 240)])
+    return bytes([op])
+
+
+def decode_player(data):
+    """SPEC-PLAYER N2: 9 bytes or more -> (capability bits, sleep state, seconds left, minutes set)."""
+    if len(data) < 9 or data[0] == 0:
+        return None
+    return struct.unpack("<IBHB", bytes(data[1:9]))
+
+
+def decode_now_playing(data):
+    """SPEC-PLAYER N5 -> (title, artist, album, duration ms), or None when malformed or cut short."""
+    if len(data) < 8 or data[0] == 0 or len(data) < 8 + sum(data[5:8]):
+        return None
+    texts, at = [], 8
+    for n in data[5:8]:
+        texts.append(bytes(data[at:at + n]).decode("utf-8", "replace"))
+        at += n
+    return (*texts, struct.unpack("<I", bytes(data[1:5]))[0])
+
+
+def decode_frame(data):
+    """SPEC-PLAYER N7 -> [(r, g, b)], pixel 0 (the bottom of the meter) first."""
+    if len(data) < 1 or data[0] == 0 or len(data) != 1 + 3 * data[0]:
+        return None
+    return [tuple(data[i:i + 3]) for i in range(1, len(data), 3)]
+
+
+def show_now_playing(n):
+    title, artist, album, ms = n
+    if not (title or artist or album or ms):
+        print("Nothing known about the current track.")
+        return
+    print(f"title     {title}\nartist    {artist}\nalbum     {album}")
+    print(f"duration  {f'{ms // 60000}:{ms // 1000 % 60:02d}' if ms else 'unknown'}")
+
+
+def show_player(p):
+    caps, state, left, minutes = p
+    print("supports     " + (", ".join(c for i, c in enumerate(CAPABILITIES) if caps >> i & 1) or "nothing"))
+    print(f"sleep timer  {SLEEP_STATES[state] if state < 4 else state}"
+          + (f", {left // 60}:{left % 60:02d} left of {minutes} min" if state == 1 else ""))
+
+
 def show_settings(v):
     print(f"mode        {v[1]} ({MODES[v[1]]})")
     print(f"brightness  {v[2]}")
@@ -222,6 +289,23 @@ def selftest():
     check("V2 as v1 input", st == "ok" and encode(v) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF"))
     check("V4", decode_pads(h("3D 00 4B 00 39 00 E8 03 FF FF 00 00 21")) ==
           ([61, 75, 57, 1000, 65535, 0], [True, False, False, False, False, True]))
+    # SPEC-PLAYER NV1..NV7
+    nv1, nv2 = h("01 1F 00 00 00 00 00 00 00"), h("01 1F 00 00 00 01 08 07 1E")
+    check("NV1", decode_player(nv1) == (0x1F, 0, 0, 0))
+    check("NV2", decode_player(nv2) == (0x1F, 1, 1800, 30))
+    check("NV3", decode_player(nv2 + b"\xAA") == (0x1F, 1, 1800, 30) and decode_player(nv1[:8]) is None
+          and decode_player(b"\0" + nv1[1:]) is None
+          and decode_player(h("01 1F 00 00 80 00 00 00 00"))[0] == 0x8000001F)
+    check("NV4", decode_now_playing(h("01 00 00 00 00 00 00 00")) == ("", "", "", 0))
+    nv5 = h("01 60 D8 03 00 09 04 00 44 C3 A9 6A C3 A0 20 56 75 43 53 4E 59")
+    check("NV5", decode_now_playing(nv5) == ("Déjà Vu", "CSNY", "", 252000)
+          and decode_now_playing(nv5 + bytes(9)) == ("Déjà Vu", "CSNY", "", 252000)
+          and decode_now_playing(nv5[:-1]) is None)
+    nv6 = h("08 00 00 00 01 02 03 02 04 06 03 06 09 04 08 0C 05 0A 0F 06 0C 12 07 0E 15")
+    check("NV6", decode_frame(nv6) == [(i, 2 * i, 3 * i) for i in range(8)] and decode_frame(nv6[:24]) is None)
+    check("NV7", [player_command(*c).hex() for c in (("play",), ("next",), ("prev",), ("mute",), ("vol", 64),
+          ("vol", 200), ("sleep", 30), ("sleep", 999), ("sleep", "off"))] ==
+          ["20", "21", "22", "23", "2440", "247f", "251e", "25f0", "26"])
     return 0 if ok else 1
 
 
@@ -432,6 +516,53 @@ async def run_ota(args):
             await client.disconnect()
 
 
+async def read_player(client, bit=None):
+    """The PLAYER value; exits when the badge does not have capability `bit` (SPEC-PLAYER N3)."""
+    p = None
+    if client.services.get_characteristic(PLAYER) is not None:
+        p = decode_player(await client.read_gatt_char(PLAYER))
+    p = p or (0, 0, 0, 0)
+    if bit is not None and not p[0] >> bit & 1:
+        raise SystemExit(f"This badge's firmware does not support this ({CAPABILITIES[bit]}). Update it first.")
+    return p
+
+
+async def run_player(client, args):
+    """play | next | prev | mute | vol | sleep | now | player | frames"""
+    if args.cmd == "player":
+        show_player(await read_player(client))
+    elif args.cmd == "now":
+        await read_player(client, 2)
+        await read_settings(client)  # pairs first if needed
+        n = decode_now_playing(await client.read_gatt_char(NOW_PLAYING))
+        if n is None:
+            raise SystemExit("The badge sent track information this tool does not understand.")
+        show_now_playing(n)
+    elif args.cmd == "frames":
+        await read_player(client, 3)
+        await read_settings(client)
+
+        def on_frame(_, data):
+            f = decode_frame(data)
+            if f:
+                print("  ".join(f"{r:02x}{g:02x}{b:02x}" for r, g, b in f), flush=True)
+
+        print("bottom of the meter first; Ctrl-C stops")
+        await client.start_notify(LED_FRAME, on_frame)
+        while True:
+            await asyncio.sleep(1)
+    else:
+        await read_player(client, PLAYER_COMMANDS[args.cmd][1])
+        await read_settings(client)
+        await client.write_gatt_char(COMMAND, player_command(args.cmd, *args.values), response=True)
+        await asyncio.sleep(0.6)  # the badge runs it from its main loop, then refreshes STATUS every 200 ms
+        if args.cmd == "sleep":
+            show_player(await read_player(client))
+        else:
+            s = decode_status(await client.read_gatt_char(STATUS))
+            print(f"{'playing' if s['playing'] else 'not playing'}{', muted' if s['muted'] else ''}, volume {s['volume']}")
+
+
 async def run(args):
     if args.cmd == "scan":
         badges = await find_badge(args.timeout, args.name)
@@ -445,7 +576,9 @@ async def run(args):
         return await run_ota(args)
     client = await connect(args)
     try:
-        if args.cmd == "info":
+        if args.cmd in PLAYER_COMMANDS or args.cmd in ("now", "player", "frames"):
+            await run_player(client, args)
+        elif args.cmd == "info":
             show_info(decode_info(await client.read_gatt_char(INFO)))
         elif args.cmd == "status":
             s = decode_status(await client.read_gatt_char(STATUS))
@@ -505,7 +638,7 @@ async def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=["status", "get", "set", "mode", "idle", "pads", "reset", "forget", "scan", "selftest",
-                                   "info", "ota"])
+                                   "info", "ota", *PLAYER_COMMANDS, "now", "player", "frames"])
     p.add_argument("values", nargs="*", help="for set: name=value ...; for mode: a mode name or number")
     p.add_argument("--name", help="badge name or address, when several are in range")
     p.add_argument("--timeout", type=float, default=10.0, help="most seconds to look for the badge (default 10)")
@@ -515,6 +648,13 @@ def main():
         return selftest()
     if args.cmd == "mode" and len(args.values) != 1:
         p.error("mode takes one value, e.g. `mode rainbow`")
+    if args.cmd == "vol" and not (len(args.values) == 1 and args.values[0].isdigit()):
+        p.error("vol takes a volume, 0-127, e.g. `vol 64`")
+    if args.cmd == "sleep" and not (len(args.values) == 1 and (args.values[0].lower() == "off" or
+                                    (args.values[0].isdigit() and int(args.values[0]) > 0))):
+        p.error("sleep takes minutes (1-240) or off, e.g. `sleep 30`")
+    if args.cmd in ("play", "next", "prev", "mute") and args.values:
+        p.error(f"{args.cmd} takes no value")
     if args.cmd == "ota" and len(args.values) != 1:
         p.error("ota takes one firmware file, e.g. `ota badge.bin`")
     if args.cmd == "idle" and len(args.values) != 1:

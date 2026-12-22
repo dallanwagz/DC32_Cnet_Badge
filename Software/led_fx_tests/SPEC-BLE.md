@@ -194,6 +194,10 @@ private:
 - B9 (C4, A12) The overlay expiry test (in.nowMs - t >= OVERLAY_MS -> clear) runs on every render, whichever picture
   is shown.
 
+- B10 (P1, P6, I14, I18; 2026-12-22) SPEC-PLAYER.md adds three characteristics and the commands 0x20..0x26. COMMAND
+  writes must now have the exact length for their command (N4); 0x01 and 0x02 stay 1 byte. Commands go through a queue
+  (N8) instead of a single slot, so two quick writes both run.
+
 ## A. The phone app (Flutter, `Software/badge_app/`)
 
 - A1 Flutter app "Fony Bitman", package `fony_bitman`, Android applicationId / iOS bundle id
