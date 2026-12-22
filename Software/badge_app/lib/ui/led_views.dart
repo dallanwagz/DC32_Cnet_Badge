@@ -1,4 +1,4 @@
-/// The LED meter and the LED strip (DESIGN.md "Components"), painted at the display's frame rate.
+/// The LED strip and the small dots (DESIGN.md "Components"), and the canvas that every LED view paints on.
 library;
 
 import 'dart:math' as math;
@@ -27,33 +27,7 @@ import 'tokens.dart';
 const double _dimmest = 0.66;
 const double _fadeBelow = 4 / 255;
 
-/// Two mirrored vertical sticks, pixel 0 at the top.
-class LedMeter extends StatelessWidget {
-  const LedMeter({super.key, required this.source, this.semanticLabel = 'Preview of the badge lights'});
-
-  final LedFrameSource source;
-  final String semanticLabel;
-
-  static const Size size = Size(94, 289);
-
-  @override
-  Widget build(BuildContext context) => _LedCanvas(
-        source: source,
-        size: size,
-        semanticLabel: semanticLabel,
-        radius: 22,
-        rects: _rects,
-        pixelRadius: 8,
-        blurSigma: 9,
-      );
-
-  static final List<(int, Rect)> _rects = <(int, Rect)>[
-    for (var stick = 0; stick < 2; stick++)
-      for (var i = 0; i < ledCount; i++) (i, Rect.fromLTWH(14 + stick * 40.0, 16 + i * 33.0, 26, 26)),
-  ];
-}
-
-/// The same eight pixels laid out horizontally; the bar grows to the right.
+/// The badge's eight pixels laid out horizontally; the bar grows to the right.
 class LedStrip extends StatelessWidget {
   const LedStrip({super.key, required this.source, this.semanticLabel = 'Preview of the badge lights'});
 
@@ -63,7 +37,7 @@ class LedStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
         final w = (box.maxWidth - 28 - 7 * 8) / ledCount;
-        return _LedCanvas(
+        return LedCanvas(
           source: source,
           size: Size(box.maxWidth, 84),
           semanticLabel: semanticLabel,
@@ -129,12 +103,11 @@ class LedDots extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ExcludeSemantics(
-        child: _LedCanvas(
+        child: LedCanvas(
           source: source,
           size: const Size(85, 8),
           rects: _rects,
           pixelRadius: 3,
-          semanticLabel: '',
           clock: context.dependOnInheritedWidgetOfExactType<_DotsClockScope>()!.ms,
         ),
       );
@@ -144,13 +117,15 @@ class LedDots extends StatelessWidget {
   ];
 }
 
-class _LedCanvas extends StatefulWidget {
-  const _LedCanvas({
+/// Pixels at [rects], each with its index in the frame, painted at the display's frame rate or on [clock].
+class LedCanvas extends StatefulWidget {
+  const LedCanvas({
+    super.key,
     required this.source,
     required this.size,
     required this.rects,
     required this.pixelRadius,
-    required this.semanticLabel,
+    this.semanticLabel = '',
     this.radius,
     this.blurSigma = 0,
     this.clock,
@@ -170,13 +145,13 @@ class _LedCanvas extends StatefulWidget {
   final ValueNotifier<int>? clock;
 
   @override
-  State<_LedCanvas> createState() => _LedCanvasState();
+  State<LedCanvas> createState() => _LedCanvasState();
 }
 
 /// One clock for every view, so a source can move from one view to another.
 int get _frameTime => SchedulerBinding.instance.currentSystemFrameTimeStamp.inMilliseconds;
 
-class _LedCanvasState extends State<_LedCanvas> with SingleTickerProviderStateMixin {
+class _LedCanvasState extends State<LedCanvas> with SingleTickerProviderStateMixin {
   late final ValueNotifier<MeterFrame> _frame = ValueNotifier<MeterFrame>(widget.source.frameAt(_frameTime));
   Ticker? _ticker;
 
@@ -193,7 +168,7 @@ class _LedCanvasState extends State<_LedCanvas> with SingleTickerProviderStateMi
   }
 
   @override
-  void didUpdateWidget(_LedCanvas old) {
+  void didUpdateWidget(LedCanvas old) {
     super.didUpdateWidget(old);
     assert((old.clock == null) == (widget.clock == null));
     if (old.clock != widget.clock) {
@@ -232,7 +207,7 @@ class _LedPainter extends CustomPainter {
         super(repaint: frame);
 
   final ValueNotifier<MeterFrame> frame;
-  final _LedCanvas view;
+  final LedCanvas view;
   final bool glow;
 
   final List<RRect> _shapes;

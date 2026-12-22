@@ -9,9 +9,9 @@ import '../app/firmware_bundle.dart';
 import '../badge_link.dart';
 import '../ota_updater.dart';
 import '../protocol.dart';
+import '../ui/badge_illustration.dart';
 import '../ui/components.dart';
 import '../ui/led_frame.dart';
-import '../ui/led_views.dart';
 import '../ui/tokens.dart';
 import 'device_screen.dart' show openPage;
 import 'home_shell.dart';
@@ -256,23 +256,16 @@ class _OtaScreenState extends State<OtaScreen> {
                         ]),
                         Padding(
                           padding: const EdgeInsets.symmetric(vertical: 32),
-                          child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: <Widget>[
-                            Expanded(
-                              child: _running
-                                  ? Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      spacing: 8,
-                                      children: <Widget>[
-                                        FittedBox(
-                                          fit: BoxFit.scaleDown,
-                                          child: Text('$percent%', key: const Key('ota-percent'), style: AppText.hero),
-                                        ),
-                                        Text(_detail(), key: const Key('ota-detail'), style: AppText.secondary),
-                                      ],
-                                    )
-                                  : const SizedBox.shrink(),
-                            ),
-                            LedMeter(source: _leds, semanticLabel: 'Update progress on the badge lights'),
+                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: 8, children: <Widget>[
+                            BadgeIllustration(leds: _leds, semanticLabel: 'Your badge. Its lights show the progress.'),
+                            if (_running) ...<Widget>[
+                              const SizedBox(height: 8),
+                              FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text('$percent%', key: const Key('ota-percent'), style: AppText.hero),
+                              ),
+                              Text(_detail(), key: const Key('ota-detail'), style: AppText.secondary),
+                            ],
                           ]),
                         ),
                         if (_running)

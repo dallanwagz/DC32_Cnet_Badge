@@ -1,20 +1,22 @@
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app/badge_controller.dart';
 import '../app/player.dart';
 import '../protocol.dart';
+import '../ui/badge_illustration.dart';
 import '../ui/catalog.dart';
 import '../ui/components.dart';
 import '../ui/icons.dart';
 import '../ui/led_preview.dart';
-import '../ui/led_views.dart';
 import '../ui/sliders.dart';
 import '../ui/tokens.dart';
 import 'home_shell.dart';
 import 'sound_screen.dart';
 
-/// Home: the LED meter, the music mode, brightness and what the badge is doing.
+/// Home: the badge with its lights, the music mode, brightness and what the badge is doing.
 class LiveScreen extends StatefulWidget {
   const LiveScreen({super.key, required this.controller});
 
@@ -93,6 +95,14 @@ class _LiveScreenState extends State<LiveScreen> {
     return '${s.playing ? 'Playing' : 'Paused'} · $volume';
   }
 
+  static bool _narrow(BuildContext context) => MediaQuery.sizeOf(context).width < 360;
+
+  /// Small enough for all of the prompt to be above the fold, also with large text on small phones (AC1).
+  static double _promptWidth(BuildContext context) {
+    final largeText = MediaQuery.textScalerOf(context).scale(1) - 1;
+    return math.max(120, (_narrow(context) ? 230 : 256) - 330 * math.max(0, largeText));
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
@@ -105,12 +115,12 @@ class _LiveScreenState extends State<LiveScreen> {
     final idle = player.framesLive && c.idleShowing && status != null;
     final resting = c.lightsResting;
     final title = resting ? 'Lights resting' : (idle ? shownIdleName(status.idleAnim) : mode.name);
-    final description = resting
+    final note = resting
         ? 'Touch a pad or play music to wake them.'
-        : (idle ? 'Your lights while nothing is playing.' : mode.description);
+        : (idle ? 'Your lights while nothing is playing.' : null);
     final audio = status != null && status.a2dpConnected;
     final prompt = status != null && !audio;
-    final narrow = MediaQuery.sizeOf(context).width < 360;
+    final narrow = _narrow(context);
     final card = audio && (player.hasTransport || player.hasNowPlaying);
     return ListView(
       key: const PageStorageKey<String>('live'),
@@ -134,46 +144,49 @@ class _LiveScreenState extends State<LiveScreen> {
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(kSide, 20, kSide, 0),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: <Widget>[
-            Expanded(
-              child: AnimatedSwitcher(
-                duration: motion(context),
-                switchInCurve: kEase,
-                layoutBuilder: (current, previous) =>
-                    Stack(alignment: Alignment.bottomLeft, children: <Widget>[...previous, ?current]),
-                child: Padding(
-                  key: ValueKey<String>(title),
-                  padding: const EdgeInsets.only(right: 16, bottom: 4),
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: 10, children: <Widget>[
-                    Eyebrow(_eyebrow(status, idle: idle), color: AppColors.accent, header: false),
-                    FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Semantics(
-                          header: true, child: Text(title, key: const Key('hero-title'), style: AppText.hero)),
-                    ),
-                    if (!(prompt && narrow))
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 190),
-                        child: Text(description, style: AppText.secondary),
-                      ),
-                  ]),
-                ),
-              ),
-            ),
+          padding: EdgeInsets.fromLTRB(kSide, prompt ? 8 : 12, kSide, 0),
+          child: Align(
+            heightFactor: 1,
             // Smaller while the prompt needs the room (AC1)
-            AnimatedContainer(
+            child: AnimatedContainer(
               duration: motion(context),
               curve: kEase,
-              height: prompt ? (narrow ? 140 : 168) : LedMeter.size.height,
-              child: FittedBox(
-                child: LedMeter(
-                  source: resting ? _dark : (player.framesLive ? player.frames : _preview),
-                  semanticLabel: resting ? 'The badge lights are off' : '$title on the badge lights',
-                ),
+              constraints: BoxConstraints(maxWidth: prompt ? _promptWidth(context) : 520),
+              child: BadgeIllustration(
+                leds: resting ? _dark : (player.framesLive ? player.frames : _preview),
+                playing: c.connected && audio && status.playing,
+                compact: prompt,
+                semanticLabel: resting
+                    ? 'Your badge. The badge lights are off'
+                    : 'Your badge. $title on its lights. ${idle ? '' : mode.description}',
               ),
             ),
-          ]),
+          ),
+        ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(kSide, prompt ? 12 : 18, kSide, 0),
+          child: AnimatedSwitcher(
+            duration: motion(context),
+            switchInCurve: kEase,
+            layoutBuilder: (current, previous) =>
+                Stack(alignment: Alignment.topLeft, children: <Widget>[...previous, ?current]),
+            child: Column(
+              key: ValueKey<String>(title),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Eyebrow(_eyebrow(status, idle: idle), color: AppColors.accent, header: false),
+                const SizedBox(height: 6),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child:
+                      Semantics(header: true, child: Text(title,
+                          key: const Key('hero-title'), style: prompt && narrow ? AppText.cardTitle : AppText.hero)),
+                ),
+                if (note != null && !prompt)
+                  Padding(padding: const EdgeInsets.only(top: 4), child: Text(note, style: AppText.secondary)),
+              ],
+            ),
+          ),
         ),
         LinkGate(
           controller: c,
@@ -190,7 +203,7 @@ class _LiveScreenState extends State<LiveScreen> {
             AnimatedPadding(
               duration: motion(context),
               curve: kEase,
-              padding: EdgeInsets.fromLTRB(kSide, prompt ? 20 : 30, kSide, 12),
+              padding: EdgeInsets.fromLTRB(kSide, prompt ? 20 : 24, kSide, 12),
               child: const Eyebrow('Mode'),
             ),
             SingleChildScrollView(
@@ -211,7 +224,7 @@ class _LiveScreenState extends State<LiveScreen> {
             AnimatedPadding(
               duration: motion(context),
               curve: kEase,
-              padding: EdgeInsets.fromLTRB(kSide, prompt ? 16 : 28, kSide, 0),
+              padding: EdgeInsets.fromLTRB(kSide, prompt ? 16 : 20, kSide, 0),
               child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
                 FillSlider(
                   key: const Key('brightness-slider'),

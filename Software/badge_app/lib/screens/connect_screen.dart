@@ -1,12 +1,10 @@
-import 'dart:math' as math;
-
 import 'package:material_ui/material_ui.dart';
 
 import '../app/badge_controller.dart';
 import '../app/phone_access.dart';
 import '../badge_link.dart';
+import '../ui/badge_illustration.dart';
 import '../ui/components.dart';
-import '../ui/icons.dart';
 import '../ui/tokens.dart';
 
 /// Finds a badge and pairs with it: first run, after forgetting, or when the known badge is out of reach (U1, N6).
@@ -26,11 +24,11 @@ class ConnectScreen extends StatelessWidget {
                   child: ConstrainedBox(
                     constraints: BoxConstraints(minHeight: box.maxHeight),
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(kSide, 40, kSide, 8),
+                      padding: const EdgeInsets.fromLTRB(kSide, 24, kSide, 8),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: <Widget>[_intro(context), const SizedBox(height: 32), _nearby(context)],
+                        children: <Widget>[_intro(context), const SizedBox(height: 20), _nearby(context)],
                       ),
                     ),
                   ),
@@ -195,9 +193,14 @@ class ConnectScreen extends StatelessWidget {
         ),
       ),
       if (controller.bluetoothProblem == null) ...<Widget>[
-        const SizedBox(height: 44),
-        HoldPlayDiagram(active: controller.stage != ConnectStage.pairing && controller.pairingSeconds == 0),
-        const SizedBox(height: 22),
+        const SizedBox(height: 24),
+        BadgeIllustration(
+          // The badge does the same while its pairing window is open (BI5)
+          leds: controller.pairingSeconds > 0 ? PairingLedSource(still: reduceMotion(context)) : null,
+          highlight: controller.stage != ConnectStage.pairing && controller.pairingSeconds == 0 ? 0 : null,
+          semanticLabel: 'Your badge. Play is the first of the six pads, on the left below the handle.'
+              '${controller.pairingSeconds > 0 ? ' The lights pulse blue.' : ''}',
+        ),
       ],
     ]);
   }
@@ -349,107 +352,4 @@ class _Bars extends StatelessWidget {
             ),
         ]),
       );
-}
-
-/// The badge's pads with Play lit; a ring fills in three seconds to show how long to hold.
-class HoldPlayDiagram extends StatefulWidget {
-  const HoldPlayDiagram({super.key, required this.active});
-
-  final bool active;
-
-  @override
-  State<HoldPlayDiagram> createState() => _HoldPlayDiagramState();
-}
-
-class _HoldPlayDiagramState extends State<HoldPlayDiagram> with SingleTickerProviderStateMixin {
-  late final AnimationController _hold = AnimationController(vsync: this, duration: const Duration(seconds: 4));
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _sync();
-  }
-
-  @override
-  void didUpdateWidget(HoldPlayDiagram old) {
-    super.didUpdateWidget(old);
-    _sync();
-  }
-
-  void _sync() {
-    if (widget.active && !reduceMotion(context)) {
-      if (!_hold.isAnimating) _hold.repeat();
-    } else {
-      _hold
-        ..stop()
-        ..value = 0;
-    }
-  }
-
-  @override
-  void dispose() {
-    _hold.dispose();
-    super.dispose();
-  }
-
-  Widget _pad(AppIcon icon) => Container(
-        width: 46,
-        height: 46,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: AppColors.line, width: 1.5)),
-        child: AppIconView(icon, size: 18, color: AppColors.muted, stroke: 2.5),
-      );
-
-  @override
-  Widget build(BuildContext context) => Semantics(
-        image: true,
-        label: 'The pads on the badge. Play is the second one, after Rewind.',
-        excludeSemantics: true,
-        child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: <Widget>[
-          _pad(AppIcon.rewind),
-          CustomPaint(
-            painter: _HoldPainter(_hold),
-            child: Container(
-              width: 76,
-              height: 76,
-              alignment: Alignment.center,
-              decoration: const BoxDecoration(shape: BoxShape.circle, color: AppColors.accent),
-              child: const AppIconView(AppIcon.play, size: 28, color: AppColors.ink),
-            ),
-          ),
-          _pad(AppIcon.forward),
-          _pad(AppIcon.minus),
-          _pad(AppIcon.plus),
-        ]),
-      );
-}
-
-class _HoldPainter extends CustomPainter {
-  _HoldPainter(this.hold) : super(repaint: hold);
-
-  final Animation<double> hold;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final center = size.center(Offset.zero);
-    final r = size.width / 2;
-    canvas.drawCircle(center, r + 22, Paint()..color = const Color(0x12FF5A1F));
-    canvas.drawCircle(center, r + 10, Paint()..color = const Color(0x26FF5A1F));
-    // Three seconds of holding, then one of rest.
-    final held = math.min(1.0, hold.value * 4 / 3);
-    if (held == 0) return;
-    canvas.drawArc(
-        Rect.fromCircle(center: center, radius: r + 10),
-        -math.pi / 2,
-        2 * math.pi * held,
-        false,
-        Paint()
-          ..color = AppColors.accent.withValues(alpha: hold.value < 0.75 ? 1 : (1 - hold.value) * 4)
-          ..style = PaintingStyle.stroke
-          ..strokeCap = StrokeCap.round
-          ..strokeWidth = 3);
-  }
-
-  @override
-  bool shouldRepaint(_HoldPainter old) => old.hold != hold;
 }

@@ -11,6 +11,7 @@ import 'package:fony_bitman/badge_link.dart';
 import 'package:fony_bitman/protocol.dart';
 import 'package:fony_bitman/screens/connect_screen.dart';
 import 'package:fony_bitman/screens/home_shell.dart';
+import 'package:fony_bitman/ui/badge_illustration.dart';
 
 import 'support.dart';
 
@@ -105,7 +106,7 @@ void main() {
         final link = _badge()..bluetooth = problem;
         await pumpApp(tester, link, store: MemoryStore(), phone: phone);
         expect(find.text(title), findsOneWidget);
-        expect(find.byType(HoldPlayDiagram), findsNothing);
+        expect(find.byType(BadgeIllustration), findsNothing);
         expect(find.byKey(const Key('pair-button')), findsNothing);
         expect(find.byKey(const Key('help-button')), findsOneWidget);
         expect(find.text('Waiting for Bluetooth'),
@@ -173,7 +174,7 @@ void main() {
         link.bluetooth = problem;
         await settle(tester);
         expect(find.byType(ConnectScreen), findsOneWidget);
-        expect(find.byType(HoldPlayDiagram), findsNothing);
+        expect(find.byType(BadgeIllustration), findsNothing);
         final connects = link.connectCount;
         await settle(tester, 5000);
         expect(link.connectCount, connects);

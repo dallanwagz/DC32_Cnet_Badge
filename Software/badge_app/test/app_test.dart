@@ -15,7 +15,7 @@ import 'package:fony_bitman/screens/home_shell.dart';
 import 'package:fony_bitman/ui/catalog.dart';
 import 'package:fony_bitman/ui/components.dart';
 import 'package:fony_bitman/ui/led_preview.dart';
-import 'package:fony_bitman/ui/led_views.dart';
+import 'package:fony_bitman/ui/badge_illustration.dart';
 import 'package:fony_bitman/ui/sliders.dart';
 
 import 'support.dart';
@@ -218,7 +218,7 @@ void main() {
       expect(find.text('Rainbow'), findsNWidgets(2));
       await settle(tester);
       expect(link.storedSettings.mode, 2);
-      expect(find.byType(LedMeter), findsOneWidget);
+      expect(find.byType(BadgeIllustration), findsOneWidget);
     });
 
     testWidgets('dragging brightness coalesces writes and ends on the released value (W2, W3)', (tester) async {
@@ -389,19 +389,19 @@ void main() {
     testWidgets('live frames: only while Live shows, flipped, preview when they stop (P6, PA8)', (tester) async {
       final link = _badge();
       await pumpApp(tester, link);
-      LedMeter meter() => tester.widget<LedMeter>(find.byType(LedMeter));
+      BadgeIllustration badge() => tester.widget<BadgeIllustration>(find.byType(BadgeIllustration));
       expect(link.ledFramesSubscribed, isTrue);
-      expect(meter().source, isA<PreviewLedSource>());
+      expect(badge().leds, isA<PreviewLedSource>());
       link.pushFrame(const LedFrame(<int>[1, 2, 3])); // not eight pixels
       await settle(tester, 100);
-      expect(meter().source, isA<PreviewLedSource>());
+      expect(badge().leds, isA<PreviewLedSource>());
       link.pushFrame(const LedFrame(<int>[0xFF0000, 0, 0, 0, 0, 0, 0, 0x0000FF]));
       await settle(tester, 300);
-      expect(meter().source, isA<BadgeFrameSource>());
-      final frame = meter().source.frameAt(1 << 50);
+      expect(badge().leds, isA<BadgeFrameSource>());
+      final frame = badge().leds!.frameAt(1 << 50);
       expect((frame.pixels.first, frame.pixels.last), (0x0000FF, 0xFF0000)); // top, bottom
       await settle(tester, 2600);
-      expect(meter().source, isA<PreviewLedSource>());
+      expect(badge().leds, isA<PreviewLedSource>());
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);

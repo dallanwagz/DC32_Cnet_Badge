@@ -327,11 +327,11 @@ only the phone's Bluetooth settings can make. "Audio" below is STATUS a2dpConnec
 
 - AC1 Live shows a prompt when STATUS has been read and there is no audio, with any firmware: title "Connect for sound" and
   one sentence with the three steps: Bluetooth settings on this phone, choose FONY BITMAN, play something. It is
-  part of the page, directly below the title and the meter and above the modes, and blocks nothing. While the link is
+  part of the page, directly below the badge and the title and above the modes, and blocks nothing. While the link is
   lost it stays, dimmed like every control (N2).
   Without scrolling, all of it is visible at 390 x 844 and at 320 pt wide (320 x 568 and 320 x 640), at 100 % and 130 % text;
-  at 390 x 844 and 100 % the mode rail and the brightness slider are fully visible too. To make room the meter is
-  smaller while the prompt shows, and below 360 pt width the description under the title is left out.
+  at 390 x 844 and 100 % the mode rail and the brightness slider are fully visible too. To make room the badge is
+  smaller while the prompt shows, and below 360 pt width the title is too.
   (Amended 2026-12-22 on the coordinator's decision: the prompt was in the place of now playing, mostly below the fold.)
 - AC2 Without audio the volume slider, the mute button, the now-playing card and the "Sound" row are not shown. The badge ignores
   transport then, and a volume would change nothing that can be heard. The prompt is how U3's "audio link" is shown.
@@ -351,3 +351,26 @@ only the phone's Bluetooth settings can make. "Audio" below is STATUS a2dpConnec
 - AC7 The step stays while the link is lost and says that it is reconnecting. N4 and SR6 still open Connect; when the badge is
   back the step continues. If the app is closed during the step, the next launch opens Live, where the prompt is (N1).
 - AC8 The app does not say that the phone may list the badge twice. That could not be verified on an iPhone.
+
+## BI. The badge illustration (2026-12-22; replaces the two-stick meter everywhere)
+
+- BI1 The app shows the badge as it is: the green board with its handle, two black speaker boxes with two drivers each, the pad row,
+  "FONY BITMAN" in silver between the knobs PWN and L33T, and the yellow cassette with a white label. It is drawn in code from
+  board positions in millimetres (KiCad), so it is sharp at every size, and never distorted. No picture file is used.
+- BI2 Both sticks show the same eight pixels, pixel 0 at the top, with the colours of L9 and a glow. Frames come from the same
+  sources as before (L2, P6). Without a source the pixels are unlit.
+- BI3 The reels turn, and the three lamp groups around them step every 150 ms as in the firmware, while the badge is connected,
+  has audio and plays. Muted music still turns them. When it stops they stay where they are.
+- BI4 The pads are in the real order: Play, Rwd, Fwd, Vol-, Vol+, Mute. A pad under a finger is lit in `text`; the pad to use next is
+  `accent` with a ring that runs outward.
+- BI5 Connect highlights Play until the pairing window is open. While it is open the sticks pulse blue exactly as the badge does
+  (one second, blue 10..120..10), and Play is no longer highlighted.
+- BI6 Touch pads lights every pad the badge reports as touched. Calibration also highlights the pad being measured, until
+  its result is known. Without readings no pad is lit. The bars below remain, and say it to screen readers.
+- BI7 Live: the badge is on top at full width, the eyebrow and the title below it. A line under the title is shown only when it
+  explains a state (resting, idle animation), not for music modes; screen readers hear the mode's description with the badge.
+  At 390 x 844 and 100 % text the mode rail and the brightness slider are fully visible without scrolling, in every state.
+- BI8 With reduce motion the reels, the ring, the pairing pulse and the glow stand still or are off (U11). The badge is one image
+  with one label for screen readers. What never changes is painted apart from what moves (L8).
+- BI9 The firmware update screen shows its progress on the sticks of the same badge. The palette and idle views in Studio keep the
+  horizontal strip, which is easier to compare while editing.
