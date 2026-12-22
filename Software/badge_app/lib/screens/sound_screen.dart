@@ -49,18 +49,16 @@ class _MoreWays extends StatelessWidget {
   final SoundConnect sound;
 
   @override
-  Widget build(BuildContext context) => Wrap(
-    alignment: WrapAlignment.center,
-    children: <Widget>[
-      if (sound.canRetry) QuietButton(key: const Key('sound-retry-button'), label: 'Try again', onTap: sound.tryNow),
-      if (sound.canCall)
-        QuietButton(
-          key: const Key('sound-call-button'),
-          label: 'Let the badge call this phone',
-          onTap: sound.callPhone,
-        ),
-    ],
-  );
+  Widget build(BuildContext context) => Wrap(alignment: WrapAlignment.center, children: <Widget>[
+        // As wide as their words, so that both fit in one line where they can
+        if (sound.canRetry)
+          IntrinsicWidth(
+              child: QuietButton(key: const Key('sound-retry-button'), label: 'Try again', onTap: sound.tryNow)),
+        if (sound.canCall)
+          IntrinsicWidth(
+              child: QuietButton(
+                  key: const Key('sound-call-button'), label: 'Let the badge call this phone', onTap: sound.callPhone)),
+      ]);
 }
 
 /// A line that fills while the phone has time to connect. Nothing when the phone asks something, or with reduce motion.

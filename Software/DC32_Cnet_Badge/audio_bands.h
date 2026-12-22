@@ -1,6 +1,8 @@
 #pragma once
-// Eight-band spectrum analysis of the decoded audio (SPEC.md, rules F1..F12, Y1..Y12).
-// Pure C++11: no Arduino, no allocation, no float. Runs in the A2DP data callback.
+// Eight-band spectrum analysis of the decoded audio (SPEC.md, rules F1..F12, Y1..Y18).
+// Pure C++11: no Arduino, no allocation, no float. The A2DP data callback only fills a BlockQueue; the analysis runs
+// in loop() (Y14).
+#include <atomic>
 #include <stdint.h>
 
 namespace bands {
@@ -8,29 +10,54 @@ namespace bands {
 const int NUM_BANDS = 8;
 const uint32_t STALE_MS = 100;   // F10
 
+struct Block {
+  static const int FRAMES = 256;
+  uint32_t generation;                 // of the stream it belongs to (Y11)
+  uint32_t rate;
+  int16_t mono[FRAMES];
+};
+
+// Hands audio from the Bluetooth task to loop() without a lock (Y14). One task pushes, one other task reads.
+class BlockQueue {
+public:
+  static const int SLOTS = 16;         // one is always being filled, so SLOTS - 1 can wait
+  BlockQueue();
+  // The producer. Never waits: a full block with nowhere to go is dropped.
+  void push(const int16_t *stereo, uint32_t frames, uint32_t generation, uint32_t rate);
+  // The consumer. The block stays valid until pop(); front() is null when none is waiting.
+  const Block *front() const;
+  void pop();
+  int waiting() const;
+  uint32_t dropped() const;            // blocks lost since the start
+
+private:
+  Block slot_[SLOTS];
+  std::atomic<uint32_t> head_;         // slot being filled; written by the producer only
+  std::atomic<uint32_t> tail_;         // oldest full slot; written by the consumer only
+  std::atomic<uint32_t> dropped_;
+  int fill_;                           // frames in the slot being filled
+};
+
 class Analyzer {
 public:
   Analyzer();                          // same as reset(44100)
   void reset(uint32_t sampleRate);     // forget all audio and levels; 0 means 44100
-  // Call before process(): resets if the generation or the rate differs from the last sync (Y11). Returns whether
+  // Call before analyse(): resets if the generation or the rate differs from the last sync (Y11). Returns whether
   // it did.
   bool sync(uint32_t generation, uint32_t sampleRate);
   uint32_t sampleRate() const;
-  // Feeds interleaved stereo. Returns the number of ticks completed (F5). If > 0, out[i] is the highest level
-  // of band i over those ticks; if 0, out is not written.
-  int process(const int16_t *stereo, uint32_t frames, uint8_t out[NUM_BANDS]);
+  // Feeds the next Block::FRAMES mono frames. Returns whether they completed a tick (F5); only then is out written.
+  bool analyse(const int16_t *mono, uint8_t out[NUM_BANDS]);
   int32_t reference() const;           // R (F8)
   uint16_t edgeBin(int i) const;       // K[i] (F4), i = 0..NUM_BANDS
 
 private:
-  static const int N = 256;            // real points per transform
+  static const int N = Block::FRAMES;  // real points per transform
   static const int M = N / 2;          // complex points
   static const int LOW_BANDS = 5;      // bands 0..4 use the decimated path
 
   void transform(const int16_t *ring, int start);
-  uint64_t binPower(int k) const;
   uint64_t bandPower(int band) const;
-  void highBlock();
   void tick(uint8_t level[NUM_BANDS]);
 
   bool synced_;
@@ -42,9 +69,6 @@ private:
   uint16_t binLo_[NUM_BANDS], binHi_[NUM_BANDS];  // band i sums bins binLo_[i] .. binHi_[i] - 1
 
   uint32_t integ_[3], comb_[3];        // CIC state, modular
-  int decimCount_;
-  int16_t high_[N];
-  int highPos_;
   int16_t low_[N];                     // ring of decimated samples
   int lowPos_;
   int lowNew_;                         // decimated samples since the last tick
@@ -53,7 +77,7 @@ private:
   int32_t ref_;
   uint32_t refAcc_;
 
-  int16_t sin_[N];
+  int16_t sin_[N];                     // Q15
   uint8_t rev_[M];                     // bit-reversed order
   int32_t re_[M], im_[M];              // work space
 };

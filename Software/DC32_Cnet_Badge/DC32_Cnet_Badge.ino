@@ -147,17 +147,23 @@ int volumeBeforeMute = VOL_MAX / 2;
 portMUX_TYPE audioPeakMux = portMUX_INITIALIZER_UNLOCKED;
 uint16_t audioPeak = 0;      // guarded by audioPeakMux
 uint16_t audioBassPeak = 0;  // guarded by audioPeakMux, low-passed peak
-uint8_t audioBands[bands::NUM_BANDS] = {};  // guarded by audioPeakMux, band levels (SPEC F8)
-bool audioBandsFresh = false;               // guarded by audioPeakMux
-uint32_t audioBandsTag = 0;                 // guarded by audioPeakMux, the bandsGeneration they belong to
-uint32_t audioCbMaxUs = 0;     // guarded by audioPeakMux, callback cost since the last debug line (I22)
+uint32_t audioCbMaxUs = 0;     // guarded by audioPeakMux, callback cost since the last debug line (Y17)
+uint32_t audioCbSumUs = 0;     // guarded by audioPeakMux
 uint32_t audioCbMaxBytes = 0;  // guarded by audioPeakMux
 uint32_t audioCbCount = 0;     // guarded by audioPeakMux
 std::atomic<bool> bandsWanted(false);  // written by loop(): a band mode is showing music (I20)
 // Goes up whenever the audio before and after must not mix: analysis switched on (loop()), or the stream or
 // connection changed state (Bluetooth callbacks). The analyser then starts afresh (Y11).
 std::atomic<uint32_t> bandsGeneration(0);
-bands::Analyzer bandAnalyzer;  // only the Bluetooth task touches it
+bands::BlockQueue bandQueue;   // audio from the Bluetooth task to loop(), without a lock (Y14)
+
+// The band analysis. Only loop() touches these.
+bands::Analyzer bandAnalyzer;
+uint8_t bandLevels[bands::NUM_BANDS] = {};  // levels not shown yet (SPEC F8)
+bool bandsFresh = false;
+uint32_t bandsTag = 0;                      // the bandsGeneration they belong to
+uint32_t bandsMaxUs = 0, bandsSumUs = 0, bandsBlocks = 0;  // cost since the last debug line (Y17)
+int bandsMostWaiting = 0;
 std::atomic<int> avrcPlayStatus(-1);  // esp_avrc_playback_stat_t, -1 = phone hasn't said
 // Until the phone or a pad sets a volume, the library reports 0 but plays at
 // full volume (its volume control is off), so track whether a volume is set.
@@ -250,27 +256,16 @@ void audioLevelReader(const uint8_t *data, uint32_t len) {
 	if (peak > 32767) peak = 32767;
 	if (bassPeak > 32767) bassPeak = 32767;
 
-	// The spectrum, only while a mode shows it (I20). A new generation or sample rate starts it afresh (Y11).
-	uint8_t levels[bands::NUM_BANDS];
-	int ticks = 0;
-	uint32_t generation = 0;
+	// For the spectrum, only while a mode shows it (I20). loop() does the analysis: this task must stay short (Y14).
 	if (bandsWanted) {
-		generation = bandsGeneration;  // read after bandsWanted: loop() raises it first
-		bandAnalyzer.sync(generation, a2dp_sink.sample_rate());
-		ticks = bandAnalyzer.process(samples, count / 2, levels);
+		const uint32_t generation = bandsGeneration;  // read after bandsWanted: loop() raises it first
+		bandQueue.push(samples, count / 2, generation, a2dp_sink.sample_rate());
 	}
 	const uint32_t tookUs = micros() - startedAt;
 
 	portENTER_CRITICAL(&audioPeakMux);
-	if (ticks > 0) {
-		const bool merge = audioBandsFresh && audioBandsTag == generation;
-		for (int i = 0; i < bands::NUM_BANDS; i++) {
-			if (!merge || levels[i] > audioBands[i]) audioBands[i] = levels[i];
-		}
-		audioBandsFresh = true;
-		audioBandsTag = generation;
-	}
 	if (tookUs > audioCbMaxUs) audioCbMaxUs = tookUs;
+	audioCbSumUs += tookUs;
 	if (len > audioCbMaxBytes) audioCbMaxBytes = len;
 	audioCbCount++;
 	if (peak > audioPeak) audioPeak = peak;
@@ -1021,17 +1016,43 @@ void bleLoop(uint32_t now) {
 // LEDs
 // ---------------------------------------------------------------------------
 
+// Analyses at most one block of audio per call, so loop() stays responsive (Y14)
+void analyseBands() {
+	const int waiting = bandQueue.waiting();
+	if (waiting > bandsMostWaiting) bandsMostWaiting = waiting;
+	const bands::Block *block;
+	while ((block = bandQueue.front()) != nullptr) {
+		if (!bandsWanted || block->generation != bandsGeneration) {
+			bandQueue.pop();  // audio from before a restart
+			continue;
+		}
+		const uint32_t generation = block->generation;
+		uint8_t levels[bands::NUM_BANDS];
+		bandAnalyzer.sync(generation, block->rate);
+		const uint32_t startedAt = micros();
+		const bool tick = bandAnalyzer.analyse(block->mono, levels);
+		const uint32_t tookUs = micros() - startedAt;
+		bandQueue.pop();
+		if (tookUs > bandsMaxUs) bandsMaxUs = tookUs;
+		bandsSumUs += tookUs;
+		bandsBlocks++;
+		if (!tick) return;
+		const bool merge = bandsFresh && bandsTag == generation;
+		for (int i = 0; i < bands::NUM_BANDS; i++) {
+			if (!merge || levels[i] > bandLevels[i]) bandLevels[i] = levels[i];
+		}
+		bandsFresh = true;
+		bandsTag = generation;
+		return;
+	}
+}
+
 void updateLeds(uint32_t now) {
-	uint8_t newBands[bands::NUM_BANDS];
 	portENTER_CRITICAL(&audioPeakMux);
 	uint16_t peak = audioPeak;
 	uint16_t bassPeak = audioBassPeak;
 	audioPeak = 0;
 	audioBassPeak = 0;
-	bool bandsFresh = audioBandsFresh;
-	uint32_t bandsTag = audioBandsTag;
-	audioBandsFresh = false;
-	memcpy(newBands, audioBands, sizeof(newBands));
 	portEXIT_CRITICAL(&audioPeakMux);
 
 	ledfx::Inputs in;
@@ -1050,7 +1071,8 @@ void updateLeds(uint32_t now) {
 		if (wantBands) bandsGeneration++;  // before bandsWanted, so the callback sees both
 		bandsWanted = wantBands;
 	}
-	bandHold.update(bandsFresh && wantBands, bandsTag, bandsGeneration, newBands, now, in.bands);
+	bandHold.update(bandsFresh && wantBands, bandsTag, bandsGeneration, bandLevels, now, in.bands);
+	bandsFresh = false;
 
 	ledfx::Rgb frame[ledfx::NUM_LEDS];
 	renderer.render(in, frame);
@@ -1120,14 +1142,15 @@ void cassetteSAORewind(uint32_t now) {
 
 void debug(uint32_t now) {
 #if DEBUG_SERIAL
-	static uint32_t lastPrint = 0;
+	static uint32_t lastPrint = 0, droppedBefore = 0;
 	if (now - lastPrint < DEBUG_INTERVAL_MS) return;
 	lastPrint = now;
 
-	// Audio callback cost since the last line (I22)
+	// Audio callback and band analysis cost since the last line (Y17)
 	portENTER_CRITICAL(&audioPeakMux);
-	uint32_t cbUs = audioCbMaxUs, cbBytes = audioCbMaxBytes, cbCount = audioCbCount;
-	audioCbMaxUs = audioCbMaxBytes = audioCbCount = 0;
+	const uint32_t dropped = bandQueue.dropped();
+	uint32_t cbUs = audioCbMaxUs, cbSum = audioCbSumUs, cbBytes = audioCbMaxBytes, cbCount = audioCbCount;
+	audioCbMaxUs = audioCbSumUs = audioCbMaxBytes = audioCbCount = 0;
 	portEXIT_CRITICAL(&audioPeakMux);
 
 	esp_power_level_t txMin = ESP_PWR_LVL_N12, txMax = ESP_PWR_LVL_N12;
@@ -1142,11 +1165,17 @@ void debug(uint32_t now) {
 		Serial.printf("%s:%u%s ", buttons[id].name, buttons[id].raw,
 			buttons[id].pressed ? "*" : "");
 	}
-	Serial.printf("| led:%d ble:%d pair:%d bonds:%d ota:%d img:%d fw:%s cb:%uus/%uB x%u bands:%d\n", (int)renderer.mode(),
+	Serial.printf("| led:%d ble:%d pair:%d bonds:%d ota:%d img:%d fw:%s cb:%u/%uus/%uB x%u bands:%d an:%u/%uus x%u q:%d drop:%u\n", (int)renderer.mode(),
 		bleServer != nullptr ? bleServer->getConnectedCount() : 0,
 		(int)pairingGate.secondsLeft(now),
 		(int)esp_ble_get_bond_device_num(), (int)otasvc::otaState(), (int)otasvc::imageState(), FW_VERSION,
-		(unsigned)cbUs, (unsigned)cbBytes, (unsigned)cbCount, bandsWanted.load() ? 1 : 0);
+		(unsigned)cbUs, (unsigned)(cbCount ? cbSum / cbCount : 0), (unsigned)cbBytes, (unsigned)cbCount,
+		bandsWanted.load() ? 1 : 0,
+		(unsigned)bandsMaxUs, (unsigned)(bandsBlocks ? bandsSumUs / bandsBlocks : 0), (unsigned)bandsBlocks,
+		bandsMostWaiting, (unsigned)(dropped - droppedBefore));
+	bandsMaxUs = bandsSumUs = bandsBlocks = 0;
+	bandsMostWaiting = 0;
+	droppedBefore = dropped;
 #endif
 }
 
@@ -1211,6 +1240,7 @@ void loop() {
 		scanTouchButtons(now);
 	}
 
+	analyseBands();
 	if (now - lastLedFrame >= LED_FRAME_MS) {
 		lastLedFrame = now;
 		updateLeds(now);

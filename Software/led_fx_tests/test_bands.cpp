@@ -1,8 +1,9 @@
-// Host tests for the band analysis (SPEC.md F1..F12, Y1..Y7).
+// Host tests for the band analysis (SPEC.md F1..F12, Y1..Y18).
 #include "audio_bands.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <thread>
 #include <vector>
 
 using namespace bands;
@@ -26,6 +27,35 @@ static void addSine(Pcm &p, double f, double fs, double amp) {
     p[2 * i + 1] = (int16_t)(p[2 * i + 1] + s);
   }
 }
+
+// The analyser behind its queue, as in the sketch, but fed any number of frames and drained at once. Returns the ticks
+// completed; if any, out[i] is the highest level of band i over them.
+class Stream : public Analyzer {
+public:
+  Stream() : gen_(0) {}
+  void reset(uint32_t rate) { ++gen_; Analyzer::reset(rate); }
+  int process(const int16_t *stereo, uint32_t frames, uint8_t out[NUM_BANDS]) {
+    int ticks = 0;
+    while (frames > 0) {
+      uint32_t n = frames < 1000 ? frames : 1000;
+      q_.push(stereo, n, gen_, sampleRate());
+      stereo += 2 * n;
+      frames -= n;
+      while (const Block *b = q_.front()) {
+        uint8_t v[NUM_BANDS];
+        if (analyse(b->mono, v)) {
+          for (int i = 0; i < NUM_BANDS; ++i) if (ticks == 0 || v[i] > out[i]) out[i] = v[i];
+          ++ticks;
+        }
+        q_.pop();
+      }
+    }
+    return ticks;
+  }
+private:
+  BlockQueue q_;
+  uint32_t gen_;
+};
 
 static int argmax(const uint8_t *v) {
   int b = 0;
@@ -100,7 +130,7 @@ static void testEdges() {
                             { 48000, 3, 5, 10, 19, 36, 9, 17, 33, 64 },
                             { 32000, 2, 4, 7, 14, 27, 13, 26, 50, 96 },
                             { 16000, 2, 4, 7, 14, 27, 26, 51, 99, 128 } };
-  Analyzer a;
+  Stream a;
   CHECK(a.sampleRate() == 44100, "starts at 44100");
   for (int r = 0; r < 4; ++r) {
     a.reset((uint32_t)want[r][0]);
@@ -117,7 +147,7 @@ static void testCentres() {
   for (int r = 0; r < 2; ++r) for (int b = 0; b < 8; ++b) for (int k = 0; k < 3; ++k) {
     Pcm p(2 * 8 * 1024);
     addSine(p, sqrt(EDGE[b] * EDGE[b + 1]), rates[r], amps[k]);
-    Analyzer a;
+    Stream a;
     a.reset((uint32_t)rates[r]);
     bool ok = true;
     for (int t = 0; t < 8; ++t) {
@@ -143,7 +173,7 @@ static void testSweep() {
       p[2 * i] = p[2 * i + 1] = (int16_t)lrint(12000 * sin(ph));
       ph += 2 * M_PI * 70 * pow(11000.0 / 70, i / (double)n) / fs;
     }
-    Analyzer a;
+    Stream a;
     a.reset((uint32_t)rates[r]);
     int last = 0, seen = 0;
     bool ordered = true, near = true;
@@ -183,7 +213,7 @@ static void testModel() {
       addSine(p, 3900 + 911 * c, fs, 1500);
     }
     std::vector<Tick> want = model(p, fs);
-    Analyzer a;
+    Stream a;
     a.reset((uint32_t)fs);
     int worst = 0;
     for (int t = 0; t < ticks; ++t) {
@@ -204,7 +234,7 @@ static void testChunks() {
   Pcm p(2 * 1024 * 12);
   addSine(p, 90, 44100, 9000);
   addSine(p, 5000, 44100, 3000);
-  Analyzer a, b;
+  Stream a, b;
   uint8_t va[12][8], vb[12][8];
   for (int t = 0; t < 12; ++t) CHECK(a.process(&p[2 * 1024 * t], 1024, va[t]) == 1, "one tick per 1024 frames");
   const uint32_t sizes[5] = { 1, 127, 700, 33, 256 };
@@ -222,7 +252,7 @@ static void testChunks() {
   }
   CHECK(got == 12 && memcmp(va, vb, sizeof(va)) == 0, "the same ticks however the stream is cut");
 
-  Analyzer c;
+  Stream c;
   uint8_t all[8], want[8] = { 0 };
   CHECK(c.process(&p[0], 1024 * 12, all) == 12, "12 ticks in one call");
   for (int t = 0; t < 12; ++t) for (int j = 0; j < 8; ++j) if (va[t][j] > want[j]) want[j] = va[t][j];
@@ -234,7 +264,7 @@ static void testReference() {
   Pcm loud(2 * 1024 * 4), quiet(2 * 1024 * 4), none(2 * 1024 * 44);
   addSine(loud, 1182, 44100, 32767);
   addSine(quiet, 1182, 44100, 32767 / 4.0);   // -12 dB
-  Analyzer a;
+  Stream a;
   uint8_t v[8];
   CHECK(a.reference() == 8960, "R starts at REF_MIN");
   a.process(&none[0], 1024 * 4, v);
@@ -266,7 +296,7 @@ static void testExtremes() {
   for (int r = 0; r < 4; ++r) for (int half = 1; half <= 512; half *= 2) {
     Pcm p(2 * 4096);
     for (size_t i = 0; i < p.size(); ++i) p[i] = (i / 2 / (size_t)half) % 2 ? 32767 : -32768;
-    Analyzer a;
+    Stream a;
     a.reset((uint32_t)rates[r]);
     uint8_t v[8];
     CHECK(a.process(&p[0], 4096, v) == 4096 / tickFrames(rates[r]), "square wave");
@@ -275,7 +305,7 @@ static void testExtremes() {
   const int16_t dcs[2] = { -8000, -32768 };
   for (int d = 0; d < 2; ++d) {
     Pcm dc(2 * 8192, dcs[d]);
-    Analyzer a;
+    Stream a;
     uint8_t v[8];
     CHECK(a.process(&dc[0], 8192, v) == 8, "DC");
     for (int k = 0; k < 60; ++k) a.process(&dc[0], 8192, v);   // the switch-on click has faded
@@ -289,7 +319,7 @@ static void testReset() {
   Pcm loud(2 * 4096), tone(2 * 4096);
   addSine(loud, 83, 48000, 32000);
   addSine(tone, 2291, 48000, 1200);
-  Analyzer used, fresh;
+  Stream used, fresh;
   uint8_t a[8], b[8];
   used.process(&loud[0], 3777, a);
   used.reset(48000);
@@ -323,7 +353,7 @@ static void testRestart() {
   Pcm loud(2 * 4096), quiet(2 * 4096);
   addSine(loud, 83, 44100, 32000);
   addSine(quiet, 2291, 44100, 200);      // about 44 dB quieter, another band
-  Analyzer a, fresh, kept;
+  Stream a, fresh, kept;
   uint8_t v[8], want[8], stale[8], out[8];
   CHECK(a.sync(7, 44100), "the first sync resets");
   CHECK(!a.sync(7, 44100), "same generation and rate: no reset");
@@ -353,7 +383,87 @@ static void testRestart() {
   CHECK(a.sync(8, 0) && !a.sync(8, 44100), "rate 0 is 44100");
 }
 
+static void testQueue() {
+  gTest = "Y14 queue";
+  static BlockQueue q;
+  Pcm p(2 * 256 * 20);
+  for (size_t i = 0; i < p.size() / 2; ++i) { p[2 * i] = (int16_t)i; p[2 * i + 1] = (int16_t)(i + 3); }   // mono i + 1
+  CHECK(q.front() == nullptr && q.waiting() == 0, "starts empty");
+  q.pop();
+  CHECK(q.waiting() == 0, "pop on empty does nothing");
+  q.push(&p[0], 255, 1, 44100);
+  CHECK(q.front() == nullptr, "a part block is not shown");
+  q.push(&p[2 * 255], 2, 1, 44100);
+  const Block *b = q.front();
+  CHECK(b && b->generation == 1 && b->rate == 44100 && b->mono[0] == 1 && b->mono[255] == 256, "a full block");
+  q.push(&p[0], 200, 2, 44100);          // discards the one frame of generation 1
+  q.push(&p[2 * 200], 56, 2, 44100);
+  CHECK(q.waiting() == 2, "a restart keeps full blocks");
+  q.pop();
+  b = q.front();
+  CHECK(b && b->generation == 2 && b->mono[0] == 1 && b->mono[255] == 256, "a new generation starts a new block");
+  q.pop();
+  q.push(&p[0], 100, 2, 44100);
+  q.push(&p[0], 256, 2, 48000);
+  b = q.front();
+  CHECK(b && b->rate == 48000 && b->mono[0] == 1, "so does a new rate");
+  q.pop();
+  CHECK(q.dropped() == 0, "nothing dropped so far");
+  for (int round = 0; round < 3; ++round) {
+    const uint32_t before = q.dropped();
+    q.push(&p[0], 256 * 18, 3, 48000);
+    CHECK(q.waiting() == BlockQueue::SLOTS - 1 && q.dropped() - before == 3, "the newest blocks are dropped");
+    bool order = true;
+    for (int i = 0; i < BlockQueue::SLOTS - 1; ++i) {
+      b = q.front();
+      if (!b || b->mono[0] != 256 * i + 1 || b->mono[255] != 256 * i + 256) order = false;
+      q.pop();
+    }
+    CHECK(order && q.front() == nullptr, "waiting blocks are untouched and in order");
+  }
+  const int16_t hard[4] = { -32768, -32768, 32767, 32767 };
+  Pcm e(2 * 256);
+  for (size_t i = 0; i < e.size(); ++i) e[i] = hard[i % 4];
+  q.push(&e[0], 256, 3, 48000);
+  CHECK(q.front()->mono[0] == -32768 && q.front()->mono[1] == 32767, "extremes do not wrap");
+}
+
+// Two real threads: every block that arrives is whole, and none is lost uncounted
+static void testQueueThreads() {
+  gTest = "Y14 threads";
+  static BlockQueue q;
+  const uint32_t blocks = 40000;
+  std::atomic<bool> done(false);
+  std::thread producer([&] {
+    int16_t s[2 * 100];
+    uint32_t at = 0;
+    while (at < blocks * 256) {
+      uint32_t n = blocks * 256 - at < 100 ? blocks * 256 - at : 100;
+      for (uint32_t i = 0; i < n; ++i) s[2 * i] = s[2 * i + 1] = (int16_t)((at + i) / 256 % 30011);
+      q.push(s, n, 1, 44100);
+      at += n;
+      if (at % 6400 == 0) std::this_thread::yield();
+    }
+    done = true;
+  });
+  uint32_t got = 0;
+  bool whole = true;
+  for (;;) {
+    const bool last = done;
+    const Block *b = q.front();
+    if (!b) { if (last) break; continue; }
+    for (int i = 1; i < 256; ++i) if (b->mono[i] != b->mono[0]) whole = false;
+    q.pop();
+    ++got;
+  }
+  producer.join();
+  CHECK(whole, "no block is torn");
+  CHECK(got > 0 && got + q.dropped() == blocks, "arrived + dropped = pushed");
+}
+
 int main() {
+  testQueue();
+  testQueueThreads();
   testEdges();
   testCentres();
   testSweep();

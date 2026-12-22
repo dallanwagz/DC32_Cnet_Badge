@@ -11,6 +11,7 @@ import 'package:fony_bitman/badge_link.dart';
 import 'package:fony_bitman/protocol.dart';
 import 'package:fony_bitman/screens/home_shell.dart';
 import 'package:fony_bitman/screens/sound_screen.dart';
+import 'package:fony_bitman/ui/components.dart';
 
 import 'support.dart';
 
@@ -293,6 +294,15 @@ void main() {
       link.pushStatus(status());
       await settle(tester);
       expect(_prompt, findsNothing);
+    });
+
+    testWidgets('the prompt leaves the modes and brightness in view (AC1)', (tester) async {
+      await failed(tester);
+      await tester.drag(find.byType(Scrollable).first, const Offset(0, 600)); // tapping may have scrolled
+      await settle(tester);
+      expect(tester.getRect(_retry).top, tester.getRect(_call).top);
+      expect(tester.getBottomLeft(find.byKey(const Key('brightness-slider'))).dy,
+          lessThanOrEqualTo(tester.getTopLeft(find.byType(AppTabBar)).dy));
     });
 
     testWidgets('the phone does not answer', (tester) async {

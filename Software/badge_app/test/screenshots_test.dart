@@ -49,6 +49,12 @@ void main() {
     await _shot(tester, '01-connect');
   });
 
+  testWidgets('connect: hold Play', (tester) async {
+    await pumpApp(tester, link(), store: MemoryStore());
+    await settle(tester, 1450);
+    await _shot(tester, '01m-connect-hold-play');
+  });
+
   testWidgets('connect: pairing refused', (tester) async {
     await pumpApp(tester, link()..refusePairing = true, store: MemoryStore());
     await settle(tester, 1000);

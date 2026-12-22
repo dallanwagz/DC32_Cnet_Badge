@@ -37,7 +37,7 @@ class MeterFrame {
   String toString() => pixels.map((p) => p.toRadixString(16).padLeft(6, '0')).join(' ');
 }
 
-/// Where the LED meter gets its frames: the Dart preview today, the badge's own frames later (L2).
+/// Where LED views get their frames: the Dart preview or the badge's own frames (L2).
 abstract interface class LedFrameSource {
   /// The frame at [ms] on the caller's clock.
   MeterFrame frameAt(int ms);

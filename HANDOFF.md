@@ -76,7 +76,8 @@ $A upload  --fqbn $FQBN --input-dir /tmp/badge-build -p /dev/cu.usbserial-XXXX S
   low if you don't want a reset.
 - **Debug line, twice a second:** audio state, volume, raw pad readings, LED mode, BLE links, pairing window,
   bond count, OTA state, image state, firmware version, and the audio callback's cost since the last line
-  (`cb:<longest us>us/<largest call>B x<calls> bands:<analysis on>`). Lines starting `[ble]` and `[ota]` are event logs.
+  (`cb:<longest>/<average>us/<largest call>B x<calls> bands:<analysis on>`) and the band analysis's in `loop()`
+  (`an:<longest>/<average>us x<blocks> q:<most blocks waiting> drop:<blocks lost>`). Lines starting `[ble]` and `[ota]` are event logs.
   Set `DEBUG_SERIAL 0` to silence them.
 
 ### Host tests (about 1900 checks, all must pass)
@@ -88,7 +89,7 @@ cd Software/led_fx_tests; S=../DC32_Cnet_Badge
 for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p test_v3 test_pair; do
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp $S/badge_pair.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 592 app tests
+cd ../badge_app && flutter analyze && flutter test        # 613 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -132,7 +133,7 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 |---|---|---|
 | `DC32_Cnet_Badge.ino` | Sketch: setup/loop, pads, audio callbacks, BLE GATT server, settings persistence, LEDs out | no (hardware) |
 | `led_fx.h/.cpp` | LED renderer: music modes (gradient, classic, rainbow, comets, spectrum, bass pulse, mirror), 8 idle animations, overlays, pairing and link pictures. Pure C++ | yes |
-| `audio_bands.h/.cpp` | 8-band spectrum of the decoded audio, fixed point (`SPEC.md` F1..F12, Y1..Y12). Runs in the A2DP callback only while a band mode is showing. Pure C++ | yes |
+| `audio_bands.h/.cpp` | 8-band spectrum of the decoded audio, fixed point (`SPEC.md` F1..F12, Y1..Y18). The A2DP callback only queues audio, `loop()` analyses it, and only while a band mode is showing. Pure C++ | yes |
 | `badge_settings.h/.cpp` | Settings blob encode/decode (v3; v1 and v2 accepted), STATUS/PADS encoders, pairing gate. Pure C++ | yes |
 | `badge_ota.h/.cpp` | OTA transfer state machine and SHA-256. Pure C++ behind an `OtaFlash` interface | yes |
 | `ota_service.h/.cpp` | ESP-IDF glue: OTA characteristics, OTA task, health check and rollback, LED progress | no (hardware) |
@@ -144,8 +145,8 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 
 **Threads and the rules between them:**
 
-- **`loop()` (core 1):** pads, LED frames at 50 fps, settings saves, BLE bookkeeping, the health check.
-- **Bluetooth task (Bluedroid):** A2DP data callback (peak, bass and band levels, handed over under a portMUX) and the GATT callbacks.
+- **`loop()` (core 1):** pads, the band analysis (one 256-frame block per pass), LED frames at 50 fps, settings saves, BLE bookkeeping, the health check.
+- **Bluetooth task (Bluedroid):** A2DP data callback (peak and bass handed over under a portMUX, audio for the band analysis through a lock-free queue) and the GATT callbacks.
   **Callbacks never touch the renderer, Preferences, NeoPixels or the A2DP sink.** They copy into portMUX- or
   atomic-guarded variables that `loop()` picks up (rule I14).
 - **OTA task:** owns every flash call during an update, fed by a bounded queue from the GATT callbacks (G2).
@@ -266,9 +267,9 @@ Behaviour rules: `Software/led_fx_tests/SPEC-APP.md`. Look: `Docs/app-design/DES
 | `lib/badge_link.dart` | `BadgeLink` interface; `ReactiveBleBadgeLink` (real); `FakeBadgeLink` (in-memory badge, including a simulated OTA target) for tests |
 | `lib/ota_updater.dart` | The update sequence (independent of the UI, tested with the fake) |
 | `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, palettes, storage, pad calibration, `SoundConnect` (the sound without the phone's settings, SPEC-PAIR; native: `SoundBridge.swift`, `SoundConnector.kt`), and `phone_access.dart` (Bluetooth permission and system pages; the native half is `MainActivity.kt` and `AppDelegate.swift`) |
-| `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, LED views and the LED preview |
+| `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, the badge illustration (drawn in code, board millimetres), LED views and the LED preview |
 | `lib/screens/` | Connect, the first-run sound step (`sound_screen.dart`, also the prompt on Live), Live, Studio (palette and its editor, music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
-| `test/` | Protocol vectors, link, screens, player, palettes, updater, phone and background, sound connection, one-step pairing, small screens (592 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
+| `test/` | Protocol vectors, link, screens, player, palettes, updater, phone and background, sound connection, one-step pairing, small screens, icon files (613 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
 | `tool/` | `make_icons.py` draws the icon in every size; `check_android_release.sh` checks a release APK |
 
 Build, test and release steps are in `Software/badge_app/README.md`.
