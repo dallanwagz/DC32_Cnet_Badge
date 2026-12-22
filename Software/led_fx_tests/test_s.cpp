@@ -56,9 +56,9 @@ static void testV1encodeDefaults() {
   beginTest("V1_encodeDefaults");
   uint8_t out[badge::SETTINGS_LEN];
   badge::encodeSettings(badge::defaults(), out);
-  // SPEC-IDLE Q4 W1: v2 supersedes V1 as the encoding of the defaults
-  CHECK(hexEq(out, sizeof(out), "0200FF193C140F0F0A14141414141403080A02FF"),
-        "encode(defaults) != W1");
+  // SPEC-V3 VV1 supersedes W1 as the encoding of the defaults
+  CHECK(hexEq(out, sizeof(out), "0300FF193C140F0F0A14141414141403080A02FF003A1FFFC81FE0FF2E88FF9A2E000020"),
+        "encode(defaults) != VV1");
 }
 
 static void testDefaultsFields() {
@@ -91,8 +91,8 @@ static void testV2decodeClamp() {
   CHECK(r == badge::DECODE_OK, "V2 decode OK");
   uint8_t out[badge::SETTINGS_LEN];
   badge::encodeSettings(s, out);
-  CHECK(hexEq(out, sizeof(out), "02000864C83C28642005780578780514080A02FF"),
-        "encode(decode(V2)) != expected (v2, idle defaults)");
+  CHECK(hexEq(out, sizeof(out), "03000864C83C28642005780578780514080A02FF003A1FFFC81FE0FF2E88FF9A2E000020"),
+        "encode(decode(V2)) != expected (v3, idle and v3 defaults)");
 }
 
 static void testV3LengthAndVersion() {
@@ -153,7 +153,7 @@ static void testV6roundTrip() {
   CHECK(badge::decodeSettings(v1, 16, &s) == badge::DECODE_OK, "decode(V1) OK");
   CHECK(badge::equal(s, badge::defaults()), "decode(V1) == defaults");
 
-  badge::Settings t;
+  badge::Settings t = badge::defaults();
   t.mode = 3;
   t.brightness = 200;
   t.fallPxPerS = 7;

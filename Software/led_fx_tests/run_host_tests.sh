@@ -11,7 +11,7 @@ one() {
   echo $? >"$O/$1.rc"
 }
 T="test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test
-  test_bands test_modes test_p"
+  test_bands test_modes test_p test_v3"
 for t in $T; do one "$t" & done
 wait
 rc=0
