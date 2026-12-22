@@ -163,3 +163,8 @@ Code review findings (2026-12-22, GPT-6):
   dropped, so they cannot be shown for the next source. Later ones are kept, because a new source's metadata channel can
   come up before its audio does.
 - NA16 (N17) A timer restarted within its first second leaves the PLAYER bytes unchanged; it still notifies.
+- NA17 (NA3) A second review (Gemini 4) read NA3 as broken because the read callback did not check the offset. Arduino core
+  2.0.12 calls onRead only for the first part of a read (`is_long` false), and later parts come from the same copy, so
+  no splice could happen. The callback now also checks for itself, so NA3 does not rest on the library.
+- NA18 (N15, NA7) Accepted by the coordinator: a settings write or restarted music wakes the badge, and it stays dark
+  when the source ignores the pause.

@@ -79,7 +79,7 @@ $A upload  --fqbn $FQBN --input-dir /tmp/badge-build -p /dev/cu.usbserial-XXXX S
   (`cb:<longest us>us/<largest call>B x<calls> bands:<analysis on>`). Lines starting `[ble]` and `[ota]` are event logs.
   Set `DEBUG_SERIAL 0` to silence them.
 
-### Host tests (about 950 checks, all must pass)
+### Host tests (about 970 checks, all must pass)
 
 `Software/led_fx_tests/run_host_tests.sh` builds and runs all eleven suites in parallel. By hand:
 
@@ -88,7 +88,7 @@ cd Software/led_fx_tests; S=../DC32_Cnet_Badge
 for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p; do
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # APPTESTS app tests
+cd ../badge_app && flutter analyze && flutter test        # 87 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 

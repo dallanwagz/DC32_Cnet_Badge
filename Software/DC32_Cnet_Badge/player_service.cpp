@@ -154,7 +154,10 @@ class PlayerCallbacks : public BLECharacteristicCallbacks {
 };
 
 class NowPlayingCallbacks : public BLECharacteristicCallbacks {
-  void onRead(BLECharacteristic *chr, esp_ble_gatts_cb_param_t *) override {
+  void onRead(BLECharacteristic *chr, esp_ble_gatts_cb_param_t *param) override {
+    // The rest of a long read must come from the same snapshot (NA3). Core 2.0.12 already calls onRead only for the
+    // first part; this keeps it true if that ever changes.
+    if (param->read.is_long || param->read.offset != 0) return;
     uint8_t buf[player::NOW_MAX_LEN];
     portENTER_CRITICAL(&mux);
     memcpy(buf, nowValue, sizeof(buf));

@@ -124,11 +124,13 @@ abstract class BadgeLink {
   /// Reads NOW_PLAYING (N5). Needs [PlayerState.hasNowPlaying].
   Future<NowPlaying> readNowPlaying();
 
-  /// NOW_PLAYING notifications, starting with the current value. Needs [PlayerState.hasNowPlaying].
+  /// NOW_PLAYING notifications, starting with the current value. Needs [PlayerState.hasNowPlaying]. Emits a
+  /// [PairingRefusedException] error when the badge refuses pairing.
   Stream<NowPlaying> nowPlayingUpdates();
 
   /// What the LEDs show, up to 10 per second (N13). Needs [PlayerState.hasLedFrames]. Listen only while a live
-  /// meter is visible (N21). Silent during firmware updates.
+  /// meter is visible (N21). Silent during firmware updates. Emits a [PairingRefusedException] error when the badge
+  /// refuses pairing.
   Stream<LedFrame> ledFrames();
 
   /// STATUS notifications (P3).
@@ -459,6 +461,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
     // A value cut short by a small MTU does not decode: read the whole one instead (N5)
     yield* _ble
         .subscribeToCharacteristic(characteristic)
+        .handleError(_throwPairingRefused)
         .asyncMap((bytes) async => NowPlaying.decode(bytes) ?? await readNowPlaying());
   }
 
@@ -468,6 +471,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
     await negotiateMtu();  // N20: below 28 the badge sends no frames
     yield* _ble
         .subscribeToCharacteristic(characteristic)
+        .handleError(_throwPairingRefused)
         .map(LedFrame.decode)
         .where((f) => f != null)
         .cast<LedFrame>();
@@ -490,6 +494,13 @@ class ReactiveBleBadgeLink implements BadgeLink {
     await _connectionSub?.cancel();
     _connectionSub = null;
     _deviceId = null;
+  }
+
+  /// The stream counterpart of [_guard].
+  static void _throwPairingRefused(Object error, StackTrace stack) {
+    final text = error.toString();
+    if (error is! PairingRefusedException && isPairingErrorText(text)) throw PairingRefusedException(text);
+    Error.throwWithStackTrace(error, stack);
   }
 
   /// Runs [action], turning platform pairing/encryption failures into
@@ -733,7 +744,7 @@ class FakeBadgeLink implements BadgeLink {
   Future<PlayerState> readPlayerState() async => playerState;
 
   @override
-  Stream<PlayerState> playerStateUpdates() => _playerController.stream;
+  Stream<PlayerState> playerStateUpdates() => _startingWith(() => playerState, _playerController);
 
   @override
   Future<NowPlaying> readNowPlaying() async {
@@ -742,10 +753,39 @@ class FakeBadgeLink implements BadgeLink {
   }
 
   @override
-  Stream<NowPlaying> nowPlayingUpdates() => _nowPlayingController.stream;
+  Stream<NowPlaying> nowPlayingUpdates() => _startingWith(() {
+        _throwIfRefusing();
+        return nowPlaying;
+      }, _nowPlayingController);
 
   @override
-  Stream<LedFrame> ledFrames() => _framesController.stream;
+  Stream<LedFrame> ledFrames() => Stream<LedFrame>.multi((out) {
+        try {
+          _throwIfRefusing();
+        } on PairingRefusedException catch (error) {
+          out.addError(error);
+          out.close();
+          return;
+        }
+        _forward(_framesController, out);
+      });
+
+  /// A new subscriber gets the current value first (NA2). [current] may throw: the listener gets the error.
+  static Stream<T> _startingWith<T>(T Function() current, StreamController<T> updates) => Stream<T>.multi((out) {
+        try {
+          out.add(current());
+        } on PairingRefusedException catch (error) {
+          out.addError(error);
+          out.close();
+          return;
+        }
+        _forward(updates, out);
+      });
+
+  static void _forward<T>(StreamController<T> from, MultiStreamController<T> to) {
+    final subscription = from.stream.listen(to.add, onDone: to.close);
+    to.onCancel = subscription.cancel;
+  }
 
   @override
   Stream<BadgeStatus> statusUpdates() => _statusController.stream;

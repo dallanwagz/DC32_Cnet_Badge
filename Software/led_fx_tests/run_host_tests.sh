@@ -6,12 +6,12 @@ O=$(mktemp -d)
 trap 'rm -rf "$O"' EXIT
 one() {
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -I$S "$1.cpp" $S/led_fx.cpp \
-    $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp -o "$O/$1" >"$O/$1.log" 2>&1 &&
+    $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o "$O/$1" >"$O/$1.log" 2>&1 &&
     "$O/$1" >>"$O/$1.log" 2>&1
   echo $? >"$O/$1.rc"
 }
 T="test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test
-  test_bands test_modes"
+  test_bands test_modes test_p"
 for t in $T; do one "$t" & done
 wait
 rc=0

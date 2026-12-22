@@ -118,7 +118,7 @@ void main() {
     });
 
     test('streams, and an older badge', () async {
-      final now = expectLater(link.nowPlayingUpdates().map((n) => n.title), emits('Song'));
+      final now = expectLater(link.nowPlayingUpdates().map((n) => n.title), emitsInOrder(<String>['', 'Song']));
       final frame = expectLater(link.ledFrames().map((f) => f.pixels.first), emits(0x010203));
       expect(link.ledFramesSubscribed, isTrue);
       link.pushNowPlaying(const NowPlaying(title: 'Song'));
@@ -138,6 +138,40 @@ void main() {
       expect(link.playPause(), throwsA(isA<PairingRefusedException>()));
       expect(link.readNowPlaying(), throwsA(isA<PairingRefusedException>()));
       expect((await link.readPlayerState()).hasTransport, isTrue, reason: 'PLAYER is open (N2)');
+      await expectLater(link.nowPlayingUpdates(), emitsInOrder(<Object>[emitsError(isA<PairingRefusedException>()), emitsDone]));
+      await expectLater(link.ledFrames(), emitsInOrder(<Object>[emitsError(isA<PairingRefusedException>()), emitsDone]));
+      expect(link.ledFramesSubscribed, isFalse);
+      await expectLater(link.playerStateUpdates(), emits(isA<PlayerState>()));
+    });
+
+    test('every new subscriber starts with the current value (NA2)', () async {
+      link.pushNowPlaying(const NowPlaying(title: 'Before'));
+      await link.startSleepTimer(30);
+      final titles = <String>[];
+      final sleeps = <SleepState>[];
+      final a = link.nowPlayingUpdates().listen((n) => titles.add(n.title));
+      final b = link.playerStateUpdates().listen((s) => sleeps.add(s.sleepState));
+      await pumpEventQueue();
+      expect(titles, <String>['Before']);
+      expect(sleeps, <SleepState>[SleepState.running]);
+      link.pushNowPlaying(const NowPlaying(title: 'After'));
+      await link.cancelSleepTimer();
+      await pumpEventQueue();
+      expect(titles, <String>['Before', 'After']);
+      expect(sleeps, <SleepState>[SleepState.running, SleepState.off]);
+      expect(await link.nowPlayingUpdates().first.then((n) => n.title), 'After');
+      await a.cancel();
+      await b.cancel();
+      link.pushNowPlaying(const NowPlaying(title: 'Unheard'));
+      await pumpEventQueue();
+      expect(titles, hasLength(2));
+    });
+
+    test('ledFramesSubscribed follows the listener (N21)', () async {
+      final sub = link.ledFrames().listen((_) {});
+      expect(link.ledFramesSubscribed, isTrue);
+      await sub.cancel();
+      expect(link.ledFramesSubscribed, isFalse);
     });
   });
 }
