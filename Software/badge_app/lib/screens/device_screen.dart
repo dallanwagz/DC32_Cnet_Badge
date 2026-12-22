@@ -52,7 +52,7 @@ class DeviceScreen extends StatelessWidget {
                 padding: const EdgeInsets.only(top: 24),
                 child: UpdateCard(
                   title: 'Firmware ${bundle!.manifest.build} is here',
-                  body: 'Takes about two minutes. If anything goes wrong, your badge keeps the old version.',
+                  body: 'Takes a few minutes. If anything goes wrong, your badge keeps the old version.',
                   onUpdate: () => startUpdate(context, c, sleep: otaSleep),
                 ),
               ),

@@ -29,7 +29,7 @@ Future<void> startUpdate(
     context,
     title: reinstall ? 'Install it again?' : 'Update your badge?',
     message: 'Stop the music, keep your phone next to the badge and leave this app open. '
-        'Updating may take several minutes.',
+        'Updating takes a few minutes.',
     confirmLabel: reinstall ? 'Reinstall' : 'Update now',
   );
   if (!yes || !context.mounted) return;

@@ -128,4 +128,7 @@ update sequence (V3, G2..G15) and its CONFIRM step are unchanged.
   colour per frame; comets appear only after beats and a higher beat ratio never gives more of them; the scanner's
   brightest pixel visits 0 and 7; brightness scales every channel.
 - M12 (G9) The confirmation before an update says the same as G9 in the app's words: stop the music, keep the phone next to
-  the badge, leave the app open, it may take several minutes.
+  the badge, leave the app open, it takes a few minutes.
+- M13 (U6, L6; band modes of SPEC.md, 2026-12-22) Until STATUS has been read the rail shows the first four modes (Y12).
+  The preview draws Spectrum, Bass pulse and Mirror by SPEC.md M2..M6 from eight simulated band levels
+  (`SimulatedMusic.band`). Tested: bass pulse is one colour per frame, mirror is symmetric about the middle.

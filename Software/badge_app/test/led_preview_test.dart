@@ -106,6 +106,18 @@ void main() {
     expect(counts.last, lessThan(counts.first));
   });
 
+  test('bass pulse is one color per frame; mirror is symmetric and reaches both ends (M13)', () {
+    for (final f in _play(PreviewLedSource(settings: BadgeSettings(mode: 5)))) {
+      expect(f.pixels.toSet(), hasLength(1));
+    }
+    var full = false;
+    for (final f in _play(PreviewLedSource(settings: BadgeSettings(mode: 6)))) {
+      expect(f.pixels.reversed, f.pixels);
+      full = full || _sum(f.pixels[0]) > 100;
+    }
+    expect(full, isTrue);
+  });
+
   test('the scanner visits both ends', () {
     final heads = <int>{
       for (final f in _play(PreviewLedSource(settings: BadgeSettings(idleAnim: 3), kind: PreviewKind.idle)))

@@ -88,7 +88,7 @@ cd Software/led_fx_tests; S=../DC32_Cnet_Badge
 for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p; do
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 87 app tests
+cd ../badge_app && flutter analyze && flutter test        # 164 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -98,7 +98,7 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
   1 and 2.
 - **iOS identity:** bundle id `com.dallanwagz.fonyBitman`, team `TLYZS5M3LM`. The Android applicationId is
   `com.dallanwagz.fony_bitman`.
-- **iOS 15+ only.** BLE is through `flutter_reactive_ble` 5.6.0, and there are no other runtime dependencies.
+- **iOS 15+ only.** BLE is through `flutter_reactive_ble` 5.6.0, and `shared_preferences` keeps the remembered badge and the presets.
 
 ## 3. Hardware
 
@@ -251,10 +251,10 @@ project.
 | `lib/protocol.dart` | Pure Dart protocol: UUIDs, `BadgeSettings` (v2, v1 decode), `BadgeStatus`, `PadReadings`, limits table, OTA packets, `BadgeInfo`, `OtaStatus`, `FirmwareManifest` |
 | `lib/badge_link.dart` | `BadgeLink` interface; `ReactiveBleBadgeLink` (real); `FakeBadgeLink` (in-memory badge, including a simulated OTA target) for tests |
 | `lib/ota_updater.dart` | The update sequence (independent of the UI, tested with the fake) |
-| `lib/screens/scan_screen.dart` | Finds badges and connects; explains pairing refusals |
-| `lib/screens/badge_screen.dart` | Lights tab (music modes, idle animations and sliders), Pads tab (live touch tuning), Settings tab (volume step, reset, forget phones, firmware section) |
-| `lib/screens/firmware_section.dart` | Badge vs bundled version, Update/Reinstall, progress screen |
-| `test/` | Protocol vectors, link, screens, updater (74 tests) |
+| `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), presets, storage, pad calibration, and `extras.dart` (features the firmware does not offer yet; null hides them) |
+| `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, LED views and the LED preview |
+| `lib/screens/` | Connect, Live, Studio (music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
+| `test/` | Protocol vectors, link, screens, updater (164 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
 
 **Building and installing on an iPhone from the command line:**
 

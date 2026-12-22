@@ -12,6 +12,7 @@ import 'package:fony_bitman/protocol.dart';
 import 'package:fony_bitman/screens/connect_screen.dart';
 import 'package:fony_bitman/screens/device_screen.dart';
 import 'package:fony_bitman/screens/home_shell.dart';
+import 'package:fony_bitman/ui/catalog.dart';
 import 'package:fony_bitman/ui/components.dart';
 import 'package:fony_bitman/ui/led_views.dart';
 import 'package:fony_bitman/ui/sliders.dart';
@@ -260,6 +261,20 @@ void main() {
       expect(find.byKey(const Key('mode-card-1')), findsOneWidget);
       expect(find.byKey(const Key('mode-card-2')), findsNothing);
     });
+
+    testWidgets('the band modes can be chosen; modes this app has no name for are not offered (U6, Y12)',
+        (tester) async {
+      final link = _badge(now: status(modes: 9));
+      await pumpApp(tester, link);
+      expect(find.byKey(const Key('mode-card-7')), findsNothing);
+      await tester.drag(find.byKey(const Key('mode-card-0')), const Offset(-900, 0));
+      await settle(tester);
+      await tapKey(tester, 'mode-card-6');
+      expect(link.storedSettings.mode, 6);
+      expect(tester.widget<Text>(find.byKey(const Key('hero-title'))).data, 'Mirror');
+    });
+
+    test('before STATUS is read only the four oldest modes are offered', () => expect(visibleModeCount(null), 4));
 
     testWidgets('a refused write is explained and undone', (tester) async {
       final link = _badge();

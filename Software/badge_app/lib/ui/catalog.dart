@@ -27,7 +27,7 @@ const Color _violet = Color(0xFF8A5CFF);
 
 /// The music modes in settings order (P4 byte 1). Add a mode here when the firmware gains one.
 const List<ModeInfo> musicModes = <ModeInfo>[
-  ModeInfo('Gradient', 'A green to red level meter with a peak dot that hangs on.',
+  ModeInfo('Gradient', 'A green to red meter. The highest light lingers.',
       <Color>[_green, _yellow, _orange, _red]),
   ModeInfo('Classic', 'The original look: one color at a time, changing as it goes.',
       <Color>[_teal, _teal, _teal, Color(0x401FD1C1)]),
@@ -35,11 +35,20 @@ const List<ModeInfo> musicModes = <ModeInfo>[
       <Color>[_red, _yellow, _teal, _violet]),
   ModeInfo('Comets', 'Every beat launches a comet up the meter.',
       <Color>[Color(0x403D7BFF), Color(0x903D7BFF), _blue, Color(0xFF242424)]),
+  ModeInfo('Spectrum', 'Bass at the bottom, treble at the top, each light with its own color.',
+      <Color>[_red, _yellow, _green, _blue]),
+  ModeInfo('Bass pulse', 'Every light jumps together on the beat.',
+      <Color>[_violet, _violet, _violet, _violet]),
+  ModeInfo('Mirror', 'Bass pushes out from the middle, treble sparkles at the ends.',
+      <Color>[Color(0x40FF7A1A), _orange, _orange, Color(0x40FF7A1A)]),
 ];
+
+/// Every firmware has at least the first four modes (SPEC.md Y12).
+const int _oldestModeCount = 4;
 
 /// How many modes the rail shows (SPEC-APP U6).
 int visibleModeCount(BadgeStatus? status) =>
-    math.min(status == null || status.modes == 0 ? modeCount : status.modes, musicModes.length);
+    math.min(status == null || status.modes == 0 ? _oldestModeCount : status.modes, musicModes.length);
 
 /// The mode's info; a mode this app does not know still gets a name (U6).
 ModeInfo modeInfo(int mode) => mode >= 0 && mode < musicModes.length

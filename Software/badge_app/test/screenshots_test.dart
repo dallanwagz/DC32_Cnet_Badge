@@ -56,6 +56,10 @@ void main() {
     await tapKey(tester, 'mode-card-2');
     await settle(tester, 100);
     await _shot(tester, '02b-live-rainbow');
+    await tester.drag(find.byKey(const Key('mode-card-2')), const Offset(-900, 0));
+    await settle(tester);
+    await tapKey(tester, 'mode-card-4');
+    await _shot(tester, '02d-live-spectrum');
   });
 
   testWidgets('live: reconnecting', (tester) async {
@@ -143,6 +147,7 @@ class _HalfwayLink extends FakeBadgeLink {
   @override
   Future<void> otaData(List<int> bytes) async {
     _sent += bytes.length;
+    if (!_open && _sent > 24000) sleep(const Duration(milliseconds: 260)); // the updater reports every 250 ms
     while (!_open && _sent > 25000) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }

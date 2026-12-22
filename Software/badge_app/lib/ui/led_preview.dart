@@ -56,6 +56,15 @@ abstract final class SimulatedMusic {
 
   /// Bass peak, 0..1.
   static double bass(int ms) => 0.16 + 0.7 * _kick(ms);
+
+  /// Loudness of spectrum band 0 (bass) to 7 (treble), 0..1: the kick below, a moving tune in the middle and a
+  /// hi-hat between the beats on top.
+  static double band(int i, int ms) {
+    final t = ms / 1000;
+    if (i < 3) return (0.2 + (0.8 - 0.2 * i) * _kick(ms)).clamp(0.0, 1.0);
+    if (i < 6) return (0.45 + 0.35 * math.sin(t * (2.3 + 0.9 * i) + i)).clamp(0.0, 1.0);
+    return (0.12 + 0.6 * math.exp(-((ms + beatMs ~/ 2) % beatMs) / 70)).clamp(0.0, 1.0);
+  }
 }
 
 class _Comet {
@@ -75,6 +84,7 @@ class PreviewLedSource implements LedFrameSource {
 
   static const int stepMs = 10;
   static const int maxCatchUpMs = 1000;
+  static const int _pulseMs = 350;
 
   BadgeSettings settings;
   PreviewKind kind;
@@ -90,6 +100,9 @@ class PreviewLedSource implements LedFrameSource {
   int _classicTimer = 0;
   double _hue = 0;
   double _beatAvg = 0;
+  final List<double> _bands = List<double>.filled(ledCount, 0); // SPEC.md M2, 0..1
+  double _pulse = 0; // M4, 0..1
+  int _hueStep = 0;
   int _sinceBeat = 1 << 20;
   final List<_Comet> _comets = <_Comet>[];
   int _rng = 0x2F6E2B1;
@@ -168,7 +181,13 @@ class PreviewLedSource implements LedFrameSource {
       c.pos += s.cometPxPerS * dt / 1000;
     }
     _comets.removeWhere((c) => c.pos - 3 > ledCount - 1);
+    // SPEC.md M2, M4: the bands rise at once and fall like the bar; the pulse fades after each beat
+    for (var i = 0; i < ledCount; i++) {
+      _bands[i] = math.max(SimulatedMusic.band(i, _now), _bands[i] - s.fallPxPerS / ledCount * dt / 1000);
+    }
+    _pulse = beat ? 1 : math.max(0, _pulse - dt / _pulseMs);
     if (beat) {
+      _hueStep = (_hueStep + 43) & 0xFF;
       _sinceBeat = 0;
       if (_comets.length >= 4) _comets.removeAt(0);
       _comets.add(_Comet(wheel(_byte())));
@@ -233,6 +252,31 @@ class PreviewLedSource implements LedFrameSource {
       case 3: // Comets
         for (final c in _comets) {
           _comet(out, c.pos.floor(), c.color);
+        }
+      case 4: // Spectrum (M3)
+        for (var i = 0; i < ledCount; i++) {
+          final f = (_bands[i] * 256).floor();
+          final w = math.max(0, f - 192);
+          final c = wheel(24 * i);
+          int mix(int ch) => (ch * (128 - w) + 85 * w) ~/ 128;
+          out[i] = _scale(_rgb(mix(MeterFrame.r(c)), mix(MeterFrame.g(c)), mix(MeterFrame.b(c))), f * f, 65536);
+        }
+      case 5: // Bass pulse (M5)
+        final e = math.max(_pulse, math.max(_bands[0], _bands[1]) / 2);
+        final treble = math.max(_bands[5], math.max(_bands[6], _bands[7]));
+        out.fillRange(0, ledCount,
+            _scale(wheel(_hueStep + (treble * 32).floor()), 12 + (244 * e * e).floor(), 256));
+      case 6: // Mirror (M6)
+        final h = math.max(_bands[0], math.max(_bands[1], _bands[2])) * 1024;
+        final tint = (math.max(_bands[3], _bands[4]) * 40).floor();
+        final sparkle = math.max(_bands[6], _bands[7]);
+        for (var j = 0; j < ledCount ~/ 2; j++) {
+          final cover = math.min(256, h.floor() - 256 * j);
+          final c = cover > 0
+              ? _scale(wheel(_now ~/ 50 + j * 20 + tint), cover, 256)
+              : _rgb((32 * sparkle).floor(), (32 * sparkle).floor(), (48 * sparkle).floor());
+          out[ledCount ~/ 2 - 1 - j] = c;
+          out[ledCount ~/ 2 + j] = c;
         }
       default: // Gradient
         final n = _level.floor();
