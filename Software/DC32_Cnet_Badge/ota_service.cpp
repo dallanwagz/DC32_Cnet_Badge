@@ -8,6 +8,7 @@
 #include <string.h>
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "esp_gap_ble_api.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -87,6 +88,7 @@ BLECharacteristic *controlChar = NULL;
 // Shared with the Bluetooth task and loop()
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t generations[MAX_CONN] = {};         // guarded by mux
+uint8_t addrs[MAX_CONN][6] = {};             // guarded by mux
 std::atomic<bool> playing(false);
 std::atomic<bool> overflowPending(false);
 std::atomic<uint16_t> overflowConn(0);
@@ -131,7 +133,7 @@ void publishStatus(bool notify) {
   if (s.state != otaStateNow.load()) {
     stateSince = millis();
     Serial.printf("[ota] state %d error %d received %u/%u\n", s.state, s.error, s.received, updater.size());
-  } else if (s.received / 65536 != receivedNow.load() / 65536) {
+  } else if (s.received / 16384 != receivedNow.load() / 16384) {
     Serial.printf("[ota] received %u/%u\n", s.received, updater.size());
   }
   otaStateNow = s.state;
@@ -154,7 +156,22 @@ void otaTask(void *) {
       if (req.kind == REQ_CONTROL) {
         Serial.printf("[ota] control cmd 0x%02x len %u conn %u gen %u playing %d\n", req.len ? req.buf[0] : 0,
           req.len, req.connId, req.generation, (int)playing.load());
+        bool wasActive = updater.active();
         updater.control(link, req.buf, req.len, playing.load(), now);
+        if (!wasActive && updater.active()) {
+          // G15: a long supervision timeout and a steady interval for the transfer, so short stalls while
+          // flash is written do not drop the link (Apple's limits: interval >= 15 ms, timeout <= 6 s).
+          esp_ble_conn_update_params_t p;
+          portENTER_CRITICAL(&mux);
+          memcpy(p.bda, addrs[req.connId % MAX_CONN], 6);
+          portEXIT_CRITICAL(&mux);
+          p.min_int = 12;    // 15 ms
+          p.max_int = 24;    // 30 ms
+          p.latency = 0;
+          p.timeout = 600;   // 6 s
+          esp_err_t r = esp_ble_gap_update_conn_params(&p);
+          Serial.printf("[ota] asked for 15-30 ms interval, 6 s timeout: %d\n", (int)r);
+        }
       }
       else if (req.kind == REQ_DATA) updater.data(link, req.buf, req.len, now);
       else {
@@ -183,6 +200,9 @@ void otaTask(void *) {
       portENTER_CRITICAL(&mux);
       memcpy(statusBytes, buf, ota::STATUS_LEN);
       portEXIT_CRITICAL(&mux);
+      if (st.received / 16384 != receivedNow.load() / 16384) {
+        Serial.printf("[ota] received %u/%u\n", st.received, updater.size());
+      }
       receivedNow = st.received;
     }
     if (updater.restartDue(millis())) {
@@ -275,9 +295,10 @@ void begin(BLEService *service) {
   xTaskCreatePinnedToCore(otaTask, "ota", 6144, NULL, 2, NULL, 1);
 }
 
-void linkUp(uint16_t connId) {
+void linkUp(uint16_t connId, const uint8_t bda[6]) {
   portENTER_CRITICAL(&mux);
   generations[connId % MAX_CONN]++;
+  memcpy(addrs[connId % MAX_CONN], bda, 6);
   portEXIT_CRITICAL(&mux);
 }
 

@@ -164,3 +164,7 @@ SPEC-IDLE.md stay true unless a rule here overrides them.
 - G14 (amends G3) esp_ota_begin uses OTA_WITH_SEQUENTIAL_WRITES: each sector is erased just before it is written,
   so PREPARING is short and no single flash operation blocks Bluetooth for seconds. Found on the badge: erasing
   the whole 1.16 MB slot up front took about 3 s, and the iPhone dropped the link during it.
+- G15 When a transfer starts, the badge asks the owner's link for a 15-30 ms connection interval, latency 0 and a
+  6 s supervision timeout (Apple's accessory limits), and logs the result. Found on the badge: one of three full
+  transfers lost its link at about 88%; flash writes can briefly stall Bluetooth, and the default iOS supervision
+  timeout left too little margin.

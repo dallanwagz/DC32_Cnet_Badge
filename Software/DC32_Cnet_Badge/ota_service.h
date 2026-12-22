@@ -11,7 +11,7 @@ namespace otasvc {
 // Creates the three characteristics on `service` (before service->start()) and the OTA task.
 void begin(BLEService *service);
 // From BLEServerCallbacks (Bluetooth task): a link came or went.
-void linkUp(uint16_t connId);
+void linkUp(uint16_t connId, const uint8_t bda[6]);
 void linkDown(uint16_t connId);
 // From loop(): A2DP started or AVRCP playing (G6).
 void setPlaying(bool playing);

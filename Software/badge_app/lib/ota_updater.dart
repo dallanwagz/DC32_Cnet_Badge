@@ -58,11 +58,21 @@ class OtaUpdater {
   /// Every BLE call during an update gets a time limit, so a dropped link ends the update instead of hanging.
   static const Duration callLimit = Duration(seconds: 8);
 
-  Future<T> _ble<T>(Future<T> call, String what) => call.timeout(callLimit, onTimeout: () {
+  Future<T> _ble<T>(Future<T> call, String what) async {
+    try {
+      return await call.timeout(callLimit, onTimeout: () {
         throw OtaFailure(_committed
             ? 'Lost the connection to the badge while $what.'
             : 'Lost the connection to the badge while $what. The badge keeps its current firmware.');
       });
+    } on OtaFailure {
+      rethrow;
+    } catch (e) {
+      // A platform error (for example the link dropped mid-write): say where it happened.
+      throw OtaFailure('The Bluetooth link failed while $what'
+          '${_committed ? '' : '; the badge keeps its current firmware'} ($e).');
+    }
+  }
 
   /// Asks the update to stop. Has no effect once the badge has committed the new image (G5).
   void cancel() => _cancelled = true;
@@ -117,7 +127,7 @@ class OtaUpdater {
           continue;
         }
         final end = sent + chunk > image.length ? image.length : sent + chunk;
-        await _ble(link.otaData(otaDataPacket(sent, image.sublist(sent, end))), 'sending');
+        await _ble(link.otaData(otaDataPacket(sent, image.sublist(sent, end))), 'sending byte $sent of ${image.length}');
         sent = end;
         final now = _clock();
         if (now.difference(lastReport) > const Duration(milliseconds: 250) || sent == image.length) {

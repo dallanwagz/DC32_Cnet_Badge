@@ -258,7 +258,7 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 		portENTER_CRITICAL(&bleMux);
 		bleConnectPending = true;
 		bleConnectConnId = param->connect.conn_id;
-		otasvc::linkUp(param->connect.conn_id);
+		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda);
 		memcpy(bleConnectAddr, param->connect.remote_bda, ESP_BD_ADDR_LEN);
 		portEXIT_CRITICAL(&bleMux);
 	}
@@ -268,6 +268,7 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 		bleDisconnectPending = true;
 		bleDisconnectConnId = param->disconnect.conn_id;
 		otasvc::linkDown(param->disconnect.conn_id);
+		Serial.printf("[ble] link %u down, reason 0x%02x\n", param->disconnect.conn_id, (unsigned)param->disconnect.reason);
 		portEXIT_CRITICAL(&bleMux);
 	}
 };
@@ -551,6 +552,10 @@ void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
 	if (event == ESP_GAP_BLE_ADV_START_COMPLETE_EVT) {
 		otasvc::advertisingStarted(param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS, millis());
 		Serial.printf("[ble] advertising start: status %d\n", (int)param->adv_start_cmpl.status);
+	} else if (event == ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT) {
+		Serial.printf("[ble] conn params: status %d interval %u latency %u timeout %u\n",
+			(int)param->update_conn_params.status, param->update_conn_params.conn_int,
+			param->update_conn_params.latency, param->update_conn_params.timeout);
 	} else if (event == ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT) {
 		Serial.printf("[ble] advertising stop: status %d\n", (int)param->adv_stop_cmpl.status);
 	} else if (event == ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT) {
