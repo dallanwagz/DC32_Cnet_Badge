@@ -18,7 +18,69 @@ inline Rgb scaleRgb(Rgb c, int f) {
   return o;
 }
 
+// C1: zero is treated as 1 in these four fields, so nothing stalls or
+// divides by zero.
+inline int32_t effFall(const Config &c) {
+  return c.fallPxPerS == 0 ? 1 : (int32_t)c.fallPxPerS;
+}
+inline int32_t effComet(const Config &c) {
+  return c.cometPxPerS == 0 ? 1 : (int32_t)c.cometPxPerS;
+}
+inline float effBeatRatio(const Config &c) {
+  int32_t x = c.beatRatioX10 == 0 ? 1 : (int32_t)c.beatRatioX10;
+  return (float)x / 10.0f;
+}
+inline int32_t effClassicMs(const Config &c) {
+  return c.classicColorMs == 0 ? 1 : (int32_t)c.classicColorMs;
+}
+// SPEC-IDLE D2
+inline int effIdle(const Config &c) {
+  return c.idleAnim > IDLE_CYCLE ? IDLE_CYCLE : (int)c.idleAnim;
+}
+inline uint32_t effIdleSpeed(const Config &c) {
+  return c.idleSpeedX10 == 0 ? 1u : (uint32_t)c.idleSpeedX10;
+}
+inline uint64_t effCycleMs(const Config &c) {
+  return (uint64_t)(c.idleCycleMin == 0 ? 1 : c.idleCycleMin) * 60000u;
+}
+
+// A5: pixels over the limit are scaled down with integers.
+inline void limitPixels(Rgb out[NUM_LEDS]) {
+  for (int i = 0; i < NUM_LEDS; ++i) {
+    int32_t sum = (int32_t)out[i].r + out[i].g + out[i].b;
+    if (sum > MAX_PIXEL_SUM) {
+      out[i].r = (uint8_t)((int32_t)out[i].r * 255 / sum);
+      out[i].g = (uint8_t)((int32_t)out[i].g * 255 / sum);
+      out[i].b = (uint8_t)((int32_t)out[i].b * 255 / sum);
+    }
+  }
+}
+
+// E3: scale a colour by a/b, per channel, floor.
+inline Rgb scaleFrac(Rgb c, uint32_t a, uint32_t b) {
+  Rgb o;
+  o.r = (uint8_t)((uint32_t)c.r * a / b);
+  o.g = (uint8_t)((uint32_t)c.g * a / b);
+  o.b = (uint8_t)((uint32_t)c.b * a / b);
+  return o;
+}
+
 }  // namespace
+
+Config defaultConfig() {
+  Config c;
+  c.brightness = 255;
+  c.fallPxPerS = 25;
+  c.peakHoldMs = 600;
+  c.cometPxPerS = 20;
+  c.beatRatioX10 = 15;
+  c.classicColorMs = 1500;
+  c.idleAnim = IDLE_CYCLE;
+  c.idleSpeedX10 = 10;
+  c.idleCycleMin = 2;
+  c.idleBrightness = 255;
+  return c;
+}
 
 uint16_t peakToLevel(uint16_t peak) {
   if (peak == 0) return 0;
@@ -56,11 +118,22 @@ Rgb wheel(uint8_t pos) {
 
 Renderer::Renderer(uint32_t seed)
     : mode_(MODE_GRADIENT),
+      cfg_(defaultConfig()),
+      pairingOpen_(false),
+      pairingPhase_(0),
       rng_(seed == 0u ? 1u : seed),
       lastNow_(0),
       hasLast_(false),
-      scanPhase_(0),
-      breathePhase_(0),
+      idleRng_(seed == 0u ? 1u : seed),
+      idleMs_(0),
+      idleRem_(0),
+      cycleMs_(0),
+      shownIdle_(IDLE_RAINBOW),
+      hasConnected_(false),
+      lastConnected_(false),
+      hasLink_(false),
+      linkEvent_(EVENT_LINK_UP),
+      linkStart_(0),
       level_(0),
       peakK_(-1),
       peakHoldK_(-1),
@@ -81,6 +154,15 @@ Renderer::Renderer(uint32_t seed)
     comets_[i].pos = 0.0f;
     comets_[i].color = classicColor_;
     comets_[i].alive = false;
+    idleComets_[i].alive = false;
+    idleComets_[i].born = 0;
+    idleComets_[i].color = classicColor_;
+  }
+  for (int i = 0; i < NUM_LEDS; ++i) {
+    twinkles_[i].active = false;
+    twinkles_[i].start = 0;
+    twinkles_[i].color = classicColor_;
+    heat_[i] = 64;   // E7
   }
 }
 
@@ -90,6 +172,19 @@ void Renderer::setMode(int mode) {
 }
 
 Mode Renderer::mode() const { return mode_; }
+
+// B5: the struct is stored verbatim; zero-as-1 applies where values are used.
+// E10: turning cycling on (from a fixed animation) restarts the rotation.
+void Renderer::setConfig(const Config &c) {
+  if (effIdle(cfg_) != IDLE_CYCLE && effIdle(c) == IDLE_CYCLE) cycleMs_ = 0;
+  cfg_ = c;
+}
+
+int Renderer::idleAnim() const { return shownIdle_; }
+Config Renderer::config() const { return cfg_; }
+
+// C3: pairing is a plain flag, no time involved.
+void Renderer::setPairing(bool open) { pairingOpen_ = open; }
 
 void Renderer::nextMode(uint32_t nowMs) {
   mode_ = (Mode)(((int)mode_ + 1) % MODE_COUNT);
@@ -102,6 +197,8 @@ void Renderer::prevMode(uint32_t nowMs) {
 }
 
 void Renderer::notify(Event event, uint32_t nowMs) {
+  // E11: the link flash is raised by the renderer itself only.
+  if (event == EVENT_LINK_UP || event == EVENT_LINK_DOWN) return;
   hasOverlay_ = true;
   overlayEvent_ = event;
   overlayStart_ = nowMs;
@@ -121,12 +218,82 @@ uint8_t Renderer::nextRandomByte() {
   return (uint8_t)(x & 0xFFu);
 }
 
+// E1: the idle generator, same xorshift32 as R3, separate state.
+uint8_t Renderer::nextIdleByte() {
+  uint32_t x = idleRng_;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  idleRng_ = x;
+  return (uint8_t)(x & 0xFFu);
+}
+
+// E6
+void Renderer::idleEventTwinkle(uint64_t at) {
+  uint8_t px = nextIdleByte();
+  uint8_t col = nextIdleByte();
+  Twinkle &t = twinkles_[px % NUM_LEDS];
+  t.active = true;
+  t.start = at;
+  t.color = wheel(col);
+}
+
+// E7
+void Renderer::idleEventFire() {
+  for (int i = 0; i < NUM_LEDS; ++i) {
+    uint32_t target = 64u + (uint32_t)(nextIdleByte() % 192u);
+    heat_[i] = (uint8_t)(((uint32_t)heat_[i] + target) / 2u);
+  }
+}
+
+// E9
+void Renderer::idleEventComets(uint64_t at) {
+  for (int i = 0; i < MAX_COMETS; ++i) {
+    if (idleComets_[i].alive && at - idleComets_[i].born >= 1100u) idleComets_[i].alive = false;
+  }
+  int slot = -1;
+  for (int i = 0; i < MAX_COMETS; ++i) {
+    if (!idleComets_[i].alive) { slot = i; break; }
+  }
+  if (slot < 0) {
+    slot = 0;
+    for (int i = 1; i < MAX_COMETS; ++i) {
+      if (idleComets_[i].born < idleComets_[slot].born) slot = i;
+    }
+  }
+  idleComets_[slot].alive = true;
+  idleComets_[slot].born = at;
+  idleComets_[slot].color = wheel(nextIdleByte());
+}
+
+// E2: the speed-scaled idle clock, and every idle event in (old, new] in time order
+// (ties: TWINKLE, FIRE, COMETS). Runs on every render, shown or not.
+void Renderer::updateIdle(uint32_t dt) {
+  uint64_t u = (uint64_t)idleRem_ + (uint64_t)dt * effIdleSpeed(cfg_);
+  uint64_t from = idleMs_;
+  uint64_t to = from + u / 10u;
+  idleRem_ = (uint32_t)(u % 10u);
+  uint64_t nt = (from / 120u + 1u) * 120u;
+  uint64_t nf = (from / 60u + 1u) * 60u;
+  uint64_t nc = (from / 700u + 1u) * 700u;
+  for (;;) {
+    uint64_t next = nt;
+    if (nf < next) next = nf;
+    if (nc < next) next = nc;
+    if (next > to) break;
+    if (nt == next) { idleEventTwinkle(nt); nt += 120u; }
+    if (nf == next) { idleEventFire(); nf += 60u; }
+    if (nc == next) { idleEventComets(nc); nc += 700u; }
+  }
+  idleMs_ = to;
+}
+
 void Renderer::updateLevel(uint32_t dt, uint16_t peak) {
   int32_t t = (int32_t)peakToLevel(peak);
   if (t >= level_) {
     level_ = (int)t;
   } else {
-    int32_t fall = (int32_t)FALL_PX_PER_S * 256 * (int32_t)dt / 1000;
+    int32_t fall = effFall(cfg_) * 256 * (int32_t)dt / 1000;
     int32_t nl = (int32_t)level_ - fall;
     level_ = (int)(nl < t ? t : nl);
   }
@@ -142,19 +309,14 @@ void Renderer::updatePeakHold(uint32_t dt) {
     return;
   }
   peakHeld_ += dt;
-  if (peakHeld_ >= PEAK_HOLD_MS) {
-    int k = peakHoldK_ - 1 - (int)((peakHeld_ - PEAK_HOLD_MS) / PEAK_FALL_MS);
+  int32_t holdMs = (int32_t)cfg_.peakHoldMs;
+  if (peakHeld_ >= (uint32_t)holdMs) {
+    int k = peakHoldK_ - 1 - (int)((int32_t)(peakHeld_ - (uint32_t)holdMs) / (int32_t)PEAK_FALL_MS);
     if (k < -1) k = -1;
+    // B7: K never rises except when a new top is >= K.
+    if (k > peakK_) k = peakK_;
     peakK_ = k;
   }
-}
-
-void Renderer::updateScanner(uint32_t dt) {
-  scanPhase_ = (scanPhase_ + dt) % SCAN_PERIOD_MS;
-}
-
-void Renderer::updateBreathe(uint32_t dt) {
-  breathePhase_ = (breathePhase_ + dt) % BREATHE_PERIOD_MS;
 }
 
 // A3: the colour timer accumulates dt; picks happen in every state.
@@ -166,10 +328,17 @@ void Renderer::updateClassic(uint32_t dt) {
     return;
   }
   classicTimer_ += dt;
-  if (classicTimer_ >= CLASSIC_COLOR_MS) {
-    classicTimer_ -= CLASSIC_COLOR_MS;
+  int32_t period = effClassicMs(cfg_);
+  if (classicTimer_ >= (uint32_t)period) {
+    // B6: at most one pick per render.
+    classicTimer_ %= (uint32_t)period;
     classicColor_ = wheel(nextRandomByte());
   }
+}
+
+// C4: the PAIRING phase advances on every render (R5).
+void Renderer::updatePairing(uint32_t dt) {
+  pairingPhase_ = (pairingPhase_ + dt) % 1000u;
 }
 
 // A4: advance hueBase after L has been updated.
@@ -189,14 +358,14 @@ void Renderer::updateComet(uint32_t dt, uint16_t bassPeak) {
   sinceBeatMs_ = ns;
 
   bool beat = (bassPeak >= BEAT_MIN) &&
-              ((float)bassPeak > beatAvg_ * BEAT_RATIO) &&
+              ((float)bassPeak > beatAvg_ * effBeatRatio(cfg_)) &&
               (!hasBeat_ || sinceBeatMs_ >= BEAT_GAP_MS);
 
   float a = (float)dt / (float)BEAT_AVG_MS;
   if (a > 1.0f) a = 1.0f;
   beatAvg_ += ((float)bassPeak - beatAvg_) * a;
 
-  float adv = (float)(COMET_SPEED_PX_PER_S * (int32_t)dt) / 1000.0f;
+  float adv = (float)(effComet(cfg_) * (int32_t)dt) / 1000.0f;
   for (int i = 0; i < MAX_COMETS; ++i) {
     if (!comets_[i].alive) continue;
     comets_[i].pos += adv;
@@ -222,33 +391,132 @@ void Renderer::updateComet(uint32_t dt, uint16_t bassPeak) {
   }
 }
 
-void Renderer::drawScanner(Rgb out[NUM_LEDS]) const {
+// SPEC-IDLE D8 with E3..E9: t = idleMs.
+void Renderer::drawIdle(int anim, Rgb out[NUM_LEDS]) const {
+  const uint64_t t = idleMs_;
   fillOff(out);
-  float x = (float)scanPhase_ / 1000.0f;
-  float pos = x < 1.0f ? x * 7.0f : (2.0f - x) * 7.0f;
-  int head = (int)(pos + 0.5f);
-  Rgb bright = { 0, 0, 120 };
-  Rgb dim = { 0, 0, 20 };
-  if (head >= 0 && head < NUM_LEDS) out[head] = bright;
-  if (head - 1 >= 0 && head - 1 < NUM_LEDS) out[head - 1] = dim;
-  if (head + 1 >= 0 && head + 1 < NUM_LEDS) out[head + 1] = dim;
+  switch (anim) {
+    case IDLE_RAINBOW:
+      for (int i = 0; i < NUM_LEDS; ++i) out[i] = wheel((uint8_t)((t / 16u + (uint64_t)i * 32u) & 255u));
+      break;
+    case IDLE_THEATER: {
+      int step = (int)((t / 150u) % 3u);
+      Rgb c = wheel((uint8_t)((t / 64u) & 255u));
+      for (int i = 0; i < NUM_LEDS; ++i) if ((i + step) % 3 == 0) out[i] = c;
+      break;
+    }
+    case IDLE_WIPE: {  // E4
+      uint64_t q = t / 150u;
+      uint64_t k = q / 8u;
+      int n = (int)(q % 8u) + 1;
+      Rgb cur = wheel((uint8_t)((85u * (uint32_t)(k % 256u) + 21u) % 256u));
+      for (int i = 0; i < NUM_LEDS; ++i) {
+        if (i < n) out[i] = cur;
+        else if (k > 0) out[i] = wheel((uint8_t)((85u * (uint32_t)((k - 1u) % 256u) + 21u) % 256u));
+      }
+      break;
+    }
+    case IDLE_LARSON: {  // E5
+      uint32_t p = (uint32_t)(t % 1600u);
+      uint32_t d = p < 1600u - p ? p : 1600u - p;
+      int head = (int)((7u * d + 400u) / 800u);
+      int dir = p <= 800u ? 1 : -1;
+      Rgb c = wheel((uint8_t)((t / 40u) & 255u));
+      out[head] = c;
+      int a = head - dir, b = head - 2 * dir;
+      if (a >= 0 && a < NUM_LEDS) out[a] = scaleFrac(c, 1, 4);
+      if (b >= 0 && b < NUM_LEDS) out[b] = scaleFrac(c, 1, 16);
+      break;
+    }
+    case IDLE_TWINKLE:  // E6
+      for (int i = 0; i < NUM_LEDS; ++i) {
+        if (!twinkles_[i].active) continue;
+        uint64_t age = t - twinkles_[i].start;
+        if (age < 300u) out[i] = scaleFrac(twinkles_[i].color, (uint32_t)age, 300);
+        else if (age < 900u) out[i] = scaleFrac(twinkles_[i].color, (uint32_t)(900u - age), 600);
+      }
+      break;
+    case IDLE_FIRE:  // E7
+      for (int i = 0; i < NUM_LEDS; ++i) {
+        uint32_t h = heat_[i];
+        Rgb c = { (uint8_t)h, (uint8_t)(h * h / 512u), 0 };
+        out[i] = c;
+      }
+      limitPixels(out);
+      break;
+    case IDLE_BREATHE: {  // E8
+      uint32_t p = (uint32_t)(t % 3000u);
+      uint32_t d = p < 3000u - p ? p : 3000u - p;
+      uint32_t k = 16u + (239u * d + 750u) / 1500u;
+      Rgb c = wheel((uint8_t)((t / 64u) & 255u));
+      for (int i = 0; i < NUM_LEDS; ++i) out[i] = scaleFrac(c, k, 255);
+      break;
+    }
+    default:  // IDLE_COMETS, E9
+      for (int ci = 0; ci < MAX_COMETS; ++ci) {
+        if (!idleComets_[ci].alive) continue;
+        uint64_t age = t - idleComets_[ci].born;
+        int64_t head = (int64_t)(age / 100u);
+        for (int j = 0; j < 4; ++j) {
+          int64_t idx = head - j;
+          if (idx < 0 || idx >= NUM_LEDS) continue;
+          Rgb sc = scaleFrac(idleComets_[ci].color, 1, 1u << j);
+          Rgb &o = out[idx];
+          if (sc.r > o.r) o.r = sc.r;
+          if (sc.g > o.g) o.g = sc.g;
+          if (sc.b > o.b) o.b = sc.b;
+        }
+      }
+      limitPixels(out);
+      break;
+  }
+  // D9: the idle brightness, before C2's global brightness
+  uint32_t ib = cfg_.idleBrightness;
+  if (ib != 255u) {
+    for (int i = 0; i < NUM_LEDS; ++i) out[i] = scaleFrac(out[i], ib, 255);
+  }
 }
 
-// A9: integer breathe.
-void Renderer::drawBreathe(Rgb out[NUM_LEDS]) const {
-  int32_t phase = (int32_t)breathePhase_;
-  int32_t d = phase <= 2000 ? phase : 4000 - phase;
-  int32_t k = (d * 60 + 1000) / 2000;
-  if (k < 0) k = 0;
-  if (k > 255) k = 255;
-  Rgb c = { 0, (uint8_t)k, (uint8_t)k };
-  for (int i = 0; i < NUM_LEDS; ++i) out[i] = c;
+// D5.3: the link flash
+void Renderer::drawLink(Rgb out[NUM_LEDS]) const {
+  Rgb up = { 0, 90, 90 };
+  Rgb down = { 0, 0, 120 };
+  for (int i = 0; i < NUM_LEDS; ++i) out[i] = linkEvent_ == EVENT_LINK_UP ? up : down;
 }
 
 void Renderer::drawMuted(Rgb out[NUM_LEDS]) const {
   fillOff(out);
   Rgb c = { 40, 0, 0 };
   out[0] = c;
+}
+
+// C4 step 0a: the bonded overlay.
+void Renderer::drawBonded(Rgb out[NUM_LEDS]) const {
+  Rgb c = { 0, 120, 0 };
+  for (int i = 0; i < NUM_LEDS; ++i) out[i] = c;
+}
+
+// C4 step 0b: the pairing picture.
+void Renderer::drawPairing(Rgb out[NUM_LEDS]) const {
+  int32_t phase = (int32_t)pairingPhase_;
+  int32_t d = phase <= 500 ? phase : 1000 - phase;
+  int32_t k = 10 + (d * 110 + 250) / 500;
+  if (k < 0) k = 0;
+  if (k > 255) k = 255;
+  Rgb c = { 0, 0, (uint8_t)k };
+  for (int i = 0; i < NUM_LEDS; ++i) out[i] = c;
+}
+
+// C2: brightness is applied to the finished frame.
+void Renderer::applyBrightness(Rgb out[NUM_LEDS]) const {
+  int32_t b = (int32_t)cfg_.brightness;
+  if (b == 255) return;
+  if (b < 0) b = 0;
+  for (int i = 0; i < NUM_LEDS; ++i) {
+    out[i].r = (uint8_t)((int32_t)out[i].r * b / 255);
+    out[i].g = (uint8_t)((int32_t)out[i].g * b / 255);
+    out[i].b = (uint8_t)((int32_t)out[i].b * b / 255);
+  }
 }
 
 void Renderer::drawOverlay(const Inputs &in, Rgb out[NUM_LEDS]) const {
@@ -350,41 +618,70 @@ void Renderer::render(const Inputs &in, Rgb out[NUM_LEDS]) {
   lastNow_ = in.nowMs;
   if (dt > 1000u) dt = 1000u;
 
+  // E11: the first render only records the link; each later change starts a flash.
+  if (!hasConnected_) {
+    hasConnected_ = true;
+  } else if (in.connected != lastConnected_) {
+    hasLink_ = true;
+    linkEvent_ = in.connected ? EVENT_LINK_UP : EVENT_LINK_DOWN;
+    linkStart_ = in.nowMs;
+  }
+  lastConnected_ = in.connected;
+
   updateLevel(dt, in.peak);
   updatePeakHold(dt);
-  updateScanner(dt);
-  updateBreathe(dt);
   updateClassic(dt);
   updateRainbow(dt);
   updateComet(dt, in.bassPeak);
+  updatePairing(dt);
+  updateIdle(dt);
 
-  // A12: once an expired overlay has been observed, clear it.
+  // A12/B9: once an expired overlay has been observed, clear it.
   if (hasOverlay_ && (uint32_t)(in.nowMs - overlayStart_) >= OVERLAY_MS) {
     hasOverlay_ = false;
   }
+  // E11: the same for the link flash, shown or not.
+  if (hasLink_ && (uint32_t)(in.nowMs - linkStart_) >= LINK_FLASH_MS) {
+    hasLink_ = false;
+  }
 
-  if (!in.connected) {
-    drawScanner(out);
-    return;
+  // D5 precedence (replaces R8/C4)
+  const bool overlay = overlayActive(in.nowMs);
+  const bool idle = !in.connected || !in.playing;
+  enum { B_BONDED, B_PAIRING, B_LINK, B_OVERLAY, B_MUTED, B_IDLE, B_MUSIC } branch;
+  if (overlay && overlayEvent_ == EVENT_BONDED) branch = B_BONDED;
+  else if (pairingOpen_) branch = B_PAIRING;
+  else if (hasLink_) branch = B_LINK;
+  else if (overlay) branch = B_OVERLAY;
+  else if (in.connected && in.muted) branch = B_MUTED;
+  else if (idle) branch = B_IDLE;
+  else branch = B_MUSIC;
+
+  // E10: cycling time counts only while the idle picture is shown.
+  const int sel = effIdle(cfg_);
+  if (sel == IDLE_CYCLE) {
+    if (branch == B_IDLE) cycleMs_ += dt;
+    shownIdle_ = (int)((cycleMs_ / effCycleMs(cfg_)) % (uint64_t)IDLE_COUNT);
+  } else {
+    shownIdle_ = sel;
   }
-  if (overlayActive(in.nowMs)) {
-    drawOverlay(in, out);
-    return;
+
+  switch (branch) {
+    case B_BONDED: drawBonded(out); break;
+    case B_PAIRING: drawPairing(out); break;
+    case B_LINK: drawLink(out); break;
+    case B_OVERLAY: drawOverlay(in, out); break;
+    case B_MUTED: drawMuted(out); break;
+    case B_IDLE: drawIdle(shownIdle_, out); break;
+    default:
+      switch (mode_) {
+        case MODE_GRADIENT: drawGradient(out); break;
+        case MODE_CLASSIC: drawClassic(out); break;
+        case MODE_RAINBOW: drawRainbow(out); break;
+        default: drawComet(out); break;
+      }
   }
-  if (in.muted) {
-    drawMuted(out);
-    return;
-  }
-  if (!in.playing) {
-    drawBreathe(out);
-    return;
-  }
-  switch (mode_) {
-    case MODE_GRADIENT: drawGradient(out); break;
-    case MODE_CLASSIC: drawClassic(out); break;
-    case MODE_RAINBOW: drawRainbow(out); break;
-    default: drawComet(out); break;
-  }
+  applyBrightness(out);
 }
 
 }  // namespace ledfx

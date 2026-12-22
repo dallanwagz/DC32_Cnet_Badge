@@ -109,11 +109,14 @@ static void testClassicHiddenPicks() {
     a.render(ia, oa);
     b.render(ib, ob);
   }
+  // SPEC-IDLE D4: reconnecting shows a 1 s link flash on a, so drive both identically past it, then compare.
   ia.connected = true;
-  ia.nowMs = 2000;
-  ib.nowMs = 2000;
-  a.render(ia, oa);
-  b.render(ib, ob);
+  for (uint32_t t = 2000; t <= 3100; t += 20) {
+    ia.nowMs = t;
+    ib.nowMs = t;
+    a.render(ia, oa);
+    b.render(ib, ob);
+  }
   CHECK(sameOut(oa, ob), "classic colour timer and rng run while hidden");
 }
 

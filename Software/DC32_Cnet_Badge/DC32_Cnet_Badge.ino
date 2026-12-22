@@ -11,12 +11,22 @@ ESP32-A2DP 1.7.x (see Software/Notes.txt and Docs/programming.md).
 */
 
 #include <esp_bt.h>
+#include <esp_gap_ble_api.h>
 #include <math.h>
+#include <string.h>
 #include <atomic>
 #include <Adafruit_NeoPixel.h>
 #include <Preferences.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#include <BLESecurity.h>
 #include "BluetoothA2DPSink.h"
 #include "led_fx.h"
+#include "badge_settings.h"
+#include "ota_service.h"
+#include "fw_version.h"
+#include "esp_gap_ble_api.h"
 
 
 // ---------------------------------------------------------------------------
@@ -60,6 +70,10 @@ const uint32_t TOUCH_DEBOUNCE_MS   = 30;   // state must hold this long to count
 const uint32_t VOL_REPEAT_DELAY_MS = 600;  // hold volume: first repeat after...
 const uint32_t VOL_REPEAT_MS       = 250;  // ...then repeat this often
 const uint32_t LED_HOLD_MS         = 800;  // hold Fwd/Rwd this long to change mode
+const uint32_t PAIR_HOLD_MS        = 3000; // hold Play this long to open the pairing window
+const uint32_t STATUS_REFRESH_MS   = 200;  // STATUS and PADS refresh period
+const uint32_t SETTINGS_SAVE_MS    = 2000; // save settings this long after the last change
+const uint32_t LINK_ENCRYPT_MS     = 30000; // a link must be encrypted this long after connecting
 
 // A2DP volume is 0..127 (AVRCP absolute volume)
 const int VOL_MAX  = 127;
@@ -97,13 +111,14 @@ struct TouchButton {
 	bool pressed;           // debounced state
 	bool touching;          // raw state from the last scan
 	uint16_t raw;           // last touchRead() value
+	uint16_t threshold;     // live from settings.touchThreshold[] (I15)
 	uint32_t changedAt;     // when `touching` last flipped
 	uint32_t nextRepeatAt;
 	uint32_t pressedAt;     // when `pressed` went true, for the hold test
 	bool holdDone;          // this hold already changed the mode
 };
 
-#define TOUCH_BUTTON(name, pin, repeats) { name, pin, repeats, false, false, 0, 0, 0, 0, false }
+#define TOUCH_BUTTON(name, pin, repeats) { name, pin, repeats, false, false, 0, 0, 0, 0, 0, false }
 TouchButton buttons[BTN_COUNT] = {
 	TOUCH_BUTTON("Play", PLAYPIN, false),
 	TOUCH_BUTTON("Rwd",  RWDPIN,  false),
@@ -126,12 +141,53 @@ std::atomic<int> avrcPlayStatus(-1);  // esp_avrc_playback_stat_t, -1 = phone ha
 std::atomic<bool> volumeSet(false);
 
 ledfx::Renderer renderer(esp_random());
-Preferences prefs;  // remembers the LED mode across reboots
+Preferences prefs;  // remembers the settings across reboots
 
-// The mode is kept across reboots
-void saveMode() {
-	prefs.putUChar("mode", (uint8_t)renderer.mode());
-}
+// Live settings and the pairing window (P4, I11, I13)
+badge::Settings settings;
+badge::PairingGate pairingGate;
+// Only loop() writes this; the Bluetooth task only reads it (I14)
+std::atomic<bool> pairingOpen(false);
+
+// A link that is not encrypted after LINK_ENCRYPT_MS is dropped (I12).
+// Only loop() touches this table.
+const int MAX_BLE_LINKS = 4;
+struct BleLink {
+	bool used;
+	uint16_t connId;
+	esp_bd_addr_t addr;
+	uint32_t connectedAt;
+	bool encrypted;
+};
+BleLink bleLinks[MAX_BLE_LINKS] = {};
+
+// Everything the BLE callbacks hand to loop() (I14)
+portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
+bool bleConnectPending = false;       // guarded by bleMux
+uint16_t bleConnectConnId = 0;        // guarded by bleMux
+esp_bd_addr_t bleConnectAddr = {};    // guarded by bleMux
+bool bleDisconnectPending = false;    // guarded by bleMux
+uint16_t bleDisconnectConnId = 0;     // guarded by bleMux
+bool bleAuthPending = false;          // guarded by bleMux
+bool bleAuthSuccess = false;          // guarded by bleMux
+esp_bd_addr_t bleAuthAddr = {};       // guarded by bleMux
+bool bleSettingsPending = false;      // guarded by bleMux
+uint8_t bleSettingsBuf[badge::SETTINGS_LEN] = {};  // guarded by bleMux
+size_t bleSettingsLen = 0;            // 16 (v1) or 20 (v2) bytes (SPEC-IDLE E12); guarded by bleMux
+bool bleCommandPending = false;       // guarded by bleMux
+uint8_t bleCommand = 0;               // guarded by bleMux
+
+// BLE GATT objects, created once in startBle()
+BLEServer *bleServer = nullptr;
+BLECharacteristic *bleStatusChar = nullptr;
+BLECharacteristic *bleSettingsChar = nullptr;
+BLECharacteristic *blePadsChar = nullptr;
+BLECharacteristic *bleCommandChar = nullptr;
+BLE2902 *blePadsDesc = nullptr;  // PADS CCCD, needs encrypted write (I11)
+
+// Settings persistence (I16)
+bool settingsDirty = false;
+uint32_t settingsChangedAt = 0;
 
 // Last frame pushed to the sticks, so show() is skipped when nothing changed
 uint32_t shownFrame[NUMPIXELS] = {0};
@@ -194,6 +250,82 @@ void connectionStateChanged(esp_a2d_connection_state_t state, void *) {
 
 
 // ---------------------------------------------------------------------------
+// BLE callbacks (I14: they only hand values to loop() through bleMux)
+// ---------------------------------------------------------------------------
+
+class BadgeServerCallbacks : public BLEServerCallbacks {
+	void onConnect(BLEServer *, esp_ble_gatts_cb_param_t *param) {
+		portENTER_CRITICAL(&bleMux);
+		bleConnectPending = true;
+		bleConnectConnId = param->connect.conn_id;
+		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda);
+		memcpy(bleConnectAddr, param->connect.remote_bda, ESP_BD_ADDR_LEN);
+		portEXIT_CRITICAL(&bleMux);
+	}
+
+	void onDisconnect(BLEServer *, esp_ble_gatts_cb_param_t *param) {
+		portENTER_CRITICAL(&bleMux);
+		bleDisconnectPending = true;
+		bleDisconnectConnId = param->disconnect.conn_id;
+		otasvc::linkDown(param->disconnect.conn_id);
+		Serial.printf("[ble] link %u down, reason 0x%02x\n", param->disconnect.conn_id, (unsigned)param->disconnect.reason);
+		portEXIT_CRITICAL(&bleMux);
+	}
+};
+
+class BadgeSettingsCallbacks : public BLECharacteristicCallbacks {
+	void onWrite(BLECharacteristic *chr) {
+		std::string value = chr->getValue();
+		// Only v1 (16) and v2 (20) byte writes are queued; the real length goes to the decoder (SPEC-IDLE E12)
+		size_t n = value.size();
+		if (n != (size_t)badge::SETTINGS_LEN && n != (size_t)badge::SETTINGS_LEN_V1) return;
+		portENTER_CRITICAL(&bleMux);
+		memcpy(bleSettingsBuf, value.data(), n);
+		bleSettingsLen = n;
+		bleSettingsPending = true;
+		portEXIT_CRITICAL(&bleMux);
+	}
+};
+
+class BadgeCommandCallbacks : public BLECharacteristicCallbacks {
+	void onWrite(BLECharacteristic *chr) {
+		std::string value = chr->getValue();
+		if (value.empty()) return;
+		portENTER_CRITICAL(&bleMux);
+		bleCommand = (uint8_t)value[0];
+		bleCommandPending = true;
+		portEXIT_CRITICAL(&bleMux);
+	}
+};
+
+class BadgeSecurityCallbacks : public BLESecurityCallbacks {
+	uint32_t onPassKeyRequest() {
+		return 0;  // Just Works, no pass key is shown
+	}
+
+	void onPassKeyNotify(uint32_t) {}
+
+	// Pairing requests are answered only while the gate is open (I11).
+	// pairingOpen is written by loop() only (I14).
+	bool onSecurityRequest() {
+		return pairingOpen.load();
+	}
+
+	bool onConfirmPIN(uint32_t) {
+		return pairingOpen.load();
+	}
+
+	void onAuthenticationComplete(esp_ble_auth_cmpl_t info) {
+		portENTER_CRITICAL(&bleMux);
+		bleAuthPending = true;
+		bleAuthSuccess = info.success;
+		memcpy(bleAuthAddr, info.bd_addr, ESP_BD_ADDR_LEN);
+		portEXIT_CRITICAL(&bleMux);
+	}
+};
+
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -206,6 +338,65 @@ bool isPlaying() {
 	}
 	return a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED;
 }
+
+// ---------------------------------------------------------------------------
+// Settings (I15, I16)
+// ---------------------------------------------------------------------------
+
+// TOUCH_THRESHOLD, TOUCH_HYSTERESIS and VOL_STEP above are the defaults of the
+// settings blob (badge::defaults()); the running code uses these live values.
+uint16_t touchHysteresis = TOUCH_HYSTERESIS;
+int volStep = VOL_STEP;
+
+// Pushes the current settings into the renderer, the pads and the volume step
+void applySettings() {
+	if (renderer.mode() != (ledfx::Mode)settings.mode) renderer.setMode(settings.mode);
+	renderer.setConfig(badge::toRendererConfig(settings));
+	for (int i = 0; i < BTN_COUNT; i++) {
+		buttons[i].threshold = settings.touchThreshold[i];
+	}
+	touchHysteresis = settings.touchHysteresis;
+	volStep = settings.volStep;
+}
+
+// Boot: load the blob, or start from defaults (with the old "mode" key as the
+// migration fallback for badges that never saw a settings write)
+void loadSettings() {
+	// A stored v1 (16-byte) value still loads, with the idle defaults; it is saved as v2 next time (SPEC-IDLE E12)
+	uint8_t buf[badge::SETTINGS_LEN];
+	badge::Settings loaded;
+	size_t n = prefs.getBytesLength("settings");
+	if ((n == (size_t)badge::SETTINGS_LEN || n == (size_t)badge::SETTINGS_LEN_V1) &&
+			prefs.getBytes("settings", buf, n) == n &&
+			badge::decodeSettings(buf, n, &loaded) == badge::DECODE_OK) {
+		settings = loaded;
+		return;
+	}
+	settings = badge::defaults();
+	if (prefs.isKey("mode")) {
+		uint8_t oldMode = prefs.getUChar("mode", (uint8_t)ledfx::MODE_GRADIENT);
+		settings.mode = oldMode > 3 ? 0 : oldMode;
+	}
+}
+
+void saveSettings() {
+	// No flash writes of our own while an update owns the flash (SPEC-OTA G6): retry later
+	if (otasvc::active()) {
+		settingsDirty = true;
+		return;
+	}
+	uint8_t buf[badge::SETTINGS_LEN];
+	badge::encodeSettings(settings, buf);
+	prefs.putBytes("settings", buf, badge::SETTINGS_LEN);
+	settingsDirty = false;
+}
+
+// Saves SETTINGS_SAVE_MS after the last change
+void markSettingsChanged(uint32_t now) {
+	settingsDirty = true;
+	settingsChangedAt = now;
+}
+
 
 // ---------------------------------------------------------------------------
 // Touch buttons
@@ -252,11 +443,11 @@ void toggleMute() {
 void onButtonPress(ButtonId id, uint32_t now) {
 	switch (id) {
 		case BTN_VDN:
-			changeVolume(-VOL_STEP);
+			changeVolume(-volStep);
 			renderer.notify(ledfx::EVENT_VOLUME, now);
 			return;
 		case BTN_VUP:
-			changeVolume(VOL_STEP);
+			changeVolume(volStep);
 			renderer.notify(ledfx::EVENT_VOLUME, now);
 			return;
 		case BTN_MUTE:
@@ -266,30 +457,48 @@ void onButtonPress(ButtonId id, uint32_t now) {
 		default: break;
 	}
 
-	// Transport controls go to the phone over AVRCP
-	if (!a2dp_sink.is_connected()) return;
-	if (id == BTN_PLAY) {
-		if (isPlaying()) a2dp_sink.pause();
-		else a2dp_sink.play();
-	}
+	// Play and Fwd/Rwd act on release, so a hold can do something else instead
 }
 
-// Fwd/Rwd skip on release, so a hold can change the mode instead
+// A Play tap toggles play/pause; Fwd/Rwd skip (I13)
 void onButtonRelease(ButtonId id) {
 	if (!a2dp_sink.is_connected()) return;
 	switch (id) {
+		case BTN_PLAY:
+			if (otasvc::active() && !isPlaying()) break;  // no music during an update (SPEC-OTA G6)
+			if (isPlaying()) a2dp_sink.pause();
+			else a2dp_sink.play();
+			break;
 		case BTN_RWD: a2dp_sink.previous(); break;
 		case BTN_FWD: a2dp_sink.next();     break;
 		default: break;
 	}
 }
 
-// Holding Fwd/Rwd changes the LED mode once per hold
+// Holding Play opens the pairing window; holding Fwd/Rwd changes the LED mode,
+// or the idle animation while no music plays (SPEC-IDLE J1/E12). Both run once per hold.
 void onButtonHold(ButtonId id, uint32_t now) {
+	if (id == BTN_PLAY) {
+		pairingGate.open(now);
+		pairingOpen = true;
+		renderer.setPairing(true);
+		return;
+	}
+	if ((id == BTN_FWD || id == BTN_RWD) && (!a2dp_sink.is_connected() || !isPlaying())) {
+		// 0..7 one animation, 8 = cycle all; no EVENT_MODE overlay, the new animation is the feedback
+		const int count = ledfx::IDLE_CYCLE + 1;
+		int step = id == BTN_FWD ? 1 : count - 1;
+		settings.idleAnim = (uint8_t)((settings.idleAnim + step) % count);
+		applySettings();
+		markSettingsChanged(now);
+		return;
+	}
 	if (id == BTN_FWD) renderer.nextMode(now);
 	else if (id == BTN_RWD) renderer.prevMode(now);
 	else return;
-	saveMode();
+	// A mode change is a settings change and is saved like one (I16)
+	settings.mode = (uint8_t)renderer.mode();
+	markSettingsChanged(now);
 }
 
 void scanTouchButtons(uint32_t now) {
@@ -297,7 +506,7 @@ void scanTouchButtons(uint32_t now) {
 		TouchButton &b = buttons[id];
 		b.raw = touchRead(b.pin);
 
-		uint16_t limit = b.pressed ? TOUCH_THRESHOLD + TOUCH_HYSTERESIS : TOUCH_THRESHOLD;
+		uint16_t limit = b.pressed ? b.threshold + touchHysteresis : b.threshold;
 		bool touching = b.raw < limit;
 		if (touching != b.touching) {
 			b.touching = touching;
@@ -319,7 +528,7 @@ void scanTouchButtons(uint32_t now) {
 			b.nextRepeatAt = now + VOL_REPEAT_MS;
 			onButtonPress((ButtonId)id, now);
 		} else if (b.pressed && b.touching && !b.repeats && !b.holdDone &&
-				now - b.pressedAt >= LED_HOLD_MS) {
+				now - b.pressedAt >= (id == BTN_PLAY ? PAIR_HOLD_MS : LED_HOLD_MS)) {
 			b.holdDone = true;
 			onButtonHold((ButtonId)id, now);
 		}
@@ -328,10 +537,329 @@ void scanTouchButtons(uint32_t now) {
 
 
 // ---------------------------------------------------------------------------
+// BLE server (P1-P6, I10, I11)
+// ---------------------------------------------------------------------------
+
+const char *BLE_SERVICE_UUID  = "3be38360-8c57-4f88-8836-1d8f82cade6e";
+const char *BLE_STATUS_UUID   = "3be38361-8c57-4f88-8836-1d8f82cade6e";
+const char *BLE_SETTINGS_UUID = "3be38362-8c57-4f88-8836-1d8f82cade6e";
+const char *BLE_PADS_UUID     = "3be38363-8c57-4f88-8836-1d8f82cade6e";
+const char *BLE_COMMAND_UUID  = "3be38364-8c57-4f88-8836-1d8f82cade6e";
+const uint32_t BLE_ADV_INTERVAL = 800;  // 0.625 ms units, 500 ms
+
+// GAP events (Bluetooth task): only the advertising-start result is used
+void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
+	if (event == ESP_GAP_BLE_ADV_START_COMPLETE_EVT) {
+		otasvc::advertisingStarted(param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS, millis());
+		Serial.printf("[ble] advertising start: status %d\n", (int)param->adv_start_cmpl.status);
+	} else if (event == ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT) {
+		Serial.printf("[ble] conn params: status %d interval %u latency %u timeout %u\n",
+			(int)param->update_conn_params.status, param->update_conn_params.conn_int,
+			param->update_conn_params.latency, param->update_conn_params.timeout);
+	} else if (event == ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT) {
+		Serial.printf("[ble] advertising stop: status %d\n", (int)param->adv_stop_cmpl.status);
+	} else if (event == ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT) {
+		Serial.printf("[ble] adv data set: status %d\n", (int)param->adv_data_cmpl.status);
+	} else if (event == ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT) {
+		Serial.printf("[ble] scan response set: status %d\n", (int)param->scan_rsp_data_cmpl.status);
+	}
+}
+
+// Advertising is configured once in startBle(); this only starts it again
+// (I10)
+void advertiseBle() {
+	BLEDevice::getAdvertising()->start();
+}
+
+// The 13 PADS bytes for the current touch state (P5)
+void buildPads(uint8_t out[badge::PADS_LEN]) {
+	uint16_t raw[badge::NUM_PADS];
+	uint8_t mask = 0;
+	for (int i = 0; i < badge::NUM_PADS; i++) {
+		raw[i] = buttons[i].raw;
+		if (buttons[i].pressed) mask |= (uint8_t)(1 << i);
+	}
+	badge::encodePads(raw, mask, out);
+}
+
+void startBle() {
+	BLEDevice::init(BT_DEVICE_NAME);
+	BLEDevice::setMTU(517);                       // bigger OTA chunks when the phone agrees (SPEC-OTA G9)
+	BLEDevice::setCustomGapHandler(bleGapEvent);  // advertising-start results for the health check (G8)
+	// No setEncryptionLevel(ESP_BLE_SEC_ENCRYPT) here: it makes the badge send a Security Request on every connect, and then Bluedroid raises no ESP_GAP_BLE_SEC_REQ_EVT, so onSecurityRequest() (the pairing gate) is never asked; without it pairing only starts when a phone touches an encrypted characteristic, which raises the event the gate answers.
+	BLEDevice::setSecurityCallbacks(new BadgeSecurityCallbacks());
+
+	bleServer = BLEDevice::createServer();
+	bleServer->setCallbacks(new BadgeServerCallbacks());
+
+	BLEService *service = bleServer->createService(BLEUUID(BLE_SERVICE_UUID), 32);
+
+	// STATUS: plain read and notify (P3)
+	bleStatusChar = service->createCharacteristic(BLE_STATUS_UUID,
+		BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+	bleStatusChar->setAccessPermissions(ESP_GATT_PERM_READ);
+	bleStatusChar->addDescriptor(new BLE2902());
+
+	// SETTINGS: encrypted read and write (P4)
+	bleSettingsChar = service->createCharacteristic(BLE_SETTINGS_UUID,
+		BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+	bleSettingsChar->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED |
+		ESP_GATT_PERM_WRITE_ENCRYPTED);
+	bleSettingsChar->setCallbacks(new BadgeSettingsCallbacks());
+
+	// PADS: encrypted read and notify (P5)
+	blePadsChar = service->createCharacteristic(BLE_PADS_UUID,
+		BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+	blePadsChar->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED);
+	blePadsDesc = new BLE2902();
+	blePadsDesc->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED |
+		ESP_GATT_PERM_WRITE_ENCRYPTED);
+	blePadsChar->addDescriptor(blePadsDesc);
+
+	// COMMAND: encrypted write (P6)
+	bleCommandChar = service->createCharacteristic(BLE_COMMAND_UUID,
+		BLECharacteristic::PROPERTY_WRITE);
+	bleCommandChar->setAccessPermissions(ESP_GATT_PERM_WRITE_ENCRYPTED);
+	bleCommandChar->setCallbacks(new BadgeCommandCallbacks());
+
+	// INFO, OTA_CONTROL and OTA_DATA, and the OTA task (SPEC-OTA T1)
+	otasvc::begin(service);
+
+	service->start();
+
+	// Prime the readable values so the first read is already valid
+	uint8_t settingsBuf[badge::SETTINGS_LEN];
+	badge::encodeSettings(settings, settingsBuf);
+	bleSettingsChar->setValue(settingsBuf, badge::SETTINGS_LEN);
+
+	uint8_t padsBuf[badge::PADS_LEN];
+	buildPads(padsBuf);
+	blePadsChar->setValue(padsBuf, badge::PADS_LEN);
+
+	// Just Works bonding, keys for both sides (I11)
+	BLESecurity *security = new BLESecurity();
+	security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
+	security->setCapability(ESP_IO_CAP_NONE);
+	security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+	security->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+
+	// Advertising is configured once here, then only restarted (I10)
+	BLEAdvertising *adv = BLEDevice::getAdvertising();
+	adv->setMinInterval(BLE_ADV_INTERVAL);
+	adv->setMaxInterval(BLE_ADV_INTERVAL);
+	adv->addServiceUUID(BLEUUID(BLE_SERVICE_UUID));
+	advertiseBle();
+}
+
+// ---------------------------------------------------------------------------
+// BLE link table and loop-side handling of the callbacks (I12, I14, I17, I18)
+// ---------------------------------------------------------------------------
+
+int findBleLink(uint16_t connId) {
+	for (int i = 0; i < MAX_BLE_LINKS; i++) {
+		if (bleLinks[i].used && bleLinks[i].connId == connId) return i;
+	}
+	return -1;
+}
+
+int freeBleLink() {
+	for (int i = 0; i < MAX_BLE_LINKS; i++) {
+		if (!bleLinks[i].used) return i;
+	}
+	return -1;
+}
+
+void forgetBleBonds() {
+	int count = esp_ble_get_bond_device_num();
+	if (count <= 0) return;
+	if (count > 16) count = 16;
+	esp_ble_bond_dev_t list[16];
+	int num = count;
+	if (esp_ble_get_bond_device_list(&num, list) != ESP_OK) return;
+	for (int i = 0; i < num; i++) esp_ble_remove_bond_device(list[i].bd_addr);
+}
+
+void dropBleLink(int index) {
+	uint16_t connId = bleLinks[index].connId;
+	bleLinks[index].used = false;
+	if (bleServer != nullptr) bleServer->disconnect(connId);
+}
+
+void bleLoop(uint32_t now) {
+	// A link came in: remember it and restart advertising (I10)
+	bool connectPending;
+	uint16_t connectId;
+	esp_bd_addr_t connectAddr;
+	portENTER_CRITICAL(&bleMux);
+	connectPending = bleConnectPending;
+	bleConnectPending = false;
+	connectId = bleConnectConnId;
+	memcpy(connectAddr, bleConnectAddr, ESP_BD_ADDR_LEN);
+	portEXIT_CRITICAL(&bleMux);
+
+	if (connectPending) {
+		int slot = freeBleLink();
+		if (slot >= 0) {
+			bleLinks[slot].used = true;
+			bleLinks[slot].connId = connectId;
+			memcpy(bleLinks[slot].addr, connectAddr, ESP_BD_ADDR_LEN);
+			bleLinks[slot].connectedAt = now;
+			bleLinks[slot].encrypted = false;
+		}
+		advertiseBle();
+	}
+
+	// A link went away: forget it and restart advertising (I10)
+	bool disconnectPending;
+	uint16_t disconnectId;
+	portENTER_CRITICAL(&bleMux);
+	disconnectPending = bleDisconnectPending;
+	bleDisconnectPending = false;
+	disconnectId = bleDisconnectConnId;
+	portEXIT_CRITICAL(&bleMux);
+
+	if (disconnectPending) {
+		int index = findBleLink(disconnectId);
+		if (index >= 0) bleLinks[index].used = false;
+		advertiseBle();
+	}
+
+	// Authentication result: mark the matching link encrypted (I12)
+	bool authPending;
+	bool authSuccess;
+	esp_bd_addr_t authAddr;
+	portENTER_CRITICAL(&bleMux);
+	authPending = bleAuthPending;
+	bleAuthPending = false;
+	authSuccess = bleAuthSuccess;
+	memcpy(authAddr, bleAuthAddr, ESP_BD_ADDR_LEN);
+	portEXIT_CRITICAL(&bleMux);
+
+	if (authPending) {
+		for (int i = 0; i < MAX_BLE_LINKS; i++) {
+			if (bleLinks[i].used &&
+					memcmp(bleLinks[i].addr, authAddr, ESP_BD_ADDR_LEN) == 0) {
+				bleLinks[i].encrypted = authSuccess;
+			}
+		}
+		// A pairing completed while the gate was open: close the gate and
+		// show the bonded overlay
+		if (authSuccess && pairingGate.isOpen(now)) {
+			pairingGate.close();
+			pairingOpen = false;
+			renderer.notify(ledfx::EVENT_BONDED, now);
+		}
+	}
+
+	// SETTINGS write from the app (P4, I15)
+	bool settingsPending;
+	uint8_t settingsBuf[badge::SETTINGS_LEN];
+	size_t settingsLen;
+	portENTER_CRITICAL(&bleMux);
+	settingsPending = bleSettingsPending;
+	bleSettingsPending = false;
+	settingsLen = bleSettingsLen;
+	memcpy(settingsBuf, bleSettingsBuf, badge::SETTINGS_LEN);
+	portEXIT_CRITICAL(&bleMux);
+
+	if (settingsPending) {
+		badge::Settings decoded;
+		if (badge::decodeSettings(settingsBuf, settingsLen, &decoded) == badge::DECODE_OK) {
+			settings = decoded;
+			applySettings();
+			markSettingsChanged(now);
+			// Echo the clamped values back so the app sees what was accepted
+			uint8_t out[badge::SETTINGS_LEN];
+			badge::encodeSettings(settings, out);
+			bleSettingsChar->setValue(out, badge::SETTINGS_LEN);
+		}
+	}
+
+	// COMMAND write from the app (P6, I18)
+	bool commandPending;
+	uint8_t command;
+	portENTER_CRITICAL(&bleMux);
+	commandPending = bleCommandPending;
+	bleCommandPending = false;
+	command = bleCommand;
+	portEXIT_CRITICAL(&bleMux);
+
+	if (commandPending) {
+		if (command == badge::CMD_RESET_SETTINGS) {
+			settings = badge::defaults();
+			applySettings();
+			uint8_t out[badge::SETTINGS_LEN];
+			badge::encodeSettings(settings, out);
+			bleSettingsChar->setValue(out, badge::SETTINGS_LEN);
+			markSettingsChanged(now);
+			saveSettings();
+		} else if (command == badge::CMD_FORGET_BONDS && !otasvc::active()) {  // refused during an update (G6)
+			forgetBleBonds();
+			for (int i = 0; i < MAX_BLE_LINKS; i++) {
+				if (bleLinks[i].used) dropBleLink(i);
+			}
+		}
+	}
+
+	// Save the settings SETTINGS_SAVE_MS after the last change (I16)
+	if (settingsDirty && (uint32_t)(now - settingsChangedAt) >= SETTINGS_SAVE_MS) {
+		saveSettings();
+	}
+
+	// A link still unencrypted after LINK_ENCRYPT_MS loses its slot (I12)
+	for (int i = 0; i < MAX_BLE_LINKS; i++) {
+		if (bleLinks[i].used && !bleLinks[i].encrypted &&
+				(uint32_t)(now - bleLinks[i].connectedAt) >= LINK_ENCRYPT_MS) {
+			dropBleLink(i);
+		}
+	}
+
+	// The renderer's pairing flag follows the pairing gate (I13)
+	bool gateOpen = pairingGate.isOpen(now);
+	pairingOpen = gateOpen;
+	renderer.setPairing(gateOpen);
+
+	// STATUS and PADS refresh (I17)
+	static uint32_t lastRefresh = 0;
+	static bool refreshed = false;
+	static uint8_t lastStatus[badge::STATUS_LEN] = {};
+	if (refreshed && (uint32_t)(now - lastRefresh) < STATUS_REFRESH_MS) return;
+	lastRefresh = now;
+	refreshed = true;
+
+	badge::Status st;
+	st.mode = settings.mode;
+	st.connected = a2dp_sink.is_connected();
+	st.playing = isPlaying();
+	st.muted = muted;
+	st.volume = (uint8_t)currentVolume();
+	st.pairingSecondsLeft = pairingGate.secondsLeft(now);
+	st.idleAnim = (uint8_t)renderer.idleAnim();   // SPEC-IDLE Q2
+	uint8_t statusBuf[badge::STATUS_LEN];
+	badge::encodeStatus(st, statusBuf);
+	// The SETTINGS value can also change from a pad (mode), so refresh it here
+	uint8_t settingsOut[badge::SETTINGS_LEN];
+	badge::encodeSettings(settings, settingsOut);
+	bleSettingsChar->setValue(settingsOut, badge::SETTINGS_LEN);
+
+	bool statusChanged = memcmp(statusBuf, lastStatus, badge::STATUS_LEN) != 0;
+	memcpy(lastStatus, statusBuf, badge::STATUS_LEN);
+	bleStatusChar->setValue(statusBuf, badge::STATUS_LEN);
+
+	bool subscribed = bleServer != nullptr && bleServer->getConnectedCount() > 0;
+	if (statusChanged && subscribed) bleStatusChar->notify();
+
+	uint8_t padsBuf[badge::PADS_LEN];
+	buildPads(padsBuf);
+	blePadsChar->setValue(padsBuf, badge::PADS_LEN);
+	if (subscribed) blePadsChar->notify();
+}
+
+
+// ---------------------------------------------------------------------------
 // LEDs
 // ---------------------------------------------------------------------------
 
-// is there a way to alter the LED bars behavior based on the volume - challenge anyone?
 void updateLeds(uint32_t now) {
 	portENTER_CRITICAL(&audioPeakMux);
 	uint16_t peak = audioPeak;
@@ -351,6 +879,14 @@ void updateLeds(uint32_t now) {
 
 	ledfx::Rgb frame[ledfx::NUM_LEDS];
 	renderer.render(in, frame);
+	// An update's progress picture replaces everything (SPEC-OTA U3); C2 brightness still applies
+	if (otasvc::picture(now, frame)) {
+		for (int i = 0; i < ledfx::NUM_LEDS; i++) {
+			frame[i].r = (uint8_t)((uint32_t)frame[i].r * settings.brightness / 255);
+			frame[i].g = (uint8_t)((uint32_t)frame[i].g * settings.brightness / 255);
+			frame[i].b = (uint8_t)((uint32_t)frame[i].b * settings.brightness / 255);
+		}
+	}
 
 	// The sticks are wired in parallel, so pixel i goes to the far end first
 	bool changed = false;
@@ -416,7 +952,10 @@ void debug(uint32_t now) {
 		Serial.printf("%s:%u%s ", buttons[id].name, buttons[id].raw,
 			buttons[id].pressed ? "*" : "");
 	}
-	Serial.printf("| led:%d\n", (int)renderer.mode());
+	Serial.printf("| led:%d ble:%d pair:%d bonds:%d ota:%d img:%d fw:%s\n", (int)renderer.mode(),
+		bleServer != nullptr ? bleServer->getConnectedCount() : 0,
+		(int)pairingGate.secondsLeft(now),
+		(int)esp_ble_get_bond_device_num(), (int)otasvc::otaState(), (int)otasvc::imageState(), FW_VERSION);
 #endif
 }
 
@@ -433,9 +972,10 @@ void setup() {
 	pixels.clear();
 	pixels.show();
 
-	// Restore the LED mode the badge was left in
+	// Restore the settings the badge was left with (I16)
 	prefs.begin("ledfx", false);
-	renderer.setMode(prefs.getUChar("mode", (uint8_t)ledfx::MODE_GRADIENT));
+	loadSettings();
+	applySettings();
 
 	for (uint8_t pin : cassettePins) {
 		pinMode(pin, OUTPUT);
@@ -461,6 +1001,9 @@ void setup() {
 	a2dp_sink.set_on_connection_state_changed(connectionStateChanged);
 	a2dp_sink.set_on_volumechange(remoteVolumeChanged);
 	a2dp_sink.start(BT_DEVICE_NAME);
+
+	// The BLE control channel comes up after the A2DP sink (I10)
+	startBle();
 }
 
 void loop() {
@@ -477,6 +1020,10 @@ void loop() {
 		lastLedFrame = now;
 		updateLeds(now);
 	}
+
+	bleLoop(now);
+	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
+	otasvc::healthLoop(now);
 
 	cassetteSAOPlay(now);
 	debug(now);

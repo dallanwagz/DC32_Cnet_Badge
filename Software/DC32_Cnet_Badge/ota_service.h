@@ -1,0 +1,31 @@
+#pragma once
+// The badge side of firmware updates over BLE (SPEC-OTA.md): the INFO, OTA_CONTROL and OTA_DATA
+// characteristics, the OTA task that owns every flash call, and the post-update health check.
+#include <stdint.h>
+#include "led_fx.h"
+
+class BLEService;
+
+namespace otasvc {
+
+// Creates the three characteristics on `service` (before service->start()) and the OTA task.
+void begin(BLEService *service);
+// From BLEServerCallbacks (Bluetooth task): a link came or went.
+void linkUp(uint16_t connId, const uint8_t bda[6]);
+void linkDown(uint16_t connId);
+// From loop(): A2DP started or AVRCP playing (G6).
+void setPlaying(bool playing);
+// An update is running (PREPARING, RECEIVING or VERIFYING): Play must not start music, settings saves wait and
+// FORGET_BONDS is refused (G6).
+bool active();
+// The progress picture (U3/G12): true when it replaces everything else this frame.
+bool picture(uint32_t nowMs, ledfx::Rgb out[ledfx::NUM_LEDS]);
+// GAP event hook: advertising start completed (G8 local readiness).
+void advertisingStarted(bool success, uint32_t nowMs);
+// Called every loop(): marks the image valid or rolls it back (G7/G8).
+void healthLoop(uint32_t nowMs);
+// For the debug line: "ota:<state> img:<0 valid|1 pending|2 other>"
+uint8_t otaState();
+uint8_t imageState();
+
+}  // namespace otasvc

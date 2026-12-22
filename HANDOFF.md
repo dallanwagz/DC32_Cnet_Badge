@@ -1,0 +1,344 @@
+# Fony Bitman badge: handoff for the next team
+
+The Fony Bitman (DEF CON 32, by CompuNet) is an ESP32 Bluetooth speaker badge. It plays audio over Classic
+Bluetooth (A2DP) and drives an 8-pixel LED meter. It has six touch pads and a cassette SAO. Since December 2026 it
+also has:
+
+- a BLE settings service with a pairing gate,
+- idle LED animations,
+- an iPhone/Android app (Flutter),
+- a Mac command-line tool,
+- firmware updates over BLE from the app (OTA), with automatic rollback.
+
+This document covers the hardware, firmware, BLE contract, app, tools, tests and known pitfalls. The exact byte
+layouts and behaviour rules are in the specs it links to. **The specs are the contract. Change them first, then
+the code.**
+
+## 1. Where things are
+
+| Path | What |
+|---|---|
+| `Software/DC32_Cnet_Badge/` | Firmware (Arduino sketch plus plain C++ modules) |
+| `Software/led_fx_tests/` | Specs (`SPEC*.md`) and host tests (C++, run on a computer) |
+| `Software/badge_app/` | Phone app (Flutter; iOS tested, Android builds) |
+| `Software/tools/badgectl.py` | Mac/PC command-line tool over BLE |
+| `Software/tools/bundle_firmware.sh` | Builds a firmware release and bundles it into the app |
+| `Hardware/` | KiCad projects: main badge, Cassette SAO, Drear Jeebus SAO (PDFs alongside) |
+| `Docs/` | Assembly photos, SAO notes, original programming notes |
+
+**Branches (fork `dallanwagz/DC32_Cnet_Badge`):**
+
+- `main` has the LED overhaul (PR #3).
+- `idle-animations` holds all the newer work, stacked on top: `ble-settings` (BLE settings, app, badgectl), then
+  idle animations and protocol v2, then OTA. It is pushed but not merged; open a PR to main when ready.
+- PR #4 (a comment cleanup) is open.
+- The last OTA link fix (G15: longer supervision timeout), disconnect-reason logging and clearer app errors are
+  committed together with this document.
+
+## 2. Day one: build, flash, test
+
+### Toolchain (pinned; do not upgrade casually)
+
+- **ESP32 Arduino core 2.0.12** (ESP-IDF 4.4). Later cores have weaker Bluetooth signal on this board, and nothing
+  has been tested on 3.x.
+- **ESP32-A2DP 1.7.4.** The tag's `library.properties` says 1.7.3; that is upstream's mistake. Versions 1.8 and
+  later removed `set_pin_config()` and will not compile.
+- **Adafruit NeoPixel 1.12.0.**
+- **Partition scheme `min_spiffs`:** two 1.9 MB app slots, needed for OTA.
+
+One way to keep this pinned toolchain apart from any other Arduino setup (what we used):
+
+```sh
+B=~/.arduino-badge; mkdir -p $B/{data,downloads,user}
+cat > $B/arduino-cli.yaml <<EOF
+directories: { data: $B/data, downloads: $B/downloads, user: $B/user }
+board_manager: { additional_urls: [https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json] }
+library: { enable_unsafe_install: true }
+EOF
+A="arduino-cli --config-file $B/arduino-cli.yaml"
+$A core update-index && $A core install esp32:esp32@2.0.12
+$A lib install "Adafruit NeoPixel@1.12.0"
+$A lib install --git-url https://github.com/pschatzmann/ESP32-A2DP.git#v1.7.4
+```
+
+### Build and flash over USB
+
+The badge's ESP32 board has a CH340C USB serial chip (`/dev/cu.usbserial-*` on a Mac).
+
+```sh
+FQBN=esp32:esp32:esp32:PartitionScheme=min_spiffs
+$A compile --fqbn $FQBN --build-path /tmp/badge-build Software/DC32_Cnet_Badge
+$A upload  --fqbn $FQBN --input-dir /tmp/badge-build -p /dev/cu.usbserial-XXXX Software/DC32_Cnet_Badge
+```
+
+- **Settings and pairings survive a flash.** NVS stays at 0x9000 in both partition layouts.
+- **Serial console:** 921600 baud. Opening the port with DTR/RTS asserted resets the board, so open it with both
+  low if you don't want a reset.
+- **Debug line, twice a second:** audio state, volume, raw pad readings, LED mode, BLE links, pairing window,
+  bond count, OTA state, image state and firmware version. Lines starting `[ble]` and `[ota]` are event logs.
+  Set `DEBUG_SERIAL 0` to silence them.
+
+### Host tests (about 480 checks, all must pass)
+
+```sh
+cd Software/led_fx_tests; S=../DC32_Cnet_Badge
+for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test; do
+  clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/badge_settings.cpp $S/badge_ota.cpp -o /tmp/$t && /tmp/$t | tail -1
+done
+cd ../badge_app && flutter analyze && flutter test        # 74 app tests
+cd ../tools && ./badgectl.py selftest                     # protocol vectors
+```
+
+### App
+
+- **Run:** `cd Software/badge_app && flutter run`. On a real iPhone, prefer release builds; see section 9, gotchas
+  1 and 2.
+- **iOS identity:** bundle id `com.dallanwagz.fonyBitman`, team `TLYZS5M3LM`. The Android applicationId is
+  `com.dallanwagz.fony_bitman`.
+- **iOS 15+ only.** BLE is through `flutter_reactive_ble` 5.6.0, and there are no other runtime dependencies.
+
+## 3. Hardware
+
+| Function | Detail |
+|---|---|
+| MCU | ESP32-WROOM-32 dev board (USB-C, CH340C), 4 MB flash, dual core, Bluetooth Classic + BLE |
+| Audio | A2DP sink, then I2S to a MAX98357 amplifier, two speakers (mono, redundant). BCK GPIO27, WS GPIO26, DOUT GPIO25 |
+| GPIO34 | Tied to GPIO25 on the PCB; the old firmware faked a VU meter from it. Unused now: levels come from the decoded audio |
+| LEDs | Two 8-pixel NeoPixel sticks **wired in parallel** on GPIO16, so there are only **8 logical pixels** and both sticks mirror them. Physical pixel 0 is at the top, so a bar growing upward writes `NUMPIXELS-1-i` |
+| LED power | Every pixel must keep r+g+b ≤ 255 (rule R1, enforced in tests). All 16 LEDs run from the badge supply |
+| Touch pads | Capacitive, ESP32 touch channels: Play GPIO4 (T0), Rwd GPIO33 (T8), Fwd GPIO15 (T3), VDn GPIO12 (T5), VUp GPIO13 (T4), Mute GPIO14 (T6). A pad counts as touched when the reading is below its threshold (default 20, plus 3 hysteresis). Thresholds can be tuned over BLE (`badgectl.py pads`) |
+| Cassette SAO | Three LEDs stepped like a spinning cassette while audio plays: GPIO23/22/21 (C/B/A) |
+| Power | Switch selects battery or USB; USB charges the battery; the charge module's gauge LEDs show through the front |
+| Schematics | `Hardware/DC32_Cnet_Badge_Main/*.kicad_sch` and the PDF |
+
+**Pad controls:**
+
+| Pad and action | Effect |
+|---|---|
+| Play tap | Play/pause |
+| Play held 3 s | Open the 60 s BLE pairing window (blue pulse); green flash when a phone bonds |
+| Fwd/Rwd tap | Next/previous track |
+| Fwd/Rwd held 0.8 s, music playing | Next/previous LED mode |
+| Fwd/Rwd held 0.8 s, no music | Next/previous idle animation |
+| VUp/VDn | Volume (repeats while held) |
+| Mute | Mute toggle |
+
+## 4. Firmware architecture
+
+| File | Role | Host-tested |
+|---|---|---|
+| `DC32_Cnet_Badge.ino` | Sketch: setup/loop, pads, audio callbacks, BLE GATT server, settings persistence, LEDs out | no (hardware) |
+| `led_fx.h/.cpp` | LED renderer: music modes (gradient, classic, rainbow, comets), 8 idle animations, overlays, pairing and link pictures. Pure C++ | yes |
+| `badge_settings.h/.cpp` | Settings blob encode/decode (protocol v2, v1 accepted), STATUS/PADS encoders, pairing gate. Pure C++ | yes |
+| `badge_ota.h/.cpp` | OTA transfer state machine and SHA-256. Pure C++ behind an `OtaFlash` interface | yes |
+| `ota_service.h/.cpp` | ESP-IDF glue: OTA characteristics, OTA task, health check and rollback, LED progress | no (hardware) |
+| `fw_version.h` | `FW_BUILD` (release number, only goes up) and `FW_VERSION` | n/a |
+
+**Threads and the rules between them:**
+
+- **`loop()` (core 1):** pads, LED frames at 50 fps, settings saves, BLE bookkeeping, the health check.
+- **Bluetooth task (Bluedroid):** A2DP data callback (peak/bass levels into atomics) and the GATT callbacks.
+  **Callbacks never touch the renderer, Preferences, NeoPixels or the A2DP sink.** They copy into portMUX- or
+  atomic-guarded variables that `loop()` picks up (rule I14).
+- **OTA task:** owns every flash call during an update, fed by a bounded queue from the GATT callbacks (G2).
+- **Renderer:** deterministic and wrap-safe on time (rules R3, R4), driven only by `render(Inputs)`. The display
+  order is D5 in `SPEC-IDLE.md`, first match wins:
+
+  > bonded flash > pairing pulse > link flash > volume/mute/mode overlay > muted > idle animation > music mode
+
+  The OTA progress picture overrides all of these.
+- **Settings:** 20-byte blob in Preferences (namespace `ledfx`, key `settings`), saved 2 s after the last change.
+  A stored 16-byte v1 blob still loads.
+
+**Budgets as of build 6:**
+
+- **Flash:** about 1.15 MB of 1.9 MB per slot (58%).
+- **RAM:** about 40 KB globals; earlier measurement while streaming with BLE connected: heap low-water about
+  107 KB.
+- **BLE:** Bluedroid allows 3 links (`CONFIG_BTDM_CTRL_BLE_MAX_CONN=3`). The service was created with 32 attribute
+  handles; raise that before adding characteristics.
+
+## 5. BLE contract
+
+One primary service, `3be38360-8c57-4f88-8836-1d8f82cade6e`, advertised every 500 ms with the name
+`FONY BITMAN`. All multi-byte values are little-endian. Protocol version 2.
+
+| Char (…`-8c57-4f88-8836-1d8f82cade6e`) | Name | Props | Security | Size | Spec |
+|---|---|---|---|---|---|
+| `3be38361` | STATUS | read, notify | open | 10 B | SPEC-BLE P3 + SPEC-IDLE Q2 |
+| `3be38362` | SETTINGS | read, write | encrypted | 20 B (16 B v1 accepted on write) | SPEC-BLE P4 + SPEC-IDLE Q1 |
+| `3be38363` | PADS | read, notify | encrypted | 13 B | SPEC-BLE P5 |
+| `3be38364` | COMMAND | write | encrypted | 1 B (`01` reset settings, `02` forget all phones) | SPEC-BLE P6 |
+| `3be38365` | INFO | read | open | 40 B (build, slot, image state, OTA state, version) | SPEC-OTA T1 |
+| `3be38366` | OTA_CONTROL | read, write, notify | encrypted | commands in, 6 B status out | SPEC-OTA T2/T4, G3 |
+| `3be38367` | OTA_DATA | write without response | encrypted | offset + up to 508 B | SPEC-OTA T3, G2 |
+
+**Pairing and security:**
+
+- LE Secure Connections, Just Works, bonding.
+- New phones can pair only while the 60 s pairing window is open (Play held 3 s). Bonded phones reconnect any
+  time.
+- A link that isn't encrypted within 30 s is dropped.
+- Encrypted characteristics trigger pairing on first access.
+
+**Test vectors** (P7, W1–W5) exist for every encoding. The C++, Dart and Python implementations must all reproduce
+them. If you change the protocol, add vectors first.
+
+**Extending the protocol:**
+
+- **New setting:** append bytes, bump the version (v3), and keep decoding older lengths as the firmware does for
+  v1. Update the three implementations (`badge_settings.cpp`, `protocol.dart`, `badgectl.py`) and the vectors.
+- **New characteristic:** add its UUID in `badge_link.dart` `connect()` → `servicesWithCharacteristicsToDiscover`,
+  or iOS will never discover it (gotcha 4). Raise the service handle count too.
+- **GATT changes and iPhones:** the badge sends Service Changed to bonded phones automatically. An iPhone that
+  still has a stale table needs Forget This Device plus pairing again; the app explains this when INFO is missing.
+
+## 6. Firmware updates (OTA)
+
+**User flow:** app → Settings → Badge firmware → Update. Takes about 1.5–2.5 min for 1.16 MB.
+
+**The sequence (`SPEC-OTA.md`, with amendments G1–G15):**
+
+1. BEGIN carries size, SHA-256 and build. It's refused while music plays, if the size is wrong, if the link isn't
+   encrypted, or if the running image isn't yet valid.
+2. The badge asks for a 6 s supervision timeout. It erases each 4 KB sector just before writing it.
+3. DATA chunks are each up to MTU−7 bytes. The phone keeps at most 8 chunks unacknowledged.
+4. END triggers verification: hash of what was received, ESP-IDF's image check, re-read and hash of the flash.
+   Only then does the badge switch its boot slot and restart.
+5. The new image runs **on probation**. It's kept only when BLE is up and 30 s healthy **and** the app has
+   reconnected and sent CONFIRM. Otherwise it rolls back to the previous image: after 90 s without BLE health, or
+   10 min without CONFIRM.
+
+**Verified on hardware:**
+
+- Full updates 2→3 and 3→6.
+- Rollback of an unconfirmed build 7 back to 6, exactly 10 minutes after boot.
+- Settings and bonds survive.
+
+**Not yet tested on hardware:**
+
+- Power cut mid-transfer.
+- BEGIN while music plays (unit-tested only).
+- A second phone during an update.
+
+**Making a release:**
+
+1. Run `Software/tools/bundle_firmware.sh` (next build number) or `bundle_firmware.sh N`. It rewrites
+   `fw_version.h`, builds, and writes `badge_app/assets/firmware/badge.{bin,json}`. Those two files are gitignored
+   build products.
+2. Build the app and ship it. The app offers the update when its bundled build is newer than the badge's.
+3. From a Mac: `badgectl.py ota Software/badge_app/assets/firmware/badge.bin`. It reads the `.json` next to the
+   `.bin`.
+
+**Trust model:** unsigned. Any bonded phone can install any image (G1). Signed firmware would be a separate
+project.
+
+## 7. The app (`Software/badge_app`)
+
+| File | What |
+|---|---|
+| `lib/protocol.dart` | Pure Dart protocol: UUIDs, `BadgeSettings` (v2, v1 decode), `BadgeStatus`, `PadReadings`, limits table, OTA packets, `BadgeInfo`, `OtaStatus`, `FirmwareManifest` |
+| `lib/badge_link.dart` | `BadgeLink` interface; `ReactiveBleBadgeLink` (real); `FakeBadgeLink` (in-memory badge, including a simulated OTA target) for tests |
+| `lib/ota_updater.dart` | The update sequence (independent of the UI, tested with the fake) |
+| `lib/screens/scan_screen.dart` | Finds badges and connects; explains pairing refusals |
+| `lib/screens/badge_screen.dart` | Lights tab (music modes, idle animations and sliders), Pads tab (live touch tuning), Settings tab (volume step, reset, forget phones, firmware section) |
+| `lib/screens/firmware_section.dart` | Badge vs bundled version, Update/Reinstall, progress screen |
+| `test/` | Protocol vectors, link, screens, updater (74 tests) |
+
+**Building and installing on an iPhone from the command line:**
+
+```sh
+cd Software/badge_app && flutter build ios --release
+xcrun devicectl device install app --device <devicectl id> build/ios/iphoneos/Runner.app
+```
+
+- **Install only, don't launch from the Mac** (gotcha 2).
+- **Signing:** needs an Apple Development certificate for team TLYZS5M3LM. Flutter refuses to sign without one.
+  Create it once with `xcodebuild … -allowProvisioningUpdates DEVELOPMENT_TEAM=TLYZS5M3LM build`.
+- **Alternative:** the owner's `whalenet` repo has `scripts/xcode/ios-build.sh`, which builds a pushed branch,
+  signs and installs.
+
+## 8. badgectl (`Software/tools/badgectl.py`)
+
+A `uv run` script using `bleak`.
+
+| Command | Does |
+|---|---|
+| `status`, `get`, `set name=value…` | Read status, read all settings, change settings |
+| `mode rainbow`, `idle twinkle` | Choose the music mode or the idle animation |
+| `pads` | Live touch readings, for tuning thresholds |
+| `reset`, `forget` | Reset settings; forget all paired phones |
+| `info` | Firmware version and update state |
+| `ota FILE.bin` | Install a firmware image |
+| `selftest` | Check against the protocol vectors, no badge needed |
+
+The first use pairs: hold Play for 3 s first.
+
+## 9. Gotchas we hit (read these before debugging)
+
+1. **The app must call `WidgetsFlutterBinding.ensureInitialized()` before creating the BLE link.**
+   `FlutterReactiveBle` talks to the platform when it's constructed. Without the call, release builds show a blank
+   screen and never ask for Bluetooth permission. Fixed in `main.dart`; don't move the link creation earlier.
+2. **Don't launch debug builds on the iPhone from the Mac (`flutter run`, `devicectl … launch`).** When the
+   debugger fails to attach (common on iOS 27), the app process stays frozen. iOS then shows a white screen for
+   every later launch, even of new installs, until the phone restarts. Install from the Mac; open the app by hand.
+3. **After a USB flash, BLE sometimes didn't advertise until one more reset.** The stack reported "advertising
+   started", but nothing was on air. This wasn't seen after OTA restarts. If the app can't find the badge after a
+   flash, power-cycle the badge. Root cause unknown.
+4. **List every characteristic in `connectToDevice(servicesWithCharacteristicsToDiscover:)`.** iOS discovers only
+   those. Missing ones look exactly like "the badge doesn't have it".
+5. **Arduino-ESP32's BLE library sends a write response *before* `onWrite()` runs.** Write responses are not
+   acknowledgements of your processing. OTA therefore uses its own acknowledgements (G2).
+6. **Flash writes and erases starve Bluetooth.** A 3 s up-front erase made the iPhone drop the link. Use
+   incremental erase (`OTA_WITH_SEQUENTIAL_WRITES`, G14) and a long supervision timeout (G15), and never do large
+   flash work in a BLE callback.
+7. **This Mac couldn't see the badge's adverts at all late in the project** (the phone could). We couldn't fix
+   it: the Mac held no pairing, and toggling Bluetooth didn't help. `badgectl` worked earlier the same week. Use
+   another computer or the app if you hit this.
+8. **Use NimBLE? No.** It cannot coexist with Bluedroid Classic, which A2DP needs.
+9. **The status the app reads must be fresh after every chunk** (G13). A stale count at the last partial
+   notification group made the app time out at 96%.
+10. **`SCANNER`/`BREATHE` (rules R9/R10) are retired.** Idle animations replaced them; old tests were amended or
+    removed with the rule that replaced them.
+
+## 10. How we worked (keep doing this)
+
+1. **Spec first, with numbered rules.** Each feature has a SPEC file whose rules carry IDs (R, C, D, E, Q, T, G…).
+   Review findings become dated amendments, not silent edits.
+2. **A second model reviews the spec before coding.** GPT-6 found real gaps every time: RNG coupling, flow
+   control, rollback baseline, GATT cache.
+3. **Independent acceptance tests.** They're written from the spec alone, without seeing the code. They caught
+   implementation bugs the author's own tests missed.
+4. **Hardware tests close the loop.** Every OTA fix in G13–G15 came from watching the serial log during a real
+   update.
+5. **Pure logic stays pure C++ or Dart behind interfaces,** so it's tested in milliseconds on a computer. Only thin
+   glue touches ESP-IDF or CoreBluetooth.
+
+## 11. Constraints for new features (do not break these)
+
+- **R1 power cap:** r+g+b ≤ 255 per pixel, in every state. Only 8 logical pixels; no stereo or left/right effects
+  without a hardware change.
+- **Renderer:** deterministic, wrap-safe (uint32 millis), no allocation, writes all pixels every frame.
+- **Threads:** BLE and A2DP callbacks hand off to `loop()` or the OTA task. No flash, NeoPixel or renderer calls
+  in callbacks.
+- **Audio first:** BLE features must not cause audio dropouts. A2DP plus BLE coexistence was measured with no
+  dropouts at 500 ms advertising; re-measure if you add heavy BLE traffic.
+- **Flash:** stay well under 1.9 MB per slot (OTA needs two). **RAM:** watch heap low-water while streaming.
+- **Compatibility:** keep decoding older settings blobs, add test vectors for every format change, and keep the
+  three implementations in step.
+- **OTA safety:** never mark an image valid outside the health check; never commit before full verification;
+  keep CONFIRM in the app's update flow.
+
+## 12. Ideas the current contracts already support
+
+- **More idle animations:** add to `IdleAnim` and `drawIdle()` with exact integer rules (follow E3–E9), and add
+  names in the app and badgectl. Protocol limit: `idleAnim` 0..N, with cycle as N+1.
+- **User-designed colours or palettes:** new settings bytes (protocol v3) consumed by the renderer.
+- **Clock-based quiet hours:** the app sets the time on connect; needs a new command or characteristic. Note the
+  badge has no RTC.
+- **Badge-to-badge effects over BLE advertising:** link budget and coexistence need measuring.
+- **Equaliser or bass boost:** the audio path passes through `audioLevelReader`; DSP costs CPU in the Bluetooth
+  task, so measure.
+- **Android release:** builds, but is untested on a device; check the BLE permissions in the manifest.
+- **OTA hardening:** test power cuts, music during updates and a second phone; consider signed images.
+- **Mac/PC tool parity:** a desktop UI over the same protocol.
