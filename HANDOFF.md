@@ -89,7 +89,7 @@ cd Software/led_fx_tests; S=../DC32_Cnet_Badge
 for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p test_v3; do
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 572 app tests
+cd ../badge_app && flutter analyze && flutter test        # 576 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -261,7 +261,7 @@ Behaviour rules: `Software/led_fx_tests/SPEC-APP.md`. Look: `Docs/app-design/DES
 | `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, palettes, storage, pad calibration, and `phone_access.dart` (Bluetooth permission and system pages; the native half is `MainActivity.kt` and `AppDelegate.swift`) |
 | `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, the badge illustration (drawn in code, board millimetres), LED views and the LED preview |
 | `lib/screens/` | Connect, the first-run sound step (`sound_screen.dart`, also the prompt on Live), Live, Studio (palette and its editor, music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
-| `test/` | Protocol vectors, link, screens, player, palettes, updater, phone and background, sound connection, small screens (572 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
+| `test/` | Protocol vectors, link, screens, player, palettes, updater, phone and background, sound connection, small screens, icon files (576 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
 | `tool/` | `make_icons.py` draws the icon in every size; `check_android_release.sh` checks a release APK |
 
 Build, test and release steps are in `Software/badge_app/README.md`.

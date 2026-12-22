@@ -25,7 +25,10 @@ render every screen: `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart`
 
 ## Icon and launch screen
 
-`./tool/make_icons.py` (needs `uv`) draws the icon in every size. Change the picture there, not the PNG files. The launch
+`./tool/make_icons.py` (needs `uv`) draws the icon, the badge as a boombox, for iOS and Android. Change the picture
+there, not the PNG or XML files. There are three drawings: `detailed()`, `simple()` for sizes below 64 px, and the one-colour
+`silhouette()` for Android's themed icons. `./tool/make_icons.py --preview FILE.png` shows them at real sizes, under
+Android's masks and against its safe zone; `Docs/app-design/06-icon.png` is the current result. The launch
 screen is plain black: `ios/Runner/Base.lproj/LaunchScreen.storyboard` and
 `android/app/src/main/res/values*/styles.xml`.
 

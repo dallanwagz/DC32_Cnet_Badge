@@ -219,10 +219,11 @@ Everything short of signing and store submission. No change to firmware or proto
 
 - SR1 The display name is "Fony Bitman" on both platforms. Bundle id `com.dallanwagz.fonyBitman`, team `TLYZS5M3LM` and
   applicationId `com.dallanwagz.fony_bitman` do not change.
-- SR2 The icon is the LED meter on black: two sticks of 8 pixels showing the same level (as on the badge), lit pixels in
-  `accent`, a peak pixel in `text`, unlit pixels in `surface2`. `tool/make_icons.py` draws every size from one
-  description. iOS icons have no alpha channel. Android has an adaptive icon (with a monochrome layer) whose
-  picture stays inside the 66 dp safe circle, and square icons for Android 7.
+- SR2 (amended 2026-12-22; it was the LED meter) The icon is the badge on black: a green boombox with its handle, speakers,
+  cassette and both LED sticks, lit in `accent` with a peak in `text`. `tool/make_icons.py` writes every file. Below 64 px
+  it uses a simpler drawing with fewer and larger parts. iOS icons have no alpha channel. Android has an adaptive icon on
+  black, whose picture stays inside the 66 dp safe circle, a monochrome layer that is one single-colour silhouette with
+  holes, and square icons for Android 7.
 - SR3 From the tap on the icon to the first frame the screen is plain black, in light and dark system themes, on both
   platforms. No logo and no white.
 
