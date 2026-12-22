@@ -1,0 +1,112 @@
+# Fony Bitman app: design system
+
+The source of truth is the Paper file "Fony Bitman app"
+(https://app.paper.design/file/01MAFPER511VWD58150TAC8GAV). The four screenshots in this folder are a
+snapshot of it. If the Paper MCP tools are available, read exact values from the file
+(`get_computed_styles`, `get_jsx`); otherwise use the values below.
+
+| Screen | Image | Replaces |
+|---|---|---|
+| Connect | `01-connect.jpg` | `scan_screen.dart` |
+| Live (home) | `02-live.jpg` | Lights tab, top half |
+| Studio | `03-studio.jpg` | Lights tab sliders, idle animations |
+| Device | `04-device.jpg` | Pads tab, Settings tab, firmware section |
+
+## Direction
+
+A hi-fi cassette deck front panel. The badge is a Walkman parody, so the app is a black instrument panel
+with one orange accent. The only other colour on screen is the LED colours themselves. The 8-pixel LED
+meter is the hero of every screen.
+
+The bar to clear: this is the app for a $150 RGB Bluetooth speaker. Controls respond on the same frame as
+the finger, nothing blocks on the radio, and every state (searching, pairing, reconnecting, updating,
+failed) has a designed screen with plain words.
+
+## Tokens
+
+| Token | Value | Use |
+|---|---|---|
+| `bg` | `#000000` | Screen ground |
+| `surface` | `#161616` | Panels, slider tracks, cards |
+| `surface2` | `#242424` | Raised controls, unlit pixels, inactive slider fill |
+| `line` | `#2E2E2E` | 1 px dividers |
+| `text` | `#F4F1EA` | Primary text, primary button fill, brightness fill |
+| `muted` | `#9A9A9A` | Secondary text, inactive icons |
+| `accent` | `#FF5A1F` | The single accent: selected mode, active tab, switches, eyebrow labels, update card |
+| `ok` | `#3DDC84` | Connected dot only |
+| `danger` | `#FF6B6B` | Destructive row text only |
+
+Text on `accent` and on `text` fills is `#000000`.
+
+Radius: 10 (pixels), 18–20 (cards, sliders), 24–28 (hero cards), 999 (buttons, chips).
+Spacing: 4, 8, 12, 16, 24, 32. Screen side padding is 24.
+
+## Type
+
+Bundle the fonts as assets (all three are OFL). Do not fetch fonts at run time.
+
+| Role | Font | Size / line | Weight | Tracking |
+|---|---|---|---|---|
+| Display | Archivo | 44–46 / 44–48 | 800 | −0.03 em |
+| Card title | Archivo | 26 / 28 | 800 | −0.02 em |
+| Item title | Archivo | 17–18 | 700 | 0 |
+| Body | Inter | 16 / 23 | 400–500 | 0 |
+| Secondary | Inter | 14 / 20 | 400 | 0 |
+| Button | Inter | 16–17 | 600 | 0 |
+| Eyebrow label | JetBrains Mono, upper case | 12 | 500 | +0.16 em |
+| Readout (numbers) | JetBrains Mono | 15 | 500 | 0 |
+
+Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `FEEL`), not headings.
+
+## Components
+
+- **LED meter.** Two mirrored vertical sticks of 8 rounded pixels (26 px, radius 8, gap 7) on a `surface`
+  capsule. Lit pixels glow (blur 18, the pixel colour at 60%). Unlit pixels are `surface2`. Pixel 0 of the
+  hardware is at the top; a bar grows upward. The meter animates at 60 fps from a Dart preview of the
+  selected mode, and from the badge's own frames when the firmware provides them.
+- **LED strip.** The same 8 pixels laid out horizontally, used in Studio as the palette preview.
+- **Mode card.** 112 × 92, radius 18, a 4-dot mini preview and the name. Selected: `accent` fill, black
+  text. They sit in a horizontally scrolling rail that bleeds off the right edge.
+- **Fill slider.** Control-centre style: 64 high, radius 20, the fill is the value. Label left, mono
+  readout right. Drag anywhere on it. Used for brightness and volume on Live.
+- **Line slider.** 6 px track, 22 px thumb, label and human-readable value above (`Snappy`, `0.6 s`), not
+  raw numbers. Used for tuning in Studio.
+- **Palette swatch.** 64 px circle with the palette gradient, name below. Selected: 2 px `text` ring with
+  a 3 px black gap.
+- **Row.** 16 px label, optional 14 px `muted` description, value and chevron right, 1 px `line` divider.
+  No boxed cards around lists.
+- **Primary button.** 60 high, radius 999, `text` fill, black label. One per screen.
+- **Update card.** `accent` fill, black text, black button. The only large area of accent in the app,
+  shown only when an update is available.
+- **Tab bar.** Live, Studio, Device. Active is `accent`; 1 px `line` on top.
+- **Link chip.** Top right of Live: dot plus `Connected`, `Reconnecting…` or `Offline`.
+
+## Behaviour
+
+- **Optimistic controls.** A drag updates the UI and the preview at once. Writes to the badge are
+  coalesced (latest value wins, at most about 10 per second while dragging, always a final write on
+  release). The firmware saves 2 s after the last change, so dragging does not wear flash.
+- **Haptics.** Selection click on mode and palette change, light impact at slider ends and on switches,
+  success and error notifications for pairing and updates.
+- **Motion.** 150–250 ms, ease-out, for selection and screen changes. The mode card selection and the hero
+  title change together. Respect the OS reduce-motion setting (the meter still shows, without glow pulse).
+- **Connection.** Remember the last badge and reconnect on launch without showing Connect. While
+  reconnecting, keep the last screen, dim the controls and show `Reconnecting…` in the link chip. Connect
+  is shown for first run, after Forget, or when reconnection fails for a while.
+- **Words.** Plain and short. Say what happens to the badge (`If anything goes wrong, your badge keeps the
+  old version`). No protocol words (`GATT`, `bond`, `characteristic`) in the UI.
+- **Accessibility.** Every control has a semantic label and value; sliders are adjustable with VoiceOver
+  and TalkBack; touch targets are at least 44 pt; text scales to at least 130% without clipping.
+
+## Feature map
+
+Items marked (fw) need firmware that is being added in parallel; the UI must hide or disable them when
+the connected badge does not report support, never show a dead control.
+
+- **Live:** live LED meter, current mode name and one-line description, mode rail, brightness, volume
+  and mute (fw: set from the app), now-playing title and artist with play/pause/skip (fw).
+- **Studio / Music:** palette choice and custom colours (fw), fall speed, peak hold, comet speed, beat
+  sensitivity, beat flash (fw). Presets saved in the app.
+- **Studio / Idle:** idle animation grid with previews, speed, cycle time, idle brightness.
+- **Device:** firmware update card and progress, touch pads (live readings, guided calibration), sleep
+  timer (fw), dim when idle (fw), paired phones, volume pad step, reset, about.
