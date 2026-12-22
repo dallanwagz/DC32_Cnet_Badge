@@ -204,8 +204,8 @@ class _StudioScreenState extends State<StudioScreen> {
   Widget _presets(BadgeSettings s) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
         Padding(
           padding: const EdgeInsets.fromLTRB(kSide, 14, 12, 0),
-          child: SizedBox(
-            height: 44,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
             child: Row(children: <Widget>[
               const Expanded(child: Eyebrow('Your presets')),
               if (_c.presets.isNotEmpty)

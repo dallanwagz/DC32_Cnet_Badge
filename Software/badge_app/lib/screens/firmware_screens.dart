@@ -32,7 +32,7 @@ Future<void> startUpdate(
         'Updating takes a few minutes.',
     confirmLabel: reinstall ? 'Reinstall' : 'Update now',
   );
-  if (!yes || !context.mounted) return;
+  if (!yes || !context.mounted || !controller.connected) return;
   await openPage<void>(context, OtaScreen(controller: controller, bundle: bundle, sleep: sleep));
 }
 

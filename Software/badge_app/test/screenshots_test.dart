@@ -33,6 +33,7 @@ void main() {
       FakeBadgeLink(badges: const <FoundBadge>[badgeA], status: now ?? status(idleAnim: 5))
         ..infoBuild = 6
         ..infoVersion = '6-ab12cd3'
+        ..nowPlaying = const NowPlaying(title: 'Night Drive', artist: 'The Capacitors')
         ..setStoredSettings(settings ?? BadgeSettings(brightness: 158, fallPxPerS: 50));
 
   testWidgets('connect', (tester) async {
@@ -60,6 +61,21 @@ void main() {
     await settle(tester);
     await tapKey(tester, 'mode-card-4');
     await _shot(tester, '02d-live-spectrum');
+  });
+
+  testWidgets('live: firmware without the player link', (tester) async {
+    await pumpApp(tester, withoutPlayer(link()));
+    await _shot(tester, '02e-live-older-firmware');
+  });
+
+  testWidgets('sleep timer', (tester) async {
+    await pumpApp(tester, link());
+    await tapKey(tester, 'tab-device');
+    await tapKey(tester, 'row-sleep');
+    await tester.tap(find.text('30 min'));
+    await settle(tester);
+    await tapKey(tester, 'row-sleep');
+    await _shot(tester, '04f-sleep-timer');
   });
 
   testWidgets('live: reconnecting', (tester) async {

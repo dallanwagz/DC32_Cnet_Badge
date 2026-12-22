@@ -18,8 +18,8 @@ update sequence (V3, G2..G15) and its CONFIRM step are unchanged.
   the idle animation showing now.
 - U4 "Minutes per animation" is shown only while Cycle all is selected.
 - U5 Capabilities: a control that needs newer firmware (volume and mute from the app, now playing and transport,
-  palettes, beat flash, sleep timer, dim when idle) exists only when the app holds a working port for it. Today
-  there are none, so none of them is shown. A disabled placeholder is never shown.
+  palettes, beat flash, sleep timer, dim when idle) exists only when the app holds a working port for it. See section P
+  for the ones that have one now. A disabled placeholder is never shown.
 - U6 The mode rail shows min(STATUS modes, modes the app knows). A selected mode the app has no name for is shown as
   "Mode N" (N counted from 1) and never crashes.
 - U7 PADS is subscribed only while the Touch pads page is open and the badge is connected.
@@ -132,3 +132,60 @@ update sequence (V3, G2..G15) and its CONFIRM step are unchanged.
 - M13 (U6, L6; band modes of SPEC.md, 2026-12-22) Until STATUS has been read the rail shows the first four modes (Y12).
   The preview draws Spectrum, Bass pulse and Mirror by SPEC.md M2..M6 from eight simulated band levels
   (`SimulatedMusic.band`). Tested: bass pulse is one colour per frame, mirror is symmetric about the middle.
+
+## P. Player features (2026-12-22; replaces the "today there are none" of U5 for these; client of SPEC-PLAYER.md)
+
+- P1 After SETTINGS was read (so the phone is paired) the app reads PLAYER, then subscribes to PLAYER, and to
+  NOW_PLAYING if its bit is set. A badge without PLAYER, or a failed read, means no capabilities. Each control is
+  shown only when its own bit is set. While the link is lost the last capabilities stay, dimmed like every control
+  (N2); connecting to a badge starts again from nothing known about it.
+- P2 Subscriptions belong to a link generation (M5) and end with it, before a firmware update, and on "Forget all phones".
+  Before an update the command being written is waited for, like a settings write (M1).
+- P3 Volume slider: the finger's value shows at once. Writes are at most one per 100 ms, one at a time, latest wins, and
+  the released value is always written (as W1..W3). After the release the slider keeps that value until STATUS reports
+  it, or 1500 ms after the last write; then it shows STATUS. A failed write shows STATUS and says so once.
+- P4 Mute and play/pause are toggles on the badge, so they are sent once per tap, never repeated or merged, and the
+  screen changes when STATUS does. Commands are written one at a time in tap order.
+- P5 The now-playing card is shown when transport or now playing is supported and an A2DP source is connected. Title, then
+  artist (else album). With no metadata it says "Playing" or "Paused". The buttons need the transport bit. The "Sound"
+  row (U3) is left out only while the volume slider and the card show the same facts.
+- P6 Live meter: LED_FRAME is subscribed only while Live is on screen, the app is in the foreground and the badge is
+  connected with the bit set (N21). Frames arrive bottom first and are flipped to L1 order; a frame without exactly 8
+  pixels is ignored. Each new frame is blended from the shown one over 100 ms. With no frame for 2500 ms, or with no
+  support, the meter shows the preview (L3).
+- P7 While badge frames are shown and the badge is showing idle animations, the title is that animation's name, so the
+  words match the lights. The mode rail still shows the selected music mode.
+- P8 Sleep timer (Device): Off, 15, 30, 45, 60, 90 or 120 minutes; 0x25 or 0x26. The row shows the minutes left, rounded
+  up and counted down on the phone from the last PLAYER value, "Fading out" or "Asleep". While fading or asleep,
+  choosing Off wakes the lights. Live says "Asleep" instead of its usual line while the badge sleeps.
+- P9 PLAYER is read again when the app comes back to the foreground, because timers stop while the phone sleeps it.
+
+Amendments to P (review by Gemini 4 Hydrogen, 2026-12-22, because GPT-6 could not be reached; these override P1..P9):
+
+- PA1 (P2..P4, P8) All player commands (0x20..0x26) share one queue, one write at a time, in order. A new volume replaces a
+  waiting one only when that is the newest entry, so a mute after a drag stays after it. Reset, forget and an update
+  first drop what waits and let the running command finish. *Rejected:* one queue for SETTINGS and COMMAND together;
+  they are different characteristics, their order does not matter, and the BLE library queues operations itself.
+- PA2 (P9) The read on return happens only while connected and not updating. If it fails, what was known stays.
+- PA3 (P1) Capabilities, track and sleep state are kept while reconnecting to the same badge, until PLAYER has been read
+  again; they are cleared when a different badge becomes ready, on the Connect screen and after forgetting.
+- PA4 (P3) STATUS can end the hold, and the 1500 ms start, only once the last volume write has finished. A failed write
+  during a drag leaves the slider under the finger.
+- PA5 (P7, P8, L7) Asleep comes before the idle title, and "Live on badge" (Studio) is not shown while asleep. While
+  fading, everything stays as it was.
+- PA6 (P7) An animation without a name is shown as "Animation N" (N counted from 1).
+- PA7 (P5) The Sound row is left out only when the card has its play/pause button, which shows playing or paused.
+  Metadata without any text counts as no metadata.
+- PA8 (P6) The preview is shown until the first valid frame; an error on the frame stream counts as no frames.
+- PA9 (P4, P8) A failed command drops the ones waiting behind it and is reported once in plain words.
+
+Code review findings (Gemini 4 Hydrogen in place of GPT-6, 2026-12-22):
+
+- PA10 (M4) After a reset the old values are stale at once: an edit made before the read-back reads first. Reset and
+  forget do nothing when the link was lost while they waited.
+- PA11 (M1) From the start of an update until STATUS and SETTINGS have been read again the app counts as reconnecting, so
+  "Try again" and the controls wait for that.
+- PA12 (N3) Only one series of reconnect attempts runs; a new one ends the old one's timers.
+- PA13 (N6) When a scan ends by itself (Bluetooth switched off), the next one starts after 2 s and reports the problem.
+- PA14 (L7) Mute counts only while an A2DP source is connected, as in the firmware.
+- PA15 Firmware details belong to one badge and are cleared when another becomes ready.

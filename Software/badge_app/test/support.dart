@@ -36,6 +36,9 @@ BadgeStatus status({
       idleAnim: idleAnim,
     );
 
+/// Firmware from before the player link.
+FakeBadgeLink withoutPlayer(FakeBadgeLink link) => link..playerState = PlayerState.unsupported;
+
 /// A phone that already knows badge A.
 MemoryStore rememberedStore() => MemoryStore(<String, String>{'badge': '{"id":"A","name":"FONY BITMAN"}'});
 

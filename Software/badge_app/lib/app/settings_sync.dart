@@ -10,6 +10,11 @@ import '../protocol.dart';
 ///
 /// Edits mark the bytes they change. A write sends the newest value known from the badge with only the marked bytes
 /// replaced, so a change made on the badge itself is not undone by an unrelated edit in the app.
+/// The link went away while [SettingsSync.exclusive] was waiting.
+class SyncDetachedException implements Exception {
+  const SyncDetachedException();
+}
+
 class SettingsSync {
   SettingsSync({
     required this.read,
@@ -122,11 +127,13 @@ class SettingsSync {
   /// Afterwards the settings are read again.
   Future<void> exclusive(Future<void> Function() action) async {
     await quiesce();
+    if (!_attached) throw const SyncDetachedException();
     try {
       await action();
     } finally {
       if (_attached) {
         _paused = false;
+        _stale = true; // an edit made before the read-back must not bring old values back
         _scheduleReadBack();
       }
     }
@@ -226,6 +233,7 @@ class SettingsSync {
           _gapTimer = null;
           _run();
         });
+        recovering = false; // a new write gets its own recovery read
         await send(_decode(bytes));
         if (_pump != me) return;
         _base = bytes;
@@ -237,7 +245,7 @@ class SettingsSync {
         _forget(wanted);
         if (_dirty.isEmpty) _final = _readBackDue = false;
         _recompute();
-        if (hadEdits || !recovering) onError(error);
+        if (!_paused && (hadEdits || !recovering)) onError(error);
         // One recovery read, then wait for the next edit (M6).
         _stale = hadEdits && !recovering;
         recovering = true;

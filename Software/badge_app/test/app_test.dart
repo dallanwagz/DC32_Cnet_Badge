@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:fony_bitman/app/extras.dart';
+import 'package:fony_bitman/app/player.dart';
 import 'package:fony_bitman/app/store.dart';
 import 'package:fony_bitman/badge_link.dart';
 import 'package:fony_bitman/protocol.dart';
@@ -14,6 +14,7 @@ import 'package:fony_bitman/screens/device_screen.dart';
 import 'package:fony_bitman/screens/home_shell.dart';
 import 'package:fony_bitman/ui/catalog.dart';
 import 'package:fony_bitman/ui/components.dart';
+import 'package:fony_bitman/ui/led_preview.dart';
 import 'package:fony_bitman/ui/led_views.dart';
 import 'package:fony_bitman/ui/sliders.dart';
 
@@ -21,17 +22,6 @@ import 'support.dart';
 
 FakeBadgeLink _badge({BadgeStatus? now}) =>
     FakeBadgeLink(badges: const <FoundBadge>[badgeA], status: now ?? status());
-
-class _Volume implements VolumeControl {
-  final List<(int, bool)> volumes = <(int, bool)>[];
-  final List<bool> mutes = <bool>[];
-
-  @override
-  void setMuted(bool muted) => mutes.add(muted);
-
-  @override
-  void setVolume(int volume, {required bool done}) => volumes.add((volume, done));
-}
 
 /// Counts open PADS subscriptions.
 class _PadsLink extends FakeBadgeLink {
@@ -233,7 +223,7 @@ void main() {
     });
 
     testWidgets('shows everything STATUS reports (U3)', (tester) async {
-      final link = _badge();
+      final link = withoutPlayer(_badge());
       await pumpApp(tester, link);
       expect(find.text('LIVE · MUSIC'), findsOneWidget);
       expect(find.text('Playing · Volume 45%'), findsOneWidget);
@@ -284,20 +274,179 @@ void main() {
       expect(find.textContaining('doesn’t know this phone'), findsOneWidget);
       expect(tester.widget<Text>(find.byKey(const Key('hero-title'))).data, 'Gradient');
     });
+  });
 
-    testWidgets('volume, mute and transport appear only with a port (U5)', (tester) async {
-      await pumpApp(tester, _badge());
+  group('Player (section P)', () {
+    testWidgets('old firmware: no volume, transport, card or sleep timer (P1)', (tester) async {
+      await pumpApp(tester, withoutPlayer(_badge()));
+      for (final key in const <String>['volume-slider', 'mute-button', 'play-button', 'track-title']) {
+        expect(find.byKey(Key(key)), findsNothing, reason: key);
+      }
+      expect(find.text('Sound'), findsOneWidget);
+      await tapKey(tester, 'tab-device');
+      expect(find.byKey(const Key('row-sleep')), findsNothing);
+    });
+
+    testWidgets('each control needs its own bit (P1, PA7)', (tester) async {
+      final link = _badge()..playerState = const PlayerState(capabilities: 0x04);
+      link.nowPlaying = const NowPlaying(title: 'Song');
+      await pumpApp(tester, link);
+      expect(find.text('Song'), findsOneWidget);
+      expect(find.byKey(const Key('play-button')), findsNothing);
       expect(find.byKey(const Key('volume-slider')), findsNothing);
-      expect(find.byKey(const Key('mute-button')), findsNothing);
-      await tester.pumpWidget(const SizedBox());
+      expect(find.text('Sound'), findsOneWidget);
+    });
 
-      final volume = _Volume();
-      await pumpApp(tester, _badge(), extras: (_, _, _) => BadgeExtras(volume: volume));
+    testWidgets('track, transport and mute (P4, P5)', (tester) async {
+      final link = _badge();
+      await pumpApp(tester, link);
+      expect(find.text('Playing'), findsOneWidget); // no metadata
+      link.pushNowPlaying(const NowPlaying(duration: Duration(minutes: 3)));
+      await settle(tester, 100);
+      expect(find.text('Playing'), findsOneWidget);
+      link.pushNowPlaying(const NowPlaying(title: 'Déjà Vu', artist: 'CSNY'));
+      await settle(tester, 100);
+      expect(find.text('Déjà Vu'), findsOneWidget);
+      expect(find.text('CSNY'), findsOneWidget);
+      expect(find.text('Sound'), findsNothing);
+      for (final key in const <String>['play-button', 'next-button', 'previous-button', 'mute-button']) {
+        await tapKey(tester, key);
+      }
+      expect(link.commandWrites, <List<int>>[[0x20], [0x21], [0x22], [0x23]]);
+      expect(find.text('MUTED'), findsOneWidget);
+      link.pushStatus(status(a2dp: false, playing: false));
+      await settle(tester, 100);
+      expect(find.byKey(const Key('play-button')), findsNothing); // the badge would ignore it
+      expect(find.text('No phone playing'), findsOneWidget);
+    });
+
+    testWidgets('dragging the volume writes ten times a second at most and ends on the released value (P3)',
+        (tester) async {
+      final link = _badge();
+      await pumpApp(tester, link);
+      final slider = find.byKey(const Key('volume-slider'));
+      await tester.ensureVisible(slider);
+      await tester.pump();
+      final finger = await tester.startGesture(tester.getCenter(slider));
+      for (var i = 0; i < 50; i++) {
+        await finger.moveBy(const Offset(1.5, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(link.commandWrites.length, inInclusiveRange(6, 10));
+      final shown = tester.widget<FillSlider>(slider).value;
+      await finger.up();
+      await settle(tester);
+      expect(link.commandWrites.last, <int>[0x24, shown]);
+      expect(tester.widget<FillSlider>(slider).value, shown);
+      await settle(tester, 1500); // the hold after a release
+      link.pushStatus(status(volume: 20)); // the phone's own volume keys
+      await settle(tester, 100);
+      expect(tester.widget<FillSlider>(slider).value, 20);
+    });
+
+    testWidgets('a volume the badge never reports is given up after 1.5 s (P3)', (tester) async {
+      final link = _DeafLink();
+      await pumpApp(tester, link);
       await tester.drag(find.byKey(const Key('volume-slider')), const Offset(60, 0));
-      await tapKey(tester, 'mute-button');
-      expect(volume.volumes.last.$2, isTrue);
-      expect(volume.volumes.last.$1, greaterThan(57));
-      expect(volume.mutes, <bool>[true]);
+      await settle(tester, 1000);
+      expect(tester.widget<FillSlider>(find.byKey(const Key('volume-slider'))).value, greaterThan(57));
+      await settle(tester, 1000);
+      expect(tester.widget<FillSlider>(find.byKey(const Key('volume-slider'))).value, 57);
+    });
+
+    testWidgets('a failed command is explained once (PA9)', (tester) async {
+      final link = _badge();
+      await pumpApp(tester, link);
+      link.refusePairing = true;
+      await tapKey(tester, 'play-button');
+      expect(find.textContaining('doesn’t know this phone'), findsOneWidget);
+    });
+
+    testWidgets('live frames: only while Live shows, flipped, preview when they stop (P6, PA8)', (tester) async {
+      final link = _badge();
+      await pumpApp(tester, link);
+      LedMeter meter() => tester.widget<LedMeter>(find.byType(LedMeter));
+      expect(link.ledFramesSubscribed, isTrue);
+      expect(meter().source, isA<PreviewLedSource>());
+      link.pushFrame(const LedFrame(<int>[1, 2, 3])); // not eight pixels
+      await settle(tester, 100);
+      expect(meter().source, isA<PreviewLedSource>());
+      link.pushFrame(const LedFrame(<int>[0xFF0000, 0, 0, 0, 0, 0, 0, 0x0000FF]));
+      await settle(tester, 300);
+      expect(meter().source, isA<BadgeFrameSource>());
+      final frame = meter().source.frameAt(1 << 50);
+      expect((frame.pixels.first, frame.pixels.last), (0x0000FF, 0xFF0000)); // top, bottom
+      await settle(tester, 2600);
+      expect(meter().source, isA<PreviewLedSource>());
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      expect(link.ledFramesSubscribed, isFalse);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await settle(tester, 100);
+      expect(link.ledFramesSubscribed, isTrue);
+      await tapKey(tester, 'tab-device');
+      expect(link.ledFramesSubscribed, isFalse);
+      await tapKey(tester, 'tab-live');
+      expect(link.ledFramesSubscribed, isTrue);
+    });
+
+    testWidgets('with live frames the title follows the idle animation (P7, PA6)', (tester) async {
+      final link = _badge(now: status(a2dp: false, playing: false, idleAnim: 5));
+      await pumpApp(tester, link);
+      String title() => tester.widget<Text>(find.byKey(const Key('hero-title'))).data!;
+      expect(title(), 'Gradient');
+      link.pushFrame(LedFrame(List<int>.filled(8, 0x401000)));
+      await settle(tester, 300);
+      expect(title(), 'Fire');
+      expect(find.text('LIVE · IDLE'), findsOneWidget);
+      link.pushStatus(status(a2dp: false, playing: false, idleAnim: 11));
+      await settle(tester, 300);
+      expect(title(), 'Animation 12');
+    });
+
+    testWidgets('sleep timer: set, count down, asleep, wake (P8, PA5)', (tester) async {
+      final link = _badge();
+      await pumpApp(tester, link);
+      await tapKey(tester, 'tab-device');
+      await tapKey(tester, 'row-sleep');
+      await tester.tap(find.text('30 min'));
+      await settle(tester);
+      expect(link.commandWrites.last, <int>[0x25, 30]);
+      expect(find.text('30 min left'), findsOneWidget);
+      await settle(tester, 61000);
+      expect(find.text('29 min left'), findsOneWidget);
+      link.pushPlayerState(const PlayerState(capabilities: 0x1F, sleepState: SleepState.asleep, sleepMinutesSet: 30));
+      link.pushStatus(status(playing: false));
+      await settle(tester, 100);
+      expect(find.text('Asleep'), findsOneWidget);
+      await tapKey(tester, 'tab-live');
+      expect(find.text('ASLEEP'), findsOneWidget);
+      await tapKey(tester, 'tab-device');
+      await tapKey(tester, 'row-sleep');
+      await tester.tap(find.text('Wake the lights'));
+      await settle(tester);
+      expect(link.commandWrites.last, <int>[0x26]);
+      expect(find.text('Off'), findsOneWidget);
+    });
+
+    testWidgets('while reconnecting the controls stay, dimmed; an older badge then removes them (PA3)', (tester) async {
+      final link = _badge();
+      await pumpApp(tester, link);
+      link
+        ..connectError = const BadgeLinkException('gone')
+        ..dropLink();
+      await settle(tester);
+      expect(link.ledFramesSubscribed, isFalse);
+      expect(find.byKey(const Key('volume-slider')), findsOneWidget);
+      link
+        ..connectError = null
+        ..playerState = PlayerState.unsupported;
+      await settle(tester, 5000);
+      expect(find.text('Connected'), findsOneWidget);
+      expect(find.byKey(const Key('volume-slider')), findsNothing);
     });
   });
 
@@ -486,6 +635,7 @@ void main() {
       await settleReal(tester);
       expect(find.text('All done'), findsOneWidget);
       expect(link.otaControlWrites.last, <int>[otaCommandConfirm]);
+      expect(link.ledFramesSubscribed, isFalse);
       expect(link.infoBuild, 7);
       await tapKey(tester, 'ota-done-button');
       expect(find.byType(UpdateCard), findsNothing);
@@ -575,6 +725,14 @@ void main() {
       expect(haptics, <Object?>['HapticFeedbackType.selectionClick']);
     });
   });
+}
+
+/// Takes commands but never changes its volume.
+class _DeafLink extends FakeBadgeLink {
+  _DeafLink() : super(badges: const <FoundBadge>[badgeA], status: status());
+
+  @override
+  Future<void> writeCommand(List<int> bytes) async => commandWrites.add(bytes);
 }
 
 class _NoBluetooth extends FakeBadgeLink {

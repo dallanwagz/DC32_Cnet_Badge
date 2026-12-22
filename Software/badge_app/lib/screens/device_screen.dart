@@ -2,7 +2,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app/badge_controller.dart';
 import '../app/extras.dart';
+import '../app/player.dart';
 import '../protocol.dart';
+import '../ui/catalog.dart';
 import '../ui/components.dart';
 import '../ui/icons.dart';
 import '../ui/sliders.dart';
@@ -63,6 +65,14 @@ class DeviceScreen extends StatelessWidget {
               description: 'Live readings and calibration',
               onTap: () => openPage<void>(context, PadsPage(controller: c)),
             ),
+            if (c.player.hasSleepTimer)
+              AppRow(
+                key: const Key('row-sleep'),
+                label: 'Sleep timer',
+                description: 'Stops the music and turns the lights off',
+                value: _sleepText(c.player),
+                onTap: () => _choose(context, _sleepChoice(c.player)),
+              ),
             for (final choice in c.extras.deviceChoices)
               AppRow(
                 label: choice.label,
@@ -154,6 +164,28 @@ class DeviceScreen extends StatelessWidget {
           ),
         ),
       );
+
+  static String _sleepText(PlayerSync player) => switch (player.sleepState) {
+        SleepState.off => 'Off',
+        SleepState.running => '${minutesText(player.sleepMinutesLeft)} left',
+        SleepState.fading => 'Fading out',
+        SleepState.asleep => 'Asleep',
+      };
+
+  static ChoiceSetting _sleepChoice(PlayerSync player) {
+    const minutes = <int>[0, ...PlayerSync.sleepChoices];
+    return ChoiceSetting(
+      label: 'Sleep timer',
+      options: <String>[
+        player.sleepState == SleepState.asleep ? 'Wake the lights' : 'Off',
+        for (final m in PlayerSync.sleepChoices) minutesText(m),
+      ],
+      selected: player.sleepState == SleepState.off || player.sleepState == SleepState.running
+          ? minutes.indexOf(player.sleepMinutesSet)
+          : -1,
+      onSelect: (i) => player.setSleep(minutes[i]),
+    );
+  }
 
   void _choose(BuildContext context, ChoiceSetting choice) => showModalBottomSheet<void>(
         context: context,

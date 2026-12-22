@@ -59,6 +59,10 @@ ModeInfo modeInfo(int mode) => mode >= 0 && mode < musicModes.length
 String idleName(int anim) =>
     anim >= 0 && anim < idleAnimationNames.length ? idleAnimationNames[anim] : 'Cycle all';
 
+/// The animation STATUS says is showing, which is never "Cycle all" (PA6).
+String shownIdleName(int anim) =>
+    anim >= 0 && anim < idleAnimationNames.length ? idleAnimationNames[anim] : 'Animation ${anim + 1}';
+
 /// The six touch pads, in pad order (P4).
 const List<String> padLabels = <String>['Play', 'Rewind', 'Forward', 'Volume down', 'Volume up', 'Mute'];
 

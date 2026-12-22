@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../app/badge_controller.dart';
-import '../app/extras.dart';
+import '../app/player.dart';
 import '../protocol.dart';
 import '../ui/catalog.dart';
 import '../ui/components.dart';
@@ -25,9 +25,36 @@ class LiveScreen extends StatefulWidget {
 class _LiveScreenState extends State<LiveScreen> {
   late final PreviewLedSource _preview = PreviewLedSource(settings: widget.controller.settings);
 
-  String _eyebrow(BadgeStatus? s) {
+  // N21, P6: frames only while this screen can be seen
+  late final AppLifecycleListener _lifecycle =
+      AppLifecycleListener(onHide: () => _watch(false), onShow: () => _watch(true));
+  bool _watching = false;
+
+  void _watch(bool on) {
+    if (on == _watching) return;
+    _watching = on;
+    on ? widget.controller.player.watchFrames() : widget.controller.player.unwatchFrames();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle;
+    _watch(true);
+  }
+
+  @override
+  void dispose() {
+    _watch(false);
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  String _eyebrow(BadgeStatus? s, {required bool idle}) {
     final c = widget.controller;
     if (!c.connected || s == null) return 'Not connected';
+    if (c.player.asleep) return 'Asleep';
+    if (idle) return 'Live · Idle';
     if (!s.a2dpConnected) return 'No music';
     if (s.muted) return 'Muted';
     return s.playing ? 'Live · Music' : 'Paused';
@@ -45,9 +72,13 @@ class _LiveScreenState extends State<LiveScreen> {
     final c = widget.controller;
     final settings = c.settings;
     final status = c.status;
-    final extras = c.extras;
+    final player = c.player;
     _preview.settings = settings;
     final mode = modeInfo(settings.mode);
+    // P7: with the badge's own frames the words follow what the lights show
+    final idle = player.framesLive && c.idleShowing && status != null;
+    final title = idle ? shownIdleName(status.idleAnim) : mode.name;
+    final card = status != null && status.a2dpConnected && (player.hasTransport || player.hasNowPlaying);
     return ListView(
       key: const PageStorageKey<String>('live'),
       padding: const EdgeInsets.only(bottom: 16),
@@ -79,24 +110,24 @@ class _LiveScreenState extends State<LiveScreen> {
                 layoutBuilder: (current, previous) =>
                     Stack(alignment: Alignment.bottomLeft, children: <Widget>[...previous, ?current]),
                 child: Padding(
-                  key: ValueKey<int>(settings.mode),
+                  key: ValueKey<String>(title),
                   padding: const EdgeInsets.only(right: 16, bottom: 4),
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: 10, children: <Widget>[
-                    Eyebrow(_eyebrow(status), color: AppColors.accent, header: false),
+                    Eyebrow(_eyebrow(status, idle: idle), color: AppColors.accent, header: false),
                     FittedBox(
                       fit: BoxFit.scaleDown,
                       child: Semantics(
-                          header: true, child: Text(mode.name, key: const Key('hero-title'), style: AppText.hero)),
+                          header: true, child: Text(title, key: const Key('hero-title'), style: AppText.hero)),
                     ),
                     ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 190),
-                      child: Text(mode.description, style: AppText.secondary),
+                      child: Text(idle ? 'Your lights while nothing is playing.' : mode.description, style: AppText.secondary),
                     ),
                   ]),
                 ),
               ),
             ),
-            LedMeter(source: extras.liveFrames ?? _preview, semanticLabel: '${mode.name} on the badge lights'),
+            LedMeter(source: player.framesLive ? player.frames : _preview, semanticLabel: '$title on the badge lights'),
           ]),
         ),
         LinkGate(
@@ -130,15 +161,18 @@ class _LiveScreenState extends State<LiveScreen> {
                   onChanged: (v) => c.edit((s) => s.brightness = v, done: false),
                   onEnd: (v) => c.edit((s) => s.brightness = v),
                 ),
-                if (extras.volume case final volume? when status != null)
+                if (player.hasVolume && status != null)
                   Padding(
                     padding: const EdgeInsets.only(top: 12),
-                    child: VolumeRow(volume: volume, status: status),
+                    child: VolumeRow(player: player, status: status),
                   ),
-                if (extras.transport case final transport?)
-                  Padding(padding: const EdgeInsets.only(top: 12), child: NowPlayingRow(transport: transport)),
+                if (card)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: NowPlayingRow(player: player, status: status),
+                  ),
                 const SizedBox(height: 6),
-                AppRow(label: 'Sound', value: _sound(status)),
+                if (!(card && player.hasTransport && player.hasVolume)) AppRow(label: 'Sound', value: _sound(status)),
                 AppRow(
                   label: 'When idle',
                   // STATUS[9] is the animation showing now, also while cycling (SPEC-IDLE Q2)
@@ -154,61 +188,36 @@ class _LiveScreenState extends State<LiveScreen> {
   }
 }
 
-/// Volume and mute, only with firmware that lets the app set them (U5).
-class VolumeRow extends StatefulWidget {
-  const VolumeRow({super.key, required this.volume, required this.status});
+/// Volume and mute (P3, P4).
+class VolumeRow extends StatelessWidget {
+  const VolumeRow({super.key, required this.player, required this.status});
 
-  final VolumeControl volume;
+  final PlayerSync player;
   final BadgeStatus status;
 
-  @override
-  State<VolumeRow> createState() => _VolumeRowState();
-}
-
-class _VolumeRowState extends State<VolumeRow> {
-  /// The finger's value; null when the badge's own value is shown.
-  int? _dragged;
-
-  static const FieldLimits _limits = FieldLimits(0, 127, 64, 'Volume');
-
-  @override
-  void didUpdateWidget(VolumeRow old) {
-    super.didUpdateWidget(old);
-    if (old.status.volume != widget.status.volume && !_dragging) _dragged = null;
-  }
-
-  bool _dragging = false;
+  static const FieldLimits _limits = FieldLimits(0, maxVolume, 64, 'Volume');
 
   @override
   Widget build(BuildContext context) {
-    final muted = widget.status.muted;
+    final muted = status.muted;
     return Row(spacing: 12, children: <Widget>[
       Expanded(
         child: FillSlider(
           key: const Key('volume-slider'),
           label: 'Volume',
-          value: _dragged ?? widget.status.volume.clamp(0, 127),
+          value: player.volume(status.volume),
           limits: _limits,
           valueText: volumePercent,
           fill: AppColors.surface2,
           onFill: AppColors.text,
-          onChanged: (v) {
-            setState(() {
-              _dragging = true;
-              _dragged = v;
-            });
-            widget.volume.setVolume(v, done: false);
-          },
-          onEnd: (v) {
-            _dragging = false;
-            widget.volume.setVolume(v, done: true);
-          },
+          onChanged: (v) => player.setVolume(v, done: false),
+          onEnd: (v) => player.setVolume(v, done: true),
         ),
       ),
       Pressable(
         key: const Key('mute-button'),
         label: muted ? 'Unmute' : 'Mute',
-        onTap: () => widget.volume.setMuted(!muted),
+        onTap: player.toggleMute,
         child: Container(
           width: 64,
           height: 64,
@@ -222,32 +231,47 @@ class _VolumeRowState extends State<VolumeRow> {
   }
 }
 
-/// Title, artist and transport buttons, only with firmware that reports them (U5).
+/// Title, artist and transport buttons (P5).
 class NowPlayingRow extends StatelessWidget {
-  const NowPlayingRow({super.key, required this.transport});
+  const NowPlayingRow({super.key, required this.player, required this.status});
 
-  final Transport transport;
+  final PlayerSync player;
+  final BadgeStatus status;
 
-  Widget _button(String label, AppIcon icon, VoidCallback onTap) => Pressable(
+  Widget _button(String key, String label, AppIcon icon, VoidCallback onTap) => Pressable(
+        key: Key(key),
         label: label,
         onTap: onTap,
         child: SizedBox.square(dimension: 44, child: Center(child: AppIconView(icon, size: 20))),
       );
 
   @override
-  Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.fromLTRB(20, 12, 8, 12),
-        decoration: BoxDecoration(color: AppColors.surface, borderRadius: BorderRadius.circular(20)),
-        child: Row(children: <Widget>[
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[
-              Text(transport.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: AppText.itemTitle),
-              Text(transport.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: AppText.secondary),
-            ]),
-          ),
-          _button('Previous track', AppIcon.rewind, transport.previous),
-          _button('Play or pause', AppIcon.play, transport.playPause),
-          _button('Next track', AppIcon.forward, transport.next),
-        ]),
-      );
+  Widget build(BuildContext context) {
+    final track = player.track;
+    final texts = <String>[
+      for (final t in <String>[track.title, track.artist, track.album])
+        if (t.isNotEmpty) t,
+    ];
+    return Container(
+      constraints: const BoxConstraints(minHeight: 68),
+      padding: const EdgeInsets.fromLTRB(20, 12, 8, 12),
+      decoration: BoxDecoration(color: AppColors.surface, borderRadius: BorderRadius.circular(20)),
+      child: Row(children: <Widget>[
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[
+            Text(texts.isEmpty ? (status.playing ? 'Playing' : 'Paused') : texts.first,
+                key: const Key('track-title'), maxLines: 1, overflow: TextOverflow.ellipsis, style: AppText.itemTitle),
+            if (texts.length > 1)
+              Text(texts[1], maxLines: 1, overflow: TextOverflow.ellipsis, style: AppText.secondary),
+          ]),
+        ),
+        if (player.hasTransport) ...<Widget>[
+          _button('previous-button', 'Previous track', AppIcon.rewind, player.previous),
+          _button('play-button', status.playing ? 'Pause' : 'Play', status.playing ? AppIcon.pause : AppIcon.play,
+              player.playPause),
+          _button('next-button', 'Next track', AppIcon.forward, player.next),
+        ],
+      ]),
+    );
+  }
 }

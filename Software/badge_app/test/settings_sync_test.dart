@@ -184,6 +184,30 @@ void main() {
     });
   });
 
+  test('PA10 an edit right after a reset does not bring the old values back', () => _run((t, r) {
+        r.sync.edit((s) => s.mode = 3);
+        ms(t, 50);
+        r.sync.exclusive(() async => r.badge = BadgeSettings.defaults());
+        ms(t, 50);
+        r.sync.edit((s) => s.brightness = 90);
+        ms(t, 1000);
+        expect(r.badge.mode, 0);
+        expect(r.badge.brightness, 90);
+      }));
+
+  test('PA10 no exclusive command after the link was lost', () => _run((t, r) {
+        r.sync.edit((s) => s.mode = 3);
+        var ran = false;
+        Object? error;
+        r.sync.exclusive(() async => ran = true).catchError((Object e) {
+          error = e;
+        });
+        r.sync.detach();
+        ms(t, 100);
+        expect(ran, isFalse);
+        expect(error, isA<SyncDetachedException>());
+      }));
+
   test('M5 after a detach nothing is written and old results are ignored', () => _run((t, r) {
         r.sync.edit((s) => s.brightness = 100);
         ms(t, 5);
