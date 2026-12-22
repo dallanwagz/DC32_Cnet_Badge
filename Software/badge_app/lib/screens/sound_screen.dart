@@ -7,7 +7,7 @@ import '../ui/components.dart';
 import '../ui/tokens.dart';
 import 'connect_screen.dart' show WaitingCard;
 
-/// How this phone connects to the badge for music, which only its own Bluetooth settings can do (AC1, AC4).
+/// How this phone connects to the badge for music, which only its own Bluetooth settings can do (AC4, AC5).
 class SoundSteps extends StatelessWidget {
   const SoundSteps({super.key, required this.phone});
 
@@ -33,7 +33,7 @@ class SoundSteps extends StatelessWidget {
   }
 }
 
-/// On Live, where volume and now playing are once there is audio (AC1).
+/// On Live, between the title and the modes. Compact, so that it is never below the fold (AC1).
 class SoundPrompt extends StatelessWidget {
   const SoundPrompt({super.key, required this.phone});
 
@@ -41,21 +41,24 @@ class SoundPrompt extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.all(20),
-        decoration: BoxDecoration(color: AppColors.surface, borderRadius: BorderRadius.circular(24)),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(color: AppColors.surface, borderRadius: BorderRadius.circular(20)),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
-          const Eyebrow('No music source', color: AppColors.accent, header: false),
-          const SizedBox(height: 6),
-          Semantics(header: true, child: const Text('Connect for sound', style: AppText.cardTitle)),
-          const SizedBox(height: 14),
-          SoundSteps(phone: phone),
+          Semantics(header: true, child: const Text('Connect for sound', style: AppText.itemTitle)),
+          const SizedBox(height: 4),
+          Text(
+            phone.isAndroid
+                ? 'Choose $badgeAdvertisedName in this phone’s Bluetooth settings, then play something.'
+                : 'On this phone, go to Settings > Bluetooth, choose $badgeAdvertisedName, then play something.',
+            style: AppText.secondary,
+          ),
           if (phone.isAndroid) ...<Widget>[
-            const SizedBox(height: 18),
+            const SizedBox(height: 10),
             PrimaryButton(
               key: const Key('bluetooth-settings-button'),
               label: 'Open Bluetooth settings',
               onTap: phone.openBluetoothSettings,
-              height: 52,
+              height: 44,
             ),
           ],
         ]),

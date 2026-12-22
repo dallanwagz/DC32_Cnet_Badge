@@ -325,21 +325,25 @@ of quota; these override SR1..SR17):
 The app's own connection carries no music. The phone plays to the badge over a second one (Classic Bluetooth, A2DP), which
 only the phone's Bluetooth settings can make. "Audio" below is STATUS a2dpConnected.
 
-- AC1 Live shows a prompt when STATUS has been read and there is no audio, with any firmware: eyebrow "No music source", title
-  "Connect for sound", and three steps: Bluetooth settings on this phone, choose FONY BITMAN, play something. It
-  is part of the page, in the place of volume and now playing, and blocks nothing. While the link is lost it stays,
-  dimmed like every control (N2).
+- AC1 Live shows a prompt when STATUS has been read and there is no audio, with any firmware: title "Connect for sound" and
+  one sentence with the three steps: Bluetooth settings on this phone, choose FONY BITMAN, play something. It is
+  part of the page, directly below the title and the meter and above the modes, and blocks nothing. While the link is
+  lost it stays, dimmed like every control (N2).
+  Without scrolling, all of it is visible at 390 x 844 and at 320 pt wide (320 x 568 and 320 x 640), at 100 % and 130 % text;
+  at 390 x 844 and 100 % the mode rail and the brightness slider are fully visible too. To make room the meter is
+  smaller while the prompt shows, and below 360 pt width the description under the title is left out.
+  (Amended 2026-12-22 on the coordinator's decision: the prompt was in the place of now playing, mostly below the fold.)
 - AC2 Without audio the volume slider, the mute button, the now-playing card and the "Sound" row are not shown. The badge ignores
   transport then, and a volume would change nothing that can be heard. The prompt is how U3's "audio link" is shown.
-- AC3 When STATUS reports audio the prompt gives way to those controls by itself, with the usual transition (none with reduce
+- AC3 When STATUS reports audio the prompt goes and those controls appear by themselves, with the usual transition (none with reduce
   motion) and one success haptic. That also holds when the change is only seen after a reconnect, which is the normal
   case: going to the phone's settings puts the app in the background (SR12). A badge that has audio from the start
   gives no haptic.
 - AC4 Android has a button that opens the system's Bluetooth settings, or the phone's main settings if there is no such page. An
-  iPhone offers no public way to open that page, so there is no button; the first step names the path
+  iPhone offers no public way to open that page, so there is no button; the text names the path
   "Settings > Bluetooth". The difference is decided by `PhonePort.isAndroid`.
 - AC5 First run, step 2 of 2: when a badge that was not the remembered one has just been paired on Connect and there is no
-  audio, the same steps fill the screen before Live opens, with "Skip for now". Holding Play and the phone's pairing
+  audio, the same steps, numbered, fill the screen before Live opens, with "Skip for now". Holding Play and the phone's pairing
   question together are step 1. The step ends by itself when STATUS reports audio (success haptic).
 - AC6 The phone remembers (S1) that audio was seen on a paired badge, at any time, or that the step was skipped. After that the
   step is never shown again, also not after "Forget all phones" or with another badge, and Connect no longer counts

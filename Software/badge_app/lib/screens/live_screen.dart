@@ -110,6 +110,7 @@ class _LiveScreenState extends State<LiveScreen> {
         : (idle ? 'Your lights while nothing is playing.' : mode.description);
     final audio = status != null && status.a2dpConnected;
     final prompt = status != null && !audio;
+    final narrow = MediaQuery.sizeOf(context).width < 360;
     final card = audio && (player.hasTransport || player.hasNowPlaying);
     return ListView(
       key: const PageStorageKey<String>('live'),
@@ -151,24 +152,47 @@ class _LiveScreenState extends State<LiveScreen> {
                       child: Semantics(
                           header: true, child: Text(title, key: const Key('hero-title'), style: AppText.hero)),
                     ),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 190),
-                      child: Text(description, style: AppText.secondary),
-                    ),
+                    if (!(prompt && narrow))
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 190),
+                        child: Text(description, style: AppText.secondary),
+                      ),
                   ]),
                 ),
               ),
             ),
-            LedMeter(
-              source: resting ? _dark : (player.framesLive ? player.frames : _preview),
-              semanticLabel: resting ? 'The badge lights are off' : '$title on the badge lights',
+            // Smaller while the prompt needs the room (AC1)
+            AnimatedContainer(
+              duration: motion(context),
+              curve: kEase,
+              height: prompt ? (narrow ? 140 : 168) : LedMeter.size.height,
+              child: FittedBox(
+                child: LedMeter(
+                  source: resting ? _dark : (player.framesLive ? player.frames : _preview),
+                  semanticLabel: resting ? 'The badge lights are off' : '$title on the badge lights',
+                ),
+              ),
             ),
           ]),
         ),
         LinkGate(
           controller: c,
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
-            const Padding(padding: EdgeInsets.fromLTRB(kSide, 30, kSide, 12), child: Eyebrow('Mode')),
+            _Swap(
+              child: prompt
+                  ? Padding(
+                      key: const Key('sound-prompt'),
+                      padding: const EdgeInsets.fromLTRB(kSide, 16, kSide, 0),
+                      child: SoundPrompt(phone: c.access.port),
+                    )
+                  : const SizedBox.shrink(key: Key('no-prompt')),
+            ),
+            AnimatedPadding(
+              duration: motion(context),
+              curve: kEase,
+              padding: EdgeInsets.fromLTRB(kSide, prompt ? 20 : 30, kSide, 12),
+              child: const Eyebrow('Mode'),
+            ),
             SingleChildScrollView(
               key: const PageStorageKey<String>('mode-rail'),
               scrollDirection: Axis.horizontal,
@@ -184,8 +208,10 @@ class _LiveScreenState extends State<LiveScreen> {
                   ),
               ]),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(kSide, 28, kSide, 0),
+            AnimatedPadding(
+              duration: motion(context),
+              curve: kEase,
+              padding: EdgeInsets.fromLTRB(kSide, prompt ? 16 : 28, kSide, 0),
               child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
                 FillSlider(
                   key: const Key('brightness-slider'),
@@ -197,24 +223,18 @@ class _LiveScreenState extends State<LiveScreen> {
                   onEnd: (v) => c.edit((s) => s.brightness = v),
                 ),
                 _Swap(
-                  child: prompt
-                      ? Padding(
-                          key: const Key('sound-prompt'),
-                          padding: const EdgeInsets.only(top: 12),
-                          child: SoundPrompt(phone: c.access.port),
-                        )
-                      : Column(key: const Key('sound-controls'), children: <Widget>[
-                          if (audio && player.hasVolume)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 12),
-                              child: VolumeRow(player: player, status: status),
-                            ),
-                          if (card)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 12),
-                              child: NowPlayingRow(player: player, status: status),
-                            ),
-                        ]),
+                  child: Column(key: ValueKey<bool>(audio), children: <Widget>[
+                    if (audio && player.hasVolume)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12),
+                        child: VolumeRow(player: player, status: status),
+                      ),
+                    if (card)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12),
+                        child: NowPlayingRow(player: player, status: status),
+                      ),
+                  ]),
                 ),
                 const SizedBox(height: 6),
                 if (!prompt && !(card && player.hasTransport && player.hasVolume)) AppRow(label: 'Sound', value: _sound(status)),
@@ -244,7 +264,7 @@ class _Swap extends StatelessWidget {
     final fade = AnimatedSwitcher(
       duration: motion(context),
       switchInCurve: kEase,
-      layoutBuilder: (current, previous) => Stack(alignment: Alignment.topCenter, children: <Widget>[
+      layoutBuilder: (current, previous) => Stack(alignment: Alignment.topCenter, clipBehavior: Clip.none, children: <Widget>[
         // The one that leaves neither takes touches nor keeps the height.
         for (final p in previous) Positioned(left: 0, right: 0, top: 0, child: IgnorePointer(child: p)),
         ?current,

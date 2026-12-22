@@ -9,6 +9,8 @@ import 'package:fony_bitman/badge_link.dart';
 import 'package:fony_bitman/screens/connect_screen.dart';
 import 'package:fony_bitman/screens/home_shell.dart';
 import 'package:fony_bitman/screens/sound_screen.dart';
+import 'package:fony_bitman/ui/components.dart';
+import 'package:fony_bitman/ui/led_views.dart';
 
 import 'support.dart';
 
@@ -41,14 +43,14 @@ Future<void> _pair(WidgetTester tester, FakeBadgeLink link, MemoryStore store, {
 
 void main() {
   group('Live', () {
-    testWidgets('the prompt takes the place of volume, now playing and Sound, and goes by itself (AC1..AC3)',
+    testWidgets('the prompt shows instead of volume, now playing and Sound, and goes by itself (AC1..AC3)',
         (tester) async {
       final haptics = _haptics(tester);
       final link = _badge();
       await pumpApp(tester, link);
       expect(_prompt, findsOneWidget);
-      expect(find.text('NO MUSIC SOURCE'), findsOneWidget);
-      expect(find.text('Choose FONY BITMAN.'), findsOneWidget);
+      expect(find.text('Connect for sound'), findsOneWidget);
+      expect(find.textContaining('Choose FONY BITMAN'), findsOneWidget);
       const controls = <String>['volume-slider', 'mute-button', 'play-button', 'track-title'];
       for (final key in controls) {
         expect(find.byKey(Key(key)), findsNothing, reason: key);
@@ -73,6 +75,33 @@ void main() {
       expect(find.byKey(const Key('volume-slider')), findsNothing);
       expect(haptics, hasLength(1));
     });
+
+    for (final (size, insets) in const <(Size, FakeViewPadding)>[
+      (Size(390, 844), FakeViewPadding(top: 59, bottom: 34)),
+      (Size(320, 568), FakeViewPadding(top: 20)),
+      (Size(320, 640), FakeViewPadding(top: 24, bottom: 24)),
+    ]) {
+      for (final android in const <bool>[true, false]) {
+        for (final scale in const <double>[1, 1.3]) {
+          final on = '${size.width.toInt()}x${size.height.toInt()}, ${android ? 'Android' : 'iPhone'}, $scale';
+          testWidgets('no scrolling needed to see all of it: $on (AC1)', (tester) async {
+            await pumpApp(tester, _badge(), size: size, textScale: scale, phone: FakePhone(isAndroid: android));
+            tester.view.padding = insets;
+            await settle(tester);
+            final fold = tester.getTopLeft(find.byType(AppTabBar)).dy;
+            final prompt = tester.getRect(_prompt);
+            final modes = tester.getRect(find.byKey(const Key('mode-card-0')));
+            expect(prompt.top, greaterThan(tester.getBottomLeft(find.byType(LedMeter)).dy));
+            expect(prompt.bottom, lessThanOrEqualTo(fold));
+            expect(modes.top, greaterThan(prompt.bottom));
+            if (size.width == 390 && scale == 1) {
+              expect(modes.bottom, lessThanOrEqualTo(fold));
+              expect(tester.getBottomLeft(find.byKey(const Key('brightness-slider'))).dy, lessThanOrEqualTo(fold));
+            }
+          });
+        }
+      }
+    }
 
     testWidgets('it blocks nothing: modes and brightness still work (AC1)', (tester) async {
       final link = _badge();
@@ -134,13 +163,13 @@ void main() {
     testWidgets('Android: a button', (tester) async {
       final phone = FakePhone();
       await pumpApp(tester, _badge(), phone: phone);
-      expect(find.text('Open Bluetooth settings on this phone.'), findsOneWidget);
+      expect(find.textContaining('in this phone’s Bluetooth settings'), findsOneWidget);
       await tapKey(tester, 'bluetooth-settings-button');
       expect(phone.calls, <String>['bluetooth settings']);
     });
 
     testWidgets('iPhone: the path as text and no button, on Live and in the first run', (tester) async {
-      final path = find.text('On this phone, go to Settings > Bluetooth.');
+      final path = find.textContaining('On this phone, go to Settings > Bluetooth');
       final link = _badge();
       final phone = FakePhone(isAndroid: false);
       await _pair(tester, link, MemoryStore(), phone: phone);

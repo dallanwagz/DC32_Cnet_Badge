@@ -112,9 +112,6 @@ void main() {
       await _shot(tester, '01$a-connect-sound$suffix');
       await tapKey(tester, 'skip-sound-button');
       await _shot(tester, '02$b-live-no-music$suffix');
-      await tester.drag(find.byType(ListView).first, const Offset(0, -600));
-      await settle(tester);
-      await _shot(tester, '02$b-live-no-music$suffix-scrolled');
     });
   }
 
