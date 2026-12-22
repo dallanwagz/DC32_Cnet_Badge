@@ -1,0 +1,659 @@
+/// The app's state: which badge, whether it can be reached, its settings and status (SPEC-APP N, W, S).
+library;
+
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import '../badge_link.dart';
+import '../ota_updater.dart';
+import '../protocol.dart';
+import 'extras.dart';
+import 'firmware_bundle.dart';
+import 'player.dart';
+import 'presets.dart';
+import 'screen_awake.dart';
+import 'settings_sync.dart';
+import 'store.dart';
+
+/// Which part of the app is on screen.
+enum AppPhase { loading, connect, home }
+
+/// The link as the chip on Live shows it.
+enum LinkState { connected, reconnecting, offline }
+
+/// What the Connect screen is doing.
+enum ConnectStage {
+  /// Looking for badges, or waiting for "Pair this badge".
+  ready,
+
+  /// Reading the settings, which makes the phone pair.
+  pairing,
+
+  /// The badge said no: its pairing window is closed.
+  refused,
+}
+
+/// The link of an operation went away before it finished.
+class LinkLostException implements Exception {
+  const LinkLostException();
+}
+
+/// A sentence for people about [error] (U9).
+String plainError(Object error) => switch (error) {
+      PairingRefusedException() => 'Your badge doesn’t know this phone. Hold Play for three seconds, then pair again.',
+      BluetoothNotReadyException(:final message) => message,
+      LinkLostException() || SyncDetachedException() || TimeoutException() => 'Lost touch with your badge. Move closer and try again.',
+      _ => 'That didn’t reach your badge. Please try again.',
+    };
+
+class BadgeController extends ChangeNotifier {
+  BadgeController({
+    required this.link,
+    required KeyValueStore store,
+    this.firmwareLoader = loadBundledFirmware,
+    this.extrasBuilder = noExtras,
+    this.screenAwake = const PhoneScreenAwake(),
+  }) : _store = AppStore(store) {
+    _sync = SettingsSync(
+      read: () => _guard(link.readSettings()),
+      send: (s) => _guard(link.sendSettings(s)),
+      onChanged: _changed,
+      onError: (e) {
+        if (_link == LinkState.connected) _say(plainError(e));
+      },
+      onReported: _store.saveSettings,
+    );
+    player = PlayerSync(
+      link: link,
+      onChanged: _changed,
+      onError: (e) {
+        if (connected) _say(plainError(e));
+      },
+    );
+    _linkSub = link.connectionChanges().listen((up) {
+      _linkUp = up;
+      if (!up) _onLost();
+    });
+  }
+
+  // N2..N4, N6
+  static const Duration offlineAfter = Duration(seconds: 20);
+  static const Duration giveUpAfter = Duration(seconds: 60);
+  static const Duration reprobeAfter = Duration(seconds: 2);
+  static const Duration pickAfter = Duration(milliseconds: 800);
+  static const Duration connectLimit = Duration(seconds: 20);
+  static const Duration callLimit = Duration(seconds: 8);
+
+  /// The person may need to answer the phone's pairing question.
+  static const Duration pairLimit = Duration(seconds: 60);
+
+  final BadgeLink link;
+  final BundledFirmwareLoader firmwareLoader;
+  final BadgeExtrasBuilder extrasBuilder;
+  final ScreenAwake screenAwake;
+  final AppStore _store;
+  late final SettingsSync _sync;
+
+  /// Volume, transport, sleep timer and live LED frames (section P).
+  late final PlayerSync player;
+  late final StreamSubscription<bool> _linkSub;
+
+  final StreamController<String> _messages = StreamController<String>.broadcast();
+
+  /// Short sentences to show once.
+  Stream<String> get messages => _messages.stream;
+
+  bool _disposed = false;
+  AppPhase _phase = AppPhase.loading;
+  LinkState _link = LinkState.reconnecting;
+  RememberedBadge? _badge;
+  BadgeStatus? _status;
+  BadgeInfo? _info;
+  bool _updatesUnavailable = false;
+  BundledFirmware? _bundle;
+  List<LightingPreset> _presets = <LightingPreset>[];
+  bool _updating = false;
+
+  /// The link's own last word; matters after an update, which hides losses from [_onLost].
+  bool _linkUp = false;
+
+  /// Every new or lost link gets a new number; work of an older one is ignored (M5).
+  int _generation = 0;
+  Completer<Never> _lost = Completer<Never>()..future.ignore();
+  StreamSubscription<BadgeStatus>? _statusSub;
+
+  AppPhase get phase => _phase;
+  LinkState get linkState => _link;
+  bool get connected => _link == LinkState.connected;
+  int get generation => _generation;
+  RememberedBadge? get badge => _badge;
+  BadgeSettings get settings => _sync.current;
+  BadgeStatus? get status => _status;
+  BadgeInfo? get info => _info;
+  bool get updating => _updating;
+
+  /// The badge has no update service, or the phone remembers an old view of the badge (SPEC-OTA G10).
+  bool get updatesUnavailable => _updatesUnavailable;
+  BundledFirmware? get bundle => _bundle;
+  List<LightingPreset> get presets => List<LightingPreset>.unmodifiable(_presets);
+  BadgeExtras get extras => extrasBuilder(link, _status, _info);
+
+  bool get updateAvailable =>
+      _info != null && _bundle != null && _bundle!.manifest.build > _info!.build;
+
+  /// The badge is showing its music mode now (L7).
+  bool get musicShowing {
+    final s = _status;
+    return connected && !player.asleep && s != null && s.a2dpConnected && s.playing && !s.muted;
+  }
+
+  /// The badge is showing an idle animation now (L7).
+  bool get idleShowing {
+    final s = _status;
+    return connected && !player.asleep && s != null && !(s.a2dpConnected && s.playing) && !(s.a2dpConnected && s.muted);
+  }
+
+  void _changed() {
+    if (!_disposed) notifyListeners();
+  }
+
+  void _say(String text) {
+    if (!_disposed) _messages.add(text);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Start, resume, end
+  // ---------------------------------------------------------------------------
+
+  Future<void> start() async {
+    _badge = await _store.loadBadge();
+    _presets = await _store.loadPresets();
+    final last = await _store.loadSettings();
+    if (_disposed) return;
+    if (last != null) _sync.show(last);
+    if (_badge == null) {
+      _showConnect();
+    } else {
+      _phase = AppPhase.home;
+      _reconnect();
+    }
+    _bundle = await firmwareLoader();
+    _changed();
+  }
+
+  /// The app came back to the foreground.
+  void resumed() {
+    if (_updating || _phase != AppPhase.home) return;
+    if (connected) {
+      refresh();
+      player.resumed();
+    } else {
+      _reconnect();
+    }
+  }
+
+  /// Looks whether the badge changed by itself (M7).
+  void refresh() => _sync.markStale();
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _generation++;
+    _sync.dispose();
+    player.dispose();
+    _statusSub?.cancel();
+    _linkSub.cancel();
+    _stopConnectScreen();
+    _stopReconnect();
+    _messages.close();
+    link.disconnect();
+    super.dispose();
+  }
+
+  // ---------------------------------------------------------------------------
+  // The link
+  // ---------------------------------------------------------------------------
+
+  /// Ends [call] when the link it uses is lost or [limit] passes.
+  Future<T> _guard<T>(Future<T> call, [Duration limit = callLimit]) =>
+      Future.any<T>(<Future<T>>[call.timeout(limit), _lost.future]);
+
+  /// A new link generation; whatever ran on the old one fails with [LinkLostException].
+  int _newGeneration() {
+    if (!_lost.isCompleted) _lost.completeError(const LinkLostException());
+    _lost = Completer<Never>()..future.ignore();
+    _statusSub?.cancel();
+    _statusSub = null;
+    player.detach();
+    return ++_generation;
+  }
+
+  void _onLost() {
+    if (_updating || _disposed) return;
+    final wasPairing = _stage == ConnectStage.pairing;
+    _newGeneration();
+    _sync.detach();
+    if (_phase == AppPhase.home) {
+      if (connected) _reconnect();
+    } else if (_phase == AppPhase.connect && !wasPairing) {
+      _probeLost();
+    }
+  }
+
+  /// Connects and reads STATUS, which needs no pairing. Returns false when another generation took over.
+  Future<bool> _open(String id, int generation) async {
+    await _guard(link.connect(id), connectLimit);
+    final status = await _guard(link.readStatus());
+    if (generation != _generation) return false;
+    _status = status;
+    _listenToStatus(generation);
+    return true;
+  }
+
+  void _listenToStatus(int generation) {
+    _statusSub?.cancel();
+    _statusSub = link.statusUpdates().listen(
+          (s) {
+            if (generation == _generation) _onStatus(s);
+          },
+          onError: (Object _) {}, // a lost link is reported by connectionChanges()
+        );
+  }
+
+  void _onStatus(BadgeStatus s) {
+    final before = _status;
+    _status = s;
+    player.reported(s);
+    if (_phase == AppPhase.connect) _pairingSeconds = s.pairingSecondsLeft;
+    if (connected && before != null) {
+      // M7: a change that is not an echo of our own setting means the pads were used.
+      final mode = s.mode != before.mode && s.mode != settings.mode;
+      final idle = s.idleAnim != before.idleAnim && s.idleAnim != settings.idleAnim;
+      if (mode || idle) _sync.markStale();
+    }
+    _changed();
+  }
+
+  /// SETTINGS was read: the badge is ours and ready (M5).
+  void _ready(RememberedBadge badge, BadgeSettings settings) {
+    _stopConnectScreen();
+    _stopReconnect();
+    if (badge.id != _badge?.id) {
+      player.forget();
+      _info = null;
+      _updatesUnavailable = false;
+    }
+    _badge = badge;
+    _store.saveBadge(badge);
+    _phase = AppPhase.home;
+    _link = LinkState.connected;
+    _sync.attach(settings);
+    _changed();
+    unawaited(_readInfo(_generation));
+    unawaited(player.attach());
+  }
+
+  Future<void> _readInfo(int generation) async {
+    BadgeInfo? info;
+    var unavailable = false;
+    try {
+      info = await _guard(link.readInfo());
+    } on OtaUnavailableException {
+      unavailable = true;
+    } catch (_) {
+      // Keep what is known; the firmware page offers to look again.
+      return;
+    }
+    if (generation != _generation) return;
+    _info = info;
+    _updatesUnavailable = unavailable;
+    _changed();
+  }
+
+  Future<void> refreshInfo() => _readInfo(_generation);
+
+  // ---------------------------------------------------------------------------
+  // Reconnecting (N2..N5)
+  // ---------------------------------------------------------------------------
+
+  Timer? _offlineTimer;
+  Timer? _giveUpTimer;
+  Timer? _retryTimer;
+
+  /// Goes up with every start and stop, so that a superseded attempt does not schedule another one.
+  int _reconnectSession = 0;
+
+  void _stopReconnect() {
+    _reconnectSession++;
+    _offlineTimer?.cancel();
+    _giveUpTimer?.cancel();
+    _retryTimer?.cancel();
+  }
+
+  void _reconnect() {
+    _stopReconnect();
+    _link = LinkState.reconnecting;
+    _offlineTimer = Timer(offlineAfter, () {
+      _link = LinkState.offline;
+      _changed();
+    });
+    _giveUpTimer = Timer(giveUpAfter, () => _showConnect(outOfReach: true));
+    _changed();
+    _attempt(0);
+  }
+
+  Future<void> _attempt(int n) async {
+    final badge = _badge;
+    if (badge == null) return;
+    final generation = _newGeneration();
+    final session = _reconnectSession;
+    try {
+      if (!await _open(badge.id, generation)) throw const LinkLostException();
+      final settings = await _guard(link.readSettings(), const Duration(seconds: 15));
+      if (generation != _generation) throw const LinkLostException();
+      _ready(badge, settings);
+    } on PairingRefusedException {
+      if (generation != _generation) return;
+      _showConnect(refused: FoundBadge(id: badge.id, name: badge.name, rssi: 0));
+    } catch (_) {
+      if (_disposed || session != _reconnectSession || _phase != AppPhase.home || connected || _updating) return;
+      // A loss during the attempt bumps the generation too; both ways lead to the next attempt.
+      _retryTimer?.cancel();
+      _retryTimer = Timer(Duration(seconds: const <int>[1, 2, 4, 5][n.clamp(0, 3)]), () => _attempt(n + 1));
+    }
+  }
+
+  /// The link chip was tapped while not connected.
+  void lookForBadges() {
+    if (!connected && !_updating) _showConnect(outOfReach: true);
+  }
+
+  // ---------------------------------------------------------------------------
+  // The Connect screen (N4..N6, M8)
+  // ---------------------------------------------------------------------------
+
+  StreamSubscription<List<FoundBadge>>? _scanSub;
+  Timer? _scanTimer;
+  Timer? _pickTimer;
+  Timer? _probeTimer;
+  Timer? _countdown;
+  List<FoundBadge> _found = <FoundBadge>[];
+  FoundBadge? _selected;
+  ConnectStage _stage = ConnectStage.ready;
+  String? _bluetoothProblem;
+  bool _outOfReach = false;
+  bool _autoPaired = false;
+  bool _probed = false;
+  int _pairingSeconds = 0;
+
+  /// Badges nearby, strongest first.
+  List<FoundBadge> get found => _found;
+  FoundBadge? get selected => _selected;
+  ConnectStage get stage => _stage;
+
+  /// Bluetooth is off or not allowed: what to do about it.
+  String? get bluetoothProblem => _bluetoothProblem;
+
+  /// The remembered badge could not be reached.
+  bool get outOfReach => _outOfReach;
+
+  /// Seconds left in which the selected badge accepts new phones; 0 when closed or not known.
+  int get pairingSeconds => _pairingSeconds;
+
+  void _showConnect({bool outOfReach = false, FoundBadge? refused}) {
+    _stopReconnect();
+    _stopConnectScreen();
+    _newGeneration();
+    _sync.detach();
+    player.forget();
+    unawaited(link.disconnect());
+    _phase = AppPhase.connect;
+    _link = LinkState.offline;
+    _status = null;
+    _stage = refused == null ? ConnectStage.ready : ConnectStage.refused;
+    _found = refused == null ? <FoundBadge>[] : <FoundBadge>[refused];
+    _selected = refused;
+    _outOfReach = outOfReach;
+    _autoPaired = refused != null;
+    _bluetoothProblem = null;
+    _pairingSeconds = 0;
+    _countdown = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_pairingSeconds == 0) return;
+      _pairingSeconds--;
+      _changed();
+    });
+    _changed();
+    _scan();
+  }
+
+  void _scan() {
+    _scanSub?.cancel();
+    _scanSub = link.scan().listen(_onFound, onError: (Object e) {
+      _bluetoothProblem = e is BluetoothNotReadyException ? e.message : null;
+      _changed();
+    }, onDone: () {
+      // A scan ends when Bluetooth is switched off; the next one says so, or finds badges again.
+      _scanTimer = Timer(reprobeAfter, _scan);
+    });
+  }
+
+  void _stopConnectScreen() {
+    _scanSub?.cancel();
+    _scanSub = null;
+    _scanTimer?.cancel();
+    _pickTimer?.cancel();
+    _pickTimer = null;
+    _probeTimer?.cancel();
+    _countdown?.cancel();
+  }
+
+  void _onFound(List<FoundBadge> badges) {
+    _bluetoothProblem = null;
+    final all = <String, FoundBadge>{
+      ...?_selectedById,
+      for (final b in badges) b.id: b,
+    };
+    _found = all.values.toList()..sort((a, b) => b.rssi.compareTo(a.rssi));
+    if (_selected case final s?) _selected = all[s.id];
+    _changed();
+
+    final remembered = badges.where((b) => b.id == _badge?.id).firstOrNull;
+    if (remembered != null && !_autoPaired && _stage == ConnectStage.ready) {
+      _autoPaired = true;
+      _pickTimer?.cancel();
+      _selected = remembered;
+      unawaited(pair());
+      return;
+    }
+    if (_selected == null) {
+      _pickTimer ??= Timer(pickAfter, () {
+        _pickTimer = null;
+        if (_selected == null && _found.isNotEmpty) _select(_found.first);
+      });
+    }
+  }
+
+  Map<String, FoundBadge>? get _selectedById =>
+      _selected == null ? null : <String, FoundBadge>{_selected!.id: _selected!};
+
+  /// The person picked [badge]: from now on the remembered one no longer connects by itself (N10).
+  void select(FoundBadge badge) {
+    if (_stage == ConnectStage.pairing) return;
+    _autoPaired = true;
+    _select(badge);
+  }
+
+  void _select(FoundBadge badge) {
+    if (_selected?.id != badge.id) _pairingSeconds = 0;
+    _selected = badge;
+    _stage = ConnectStage.ready;
+    _changed();
+    unawaited(_probe());
+  }
+
+  /// Connects to the selected badge to show whether it is ready to pair.
+  Future<void> _probe() async {
+    final badge = _selected;
+    if (badge == null || _phase != AppPhase.connect || _stage == ConnectStage.pairing) return;
+    _probeTimer?.cancel();
+    _probed = false;
+    final generation = _newGeneration();
+    try {
+      if (!await _open(badge.id, generation)) return;
+      _probed = true;
+      _pairingSeconds = _status!.pairingSecondsLeft;
+      _changed();
+    } catch (_) {
+      if (generation == _generation) _probeLost();
+    }
+  }
+
+  void _probeLost() {
+    _probed = false;
+    _probeTimer?.cancel();
+    _probeTimer = Timer(reprobeAfter, _probe);
+  }
+
+  /// "Pair this badge": reads SETTINGS, which makes the phone pair.
+  Future<void> pair() async {
+    final badge = _selected;
+    if (badge == null || _stage == ConnectStage.pairing || _phase != AppPhase.connect) return;
+    _probeTimer?.cancel();
+    _autoPaired = true;
+    _stage = ConnectStage.pairing;
+    _changed();
+    final reuse = _probed && link.deviceId == badge.id;
+    final generation = reuse ? _generation : _newGeneration();
+    _probed = false;
+    try {
+      if (!reuse && !await _open(badge.id, generation)) throw const LinkLostException();
+      final settings = await _guard(link.readSettings(), pairLimit);
+      if (generation != _generation) throw const LinkLostException();
+      unawaited(HapticFeedback.successNotification());
+      _ready(RememberedBadge(badge.id, badge.name), settings);
+      _stage = ConnectStage.ready;
+    } catch (error) {
+      if (_disposed || _phase != AppPhase.connect) return;
+      unawaited(HapticFeedback.errorNotification());
+      _stage = error is PairingRefusedException ? ConnectStage.refused : ConnectStage.ready;
+      if (error is! PairingRefusedException) _say(plainError(error));
+      _changed();
+      _probeLost();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Settings, presets, commands
+  // ---------------------------------------------------------------------------
+
+  /// Changes settings: on screen now, on the badge soon (W1..W3).
+  void edit(void Function(BadgeSettings s) change, {bool done = true}) => _sync.edit(change, done: done);
+
+  void savePreset(String name) {
+    _presets = <LightingPreset>[
+      for (final p in _presets)
+        if (p.name != name) p,
+      LightingPreset.capture(name, settings),
+    ];
+    _presetsChanged();
+  }
+
+  void deletePreset(LightingPreset preset) {
+    _presets = <LightingPreset>[
+      for (final p in _presets)
+        if (!identical(p, preset)) p,
+    ];
+    _presetsChanged();
+  }
+
+  void applyPreset(LightingPreset preset) => edit(preset.applyTo);
+
+  void _presetsChanged() {
+    unawaited(_store.savePresets(_presets));
+    _changed();
+  }
+
+  /// Every setting back to its default, on the badge (P6, M4).
+  Future<void> resetSettings() async {
+    if (!connected) return;
+    try {
+      await player.quiesce();
+      await _sync.exclusive(() => _guard(link.sendCommand(commandResetSettings)));
+      _say('Your badge is back to its factory settings.');
+    } catch (error) {
+      _say(plainError(error));
+    }
+  }
+
+  /// Removes every phone from the badge, this one too (P6, M4).
+  Future<void> forgetPhones() async {
+    if (!connected) return;
+    await player.quiesce();
+    await _sync.quiesce();
+    if (!connected || _disposed) return; // lost meanwhile: reconnecting has started
+    _newGeneration(); // the badge drops the link; that is not a loss to recover from
+    _link = LinkState.offline;
+    _changed();
+    try {
+      await link.sendCommand(commandForgetAllPhones).timeout(callLimit);
+    } catch (error) {
+      if (_disposed) return;
+      _say(plainError(error));
+      _reconnect();
+      return;
+    }
+    _badge = null;
+    _info = null;
+    _updatesUnavailable = false;
+    unawaited(_store.saveBadge(null));
+    unawaited(_store.saveSettings(null));
+    _showConnect();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Firmware update (N7, M1)
+  // ---------------------------------------------------------------------------
+
+  /// Runs [updater] with the link to itself, then takes the link back.
+  Future<BadgeInfo> runUpdate(OtaUpdater updater, void Function(OtaProgress) onProgress) async {
+    _updating = true;
+    _link = LinkState.reconnecting; // until _takeBack() has read the badge again
+    _stopReconnect();
+    try {
+      _screen(screenAwake.hold);
+      await player.quiesce();
+      await _sync.quiesce();
+      _newGeneration();
+      _sync.detach();
+      _changed();
+      final info = await updater.run(onProgress);
+      _info = info;
+      return info;
+    } finally {
+      _screen(screenAwake.release);
+      _updating = false;
+      if (!_disposed) unawaited(_takeBack());
+    }
+  }
+
+  /// The update goes on without it when the phone refuses.
+  static void _screen(Future<void> Function() call) => unawaited(Future<void>.sync(call).catchError((Object _) {}));
+
+  Future<void> _takeBack() async {
+    final badge = _badge;
+    final generation = _newGeneration();
+    if (badge == null) return;
+    try {
+      if (!_linkUp || link.deviceId != badge.id) throw const LinkLostException();
+      _status = await _guard(link.readStatus());
+      final settings = await _guard(link.readSettings());
+      if (generation != _generation) return;
+      _listenToStatus(generation);
+      _ready(badge, settings);
+    } catch (_) {
+      if (!_disposed && generation == _generation) _reconnect();
+    }
+  }
+}

@@ -1,0 +1,160 @@
+// Renders every screen from the real widgets. The pictures are written only when asked for:
+//   SCREENSHOTS=../../Docs/app-design/screenshots flutter test test/screenshots_test.dart
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'package:fony_bitman/app/store.dart';
+import 'package:fony_bitman/badge_link.dart';
+import 'package:fony_bitman/protocol.dart';
+
+import 'support.dart';
+
+final String? _dir = Platform.environment['SCREENSHOTS'];
+
+Future<void> _shot(WidgetTester tester, String name) async {
+  expect(tester.takeException(), isNull);
+  if (_dir == null) return;
+  final layer = tester.binding.renderViews.first.debugLayer! as OffsetLayer;
+  await tester.runAsync(() async {
+    final image = await layer.toImage(const Rect.fromLTWH(0, 0, 390, 844), pixelRatio: 2);
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    File('$_dir/$name.png')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync(bytes!.buffer.asUint8List());
+  });
+}
+
+/// Tapping scrolls the tapped thing into view; show the screen from its top again.
+Future<void> _toTop(WidgetTester tester) async {
+  await tester.drag(find.byType(ListView).first, const Offset(0, 600));
+  await settle(tester);
+}
+
+void main() {
+  FakeBadgeLink link({BadgeStatus? now, BadgeSettings? settings}) =>
+      FakeBadgeLink(badges: const <FoundBadge>[badgeA], status: now ?? status(idleAnim: 5))
+        ..infoBuild = 6
+        ..infoVersion = '6-ab12cd3'
+        ..nowPlaying = const NowPlaying(title: 'Night Drive', artist: 'The Capacitors')
+        ..setStoredSettings(settings ?? BadgeSettings(brightness: 158, fallPxPerS: 50));
+
+  testWidgets('connect', (tester) async {
+    await pumpApp(tester, link(now: status(pairing: 54)), store: MemoryStore());
+    await settle(tester, 2200);
+    await _shot(tester, '01-connect');
+  });
+
+  testWidgets('connect: pairing refused', (tester) async {
+    await pumpApp(tester, link()..refusePairing = true, store: MemoryStore());
+    await settle(tester, 1000);
+    await tapKey(tester, 'pair-button');
+    await _shot(tester, '01b-connect-refused');
+    await tapKey(tester, 'help-button');
+    await _shot(tester, '01c-connect-help');
+  });
+
+  testWidgets('live', (tester) async {
+    await pumpApp(tester, link());
+    await _shot(tester, '02-live');
+    await tapKey(tester, 'mode-card-2');
+    await settle(tester, 100);
+    await _toTop(tester);
+    await _shot(tester, '02b-live-rainbow');
+    await tester.drag(find.byKey(const Key('mode-card-2')), const Offset(-900, 0));
+    await settle(tester);
+    await tapKey(tester, 'mode-card-4');
+    await _toTop(tester);
+    await _shot(tester, '02d-live-spectrum');
+  });
+
+  testWidgets('live: firmware without the player link', (tester) async {
+    await pumpApp(tester, withoutPlayer(link()));
+    await _shot(tester, '02e-live-older-firmware');
+  });
+
+  testWidgets('sleep timer', (tester) async {
+    await pumpApp(tester, link());
+    await tapKey(tester, 'tab-device');
+    await tapKey(tester, 'row-sleep');
+    await tester.tap(find.text('30 min'));
+    await settle(tester);
+    await tapKey(tester, 'row-sleep');
+    await _shot(tester, '04f-sleep-timer');
+  });
+
+  testWidgets('live: reconnecting', (tester) async {
+    final l = link();
+    await pumpApp(tester, l);
+    l
+      ..connectError = const BadgeLinkException('gone')
+      ..dropLink();
+    await settle(tester);
+    await _shot(tester, '02c-live-reconnecting');
+  });
+
+  testWidgets('studio', (tester) async {
+    final store = rememberedStore();
+    store.values['presets'] = '[{"name":"Party","values":{"mode":2,"brightness":255}},'
+        '{"name":"Bedroom","values":{"mode":0,"brightness":30}}]';
+    await pumpApp(tester, link(), store: store);
+    await tapKey(tester, 'tab-studio');
+    await _shot(tester, '03-studio-music');
+    await tester.drag(find.byType(ListView), const Offset(0, -900));
+    await settle(tester);
+    await _shot(tester, '03b-studio-presets');
+    await tester.drag(find.byType(ListView), const Offset(0, 1500));
+    await settle(tester);
+    await tapKey(tester, 'segment-idle');
+    await _shot(tester, '03c-studio-idle');
+  });
+
+  testWidgets('device', (tester) async {
+    final l = link();
+    await pumpApp(tester, l, bundle: firmware());
+    await tapKey(tester, 'tab-device');
+    await _shot(tester, '04-device');
+    await tapKey(tester, 'row-pads');
+    l.pushPads(const PadReadings(
+        raw: <int>[12, 58, 61, 55, 63, 60], pressed: <bool>[true, false, false, false, false, false], mask: 1));
+    await settle(tester, 100);
+    await _shot(tester, '04b-touch-pads');
+    await tapKey(tester, 'calibrate-button');
+    for (var i = 0; i < 10; i++) {
+      l.pushPads(PadReadings(
+          raw: List<int>.filled(padCount, 58), pressed: List<bool>.filled(padCount, false), mask: 0));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    await settle(tester, 100);
+    await _shot(tester, '04c-calibrate');
+  });
+
+  testWidgets('phones and firmware', (tester) async {
+    await pumpApp(tester, link(), bundle: firmware());
+    await tapKey(tester, 'tab-device');
+    await tapKey(tester, 'row-phones');
+    await _shot(tester, '04d-paired-phones');
+    await tapKey(tester, 'back-button');
+    await tapKey(tester, 'row-firmware');
+    await _shot(tester, '04e-firmware');
+  });
+
+  testWidgets('update', (tester) async {
+    final l = HalfwayLink()
+      ..infoBuild = 6
+      ..infoVersion = '6-ab12cd3';
+    await pumpApp(tester, l, bundle: firmware(size: 40000));
+    await tapKey(tester, 'tab-device');
+    await tapKey(tester, 'ota-update-button');
+    await _shot(tester, '05-update-confirm');
+    await tapKey(tester, 'dialog-confirm');
+    await settleReal(tester, 1500);
+    await _shot(tester, '05b-update-progress');
+    l.resume();
+    await settleReal(tester);
+    await _shot(tester, '05c-update-done');
+  });
+}

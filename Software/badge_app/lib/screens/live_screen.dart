@@ -1,0 +1,277 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../app/badge_controller.dart';
+import '../app/player.dart';
+import '../protocol.dart';
+import '../ui/catalog.dart';
+import '../ui/components.dart';
+import '../ui/icons.dart';
+import '../ui/led_preview.dart';
+import '../ui/led_views.dart';
+import '../ui/sliders.dart';
+import '../ui/tokens.dart';
+import 'home_shell.dart';
+
+/// Home: the LED meter, the music mode, brightness and what the badge is doing.
+class LiveScreen extends StatefulWidget {
+  const LiveScreen({super.key, required this.controller});
+
+  final BadgeController controller;
+
+  @override
+  State<LiveScreen> createState() => _LiveScreenState();
+}
+
+class _LiveScreenState extends State<LiveScreen> {
+  late final PreviewLedSource _preview = PreviewLedSource(settings: widget.controller.settings);
+
+  // N21, P6: frames only while this screen can be seen
+  late final AppLifecycleListener _lifecycle =
+      AppLifecycleListener(onHide: () => _watch(false), onShow: () => _watch(true));
+  bool _watching = false;
+
+  void _watch(bool on) {
+    if (on == _watching) return;
+    _watching = on;
+    on ? widget.controller.player.watchFrames() : widget.controller.player.unwatchFrames();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle;
+    _watch(true);
+  }
+
+  @override
+  void dispose() {
+    _watch(false);
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  String _eyebrow(BadgeStatus? s, {required bool idle}) {
+    final c = widget.controller;
+    if (!c.connected || s == null) return 'Not connected';
+    if (c.player.asleep) return 'Asleep';
+    if (idle) return 'Live · Idle';
+    if (!s.a2dpConnected) return 'No music';
+    if (s.muted) return 'Muted';
+    return s.playing ? 'Live · Music' : 'Paused';
+  }
+
+  String _sound(BadgeStatus? s) {
+    if (s == null) return '…';
+    if (!s.a2dpConnected) return 'No phone playing';
+    final volume = s.muted ? 'Muted' : 'Volume ${volumePercent(s.volume)}';
+    return '${s.playing ? 'Playing' : 'Paused'} · $volume';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final settings = c.settings;
+    final status = c.status;
+    final player = c.player;
+    _preview.settings = settings;
+    final mode = modeInfo(settings.mode);
+    // P7: with the badge's own frames the words follow what the lights show
+    final idle = player.framesLive && c.idleShowing && status != null;
+    final title = idle ? shownIdleName(status.idleAnim) : mode.name;
+    final card = status != null && status.a2dpConnected && (player.hasTransport || player.hasNowPlaying);
+    return ListView(
+      key: const PageStorageKey<String>('live'),
+      padding: const EdgeInsets.only(bottom: 16),
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(kSide, 4, kSide, 0),
+          child: SizedBox(
+            height: 44,
+            child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: <Widget>[
+              const Eyebrow('Fony Bitman', header: false),
+              LinkChip(
+                look: switch (c.linkState) {
+                  LinkState.connected => LinkLook.connected,
+                  LinkState.reconnecting => LinkLook.reconnecting,
+                  LinkState.offline => LinkLook.offline,
+                },
+                onTap: c.connected ? null : c.lookForBadges,
+              ),
+            ]),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(kSide, 20, kSide, 0),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: <Widget>[
+            Expanded(
+              child: AnimatedSwitcher(
+                duration: motion(context),
+                switchInCurve: kEase,
+                layoutBuilder: (current, previous) =>
+                    Stack(alignment: Alignment.bottomLeft, children: <Widget>[...previous, ?current]),
+                child: Padding(
+                  key: ValueKey<String>(title),
+                  padding: const EdgeInsets.only(right: 16, bottom: 4),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: 10, children: <Widget>[
+                    Eyebrow(_eyebrow(status, idle: idle), color: AppColors.accent, header: false),
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Semantics(
+                          header: true, child: Text(title, key: const Key('hero-title'), style: AppText.hero)),
+                    ),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 190),
+                      child: Text(idle ? 'Your lights while nothing is playing.' : mode.description, style: AppText.secondary),
+                    ),
+                  ]),
+                ),
+              ),
+            ),
+            LedMeter(source: player.framesLive ? player.frames : _preview, semanticLabel: '$title on the badge lights'),
+          ]),
+        ),
+        LinkGate(
+          controller: c,
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
+            const Padding(padding: EdgeInsets.fromLTRB(kSide, 30, kSide, 12), child: Eyebrow('Mode')),
+            SingleChildScrollView(
+              key: const PageStorageKey<String>('mode-rail'),
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: kSide),
+              child: Row(spacing: 10, children: <Widget>[
+                for (var i = 0; i < visibleModeCount(status); i++)
+                  ModeCard(
+                    key: Key('mode-card-$i'),
+                    name: musicModes[i].name,
+                    dots: musicModes[i].dots,
+                    selected: settings.mode == i,
+                    onTap: () => c.edit((s) => s.mode = i),
+                  ),
+              ]),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(kSide, 28, kSide, 0),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
+                FillSlider(
+                  key: const Key('brightness-slider'),
+                  label: 'Brightness',
+                  value: settings.brightness,
+                  limits: SettingsLimits.brightness,
+                  valueText: percentOf255,
+                  onChanged: (v) => c.edit((s) => s.brightness = v, done: false),
+                  onEnd: (v) => c.edit((s) => s.brightness = v),
+                ),
+                if (player.hasVolume && status != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: VolumeRow(player: player, status: status),
+                  ),
+                if (card)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: NowPlayingRow(player: player, status: status),
+                  ),
+                const SizedBox(height: 6),
+                if (!(card && player.hasTransport && player.hasVolume)) AppRow(label: 'Sound', value: _sound(status)),
+                AppRow(
+                  label: 'When idle',
+                  // STATUS[9] is the animation showing now, also while cycling (SPEC-IDLE Q2)
+                  value: idleName(status?.idleAnim ?? settings.idleAnim),
+                  divider: false,
+                ),
+              ]),
+            ),
+          ]),
+        ),
+      ],
+    );
+  }
+}
+
+/// Volume and mute (P3, P4).
+class VolumeRow extends StatelessWidget {
+  const VolumeRow({super.key, required this.player, required this.status});
+
+  final PlayerSync player;
+  final BadgeStatus status;
+
+  static const FieldLimits _limits = FieldLimits(0, maxVolume, 64, 'Volume');
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = status.muted;
+    return Row(spacing: 12, children: <Widget>[
+      Expanded(
+        child: FillSlider(
+          key: const Key('volume-slider'),
+          label: 'Volume',
+          value: player.volume(status.volume),
+          limits: _limits,
+          valueText: volumePercent,
+          fill: AppColors.surface2,
+          onFill: AppColors.text,
+          onChanged: (v) => player.setVolume(v, done: false),
+          onEnd: (v) => player.setVolume(v, done: true),
+        ),
+      ),
+      Pressable(
+        key: const Key('mute-button'),
+        label: muted ? 'Unmute' : 'Mute',
+        onTap: player.toggleMute,
+        child: Container(
+          width: 64,
+          height: 64,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(color: AppColors.surface, borderRadius: BorderRadius.circular(20)),
+          child: AppIconView(muted ? AppIcon.muted : AppIcon.volume,
+              color: muted ? AppColors.accent : AppColors.text),
+        ),
+      ),
+    ]);
+  }
+}
+
+/// Title, artist and transport buttons (P5).
+class NowPlayingRow extends StatelessWidget {
+  const NowPlayingRow({super.key, required this.player, required this.status});
+
+  final PlayerSync player;
+  final BadgeStatus status;
+
+  Widget _button(String key, String label, AppIcon icon, VoidCallback onTap) => Pressable(
+        key: Key(key),
+        label: label,
+        onTap: onTap,
+        child: SizedBox.square(dimension: 44, child: Center(child: AppIconView(icon, size: 20))),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final track = player.track;
+    final texts = <String>[
+      for (final t in <String>[track.title, track.artist, track.album])
+        if (t.isNotEmpty) t,
+    ];
+    return Container(
+      constraints: const BoxConstraints(minHeight: 68),
+      padding: const EdgeInsets.fromLTRB(20, 12, 8, 12),
+      decoration: BoxDecoration(color: AppColors.surface, borderRadius: BorderRadius.circular(20)),
+      child: Row(children: <Widget>[
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[
+            Text(texts.isEmpty ? (status.playing ? 'Playing' : 'Paused') : texts.first,
+                key: const Key('track-title'), maxLines: 1, overflow: TextOverflow.ellipsis, style: AppText.itemTitle),
+            if (texts.length > 1)
+              Text(texts[1], maxLines: 1, overflow: TextOverflow.ellipsis, style: AppText.secondary),
+          ]),
+        ),
+        if (player.hasTransport) ...<Widget>[
+          _button('previous-button', 'Previous track', AppIcon.rewind, player.previous),
+          _button('play-button', status.playing ? 'Pause' : 'Play', status.playing ? AppIcon.pause : AppIcon.play,
+              player.playPause),
+          _button('next-button', 'Next track', AppIcon.forward, player.next),
+        ],
+      ]),
+    );
+  }
+}

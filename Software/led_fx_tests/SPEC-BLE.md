@@ -214,7 +214,7 @@ private:
   status/settings, write settings, send a command, streams of status and pad readings, disconnect, and an error
   type for "pairing refused / not bonded"), one implementation over flutter_reactive_ble, and `FakeBadgeLink` for
   tests that keeps a settings blob in memory and decodes/encodes with protocol.dart.
-- A4 Screens:
+- A4 (screens replaced by SPEC-APP.md, 2026-12-22) Screens:
   - Scan: lists nearby badges (name, signal strength) and, from STATUS, whether the pairing window is open.
     Tapping one connects. If the badge refuses to pair, explain: "Hold Play for 3 seconds until the lights pulse
     blue, then tap Retry", with a Retry button.

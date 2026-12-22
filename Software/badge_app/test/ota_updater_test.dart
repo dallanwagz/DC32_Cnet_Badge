@@ -5,8 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fony_bitman/badge_link.dart';
 import 'package:fony_bitman/ota_updater.dart';
 import 'package:fony_bitman/protocol.dart';
-import 'package:fony_bitman/screens/firmware_section.dart';
-import 'package:material_ui/material_ui.dart';
 
 Uint8List _image(int n) => Uint8List.fromList(List<int>.generate(n, (i) => (i * 31 + 7) & 0xFF));
 
@@ -111,46 +109,5 @@ void main() {
     expect(begin.sublist(0, 5), <int>[0x10, 4, 3, 2, 1]);
     expect(begin.sublist(37), <int>[9, 0, 0, 0]);
     expect(otaDataPacket(258, <int>[7, 8]), <int>[2, 1, 0, 0, 7, 8]);
-  });
-
-  testWidgets('the firmware section offers an update only when the bundled build is newer (V2)', (tester) async {
-    final link = await _connected();
-    addTearDown(link.close);
-    final image = _image(3000);
-    link.otaExpectedImage = image;
-    final bundle = BundledFirmware(image, _manifest(image, 2));
-    await tester.pumpWidget(MaterialApp(
-      home: Scaffold(body: SingleChildScrollView(
-        child: FirmwareSection(link: link, loader: () async => bundle, sleep: _noWait),
-      )),
-    ));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('On the badge: 1-test (build 1)'), findsOneWidget);
-    expect(find.byKey(const Key('ota-update-button')), findsOneWidget);
-
-    await tester.tap(find.byKey(const Key('ota-update-button')));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('Keep the phone near the powered badge'), findsOneWidget); // G9 wording
-    await tester.tap(find.byKey(const Key('ota-confirm-button')));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    // The progress screen is up; the whole sequence itself is covered by the OtaUpdater tests above.
-    expect(find.text('Firmware update'), findsOneWidget);
-    expect(find.byKey(const Key('ota-phase')), findsOneWidget);
-  });
-
-  testWidgets('no update button when the badge already runs the bundled build (V2)', (tester) async {
-    final link = await _connected();
-    addTearDown(link.close);
-    final image = _image(3000);
-    final bundle = BundledFirmware(image, _manifest(image, 1));
-    await tester.pumpWidget(MaterialApp(
-      home: Scaffold(body: SingleChildScrollView(
-        child: FirmwareSection(link: link, loader: () async => bundle, sleep: _noWait),
-      )),
-    ));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('ota-update-button')), findsNothing);
-    expect(find.byKey(const Key('ota-advanced')), findsOneWidget);
   });
 }
