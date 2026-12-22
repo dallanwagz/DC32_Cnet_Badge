@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app/badge_controller.dart';
@@ -11,6 +12,7 @@ import '../ui/led_views.dart';
 import '../ui/sliders.dart';
 import '../ui/tokens.dart';
 import 'home_shell.dart';
+import 'sound_screen.dart';
 
 /// Home: the LED meter, the music mode, brightness and what the badge is doing.
 class LiveScreen extends StatefulWidget {
@@ -44,6 +46,28 @@ class _LiveScreenState extends State<LiveScreen> {
     super.initState();
     _lifecycle;
     _watch(true);
+    _lookForSound();
+  }
+
+  /// The prompt for audio has been on this screen (AC3).
+  bool _prompted = false;
+
+  void _lookForSound() {
+    final status = widget.controller.status;
+    if (status == null) return;
+    if (!status.a2dpConnected) {
+      _prompted = true;
+    } else if (_prompted && widget.controller.connected) {
+      _prompted = false;
+      HapticFeedback.successNotification();
+    }
+  }
+
+  /// Runs on every change of the controller.
+  @override
+  void didUpdateWidget(LiveScreen old) {
+    super.didUpdateWidget(old);
+    _lookForSound();
   }
 
   @override
@@ -65,7 +89,6 @@ class _LiveScreenState extends State<LiveScreen> {
 
   String _sound(BadgeStatus? s) {
     if (s == null) return '…';
-    if (!s.a2dpConnected) return 'No phone playing';
     final volume = s.muted ? 'Muted' : 'Volume ${volumePercent(s.volume)}';
     return '${s.playing ? 'Playing' : 'Paused'} · $volume';
   }
@@ -85,7 +108,9 @@ class _LiveScreenState extends State<LiveScreen> {
     final description = resting
         ? 'Touch a pad or play music to wake them.'
         : (idle ? 'Your lights while nothing is playing.' : mode.description);
-    final card = status != null && status.a2dpConnected && (player.hasTransport || player.hasNowPlaying);
+    final audio = status != null && status.a2dpConnected;
+    final prompt = status != null && !audio;
+    final card = audio && (player.hasTransport || player.hasNowPlaying);
     return ListView(
       key: const PageStorageKey<String>('live'),
       padding: const EdgeInsets.only(bottom: 16),
@@ -171,18 +196,28 @@ class _LiveScreenState extends State<LiveScreen> {
                   onChanged: (v) => c.edit((s) => s.brightness = v, done: false),
                   onEnd: (v) => c.edit((s) => s.brightness = v),
                 ),
-                if (player.hasVolume && status != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 12),
-                    child: VolumeRow(player: player, status: status),
-                  ),
-                if (card)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 12),
-                    child: NowPlayingRow(player: player, status: status),
-                  ),
+                _Swap(
+                  child: prompt
+                      ? Padding(
+                          key: const Key('sound-prompt'),
+                          padding: const EdgeInsets.only(top: 12),
+                          child: SoundPrompt(phone: c.access.port),
+                        )
+                      : Column(key: const Key('sound-controls'), children: <Widget>[
+                          if (audio && player.hasVolume)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 12),
+                              child: VolumeRow(player: player, status: status),
+                            ),
+                          if (card)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 12),
+                              child: NowPlayingRow(player: player, status: status),
+                            ),
+                        ]),
+                ),
                 const SizedBox(height: 6),
-                if (!(card && player.hasTransport && player.hasVolume)) AppRow(label: 'Sound', value: _sound(status)),
+                if (!prompt && !(card && player.hasTransport && player.hasVolume)) AppRow(label: 'Sound', value: _sound(status)),
                 AppRow(
                   label: 'When idle',
                   // STATUS[9] is the animation showing now, also while cycling (SPEC-IDLE Q2)
@@ -195,6 +230,29 @@ class _LiveScreenState extends State<LiveScreen> {
         ),
       ],
     );
+  }
+}
+
+/// Fades between children with different keys while the height follows (AC3).
+class _Swap extends StatelessWidget {
+  const _Swap({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final fade = AnimatedSwitcher(
+      duration: motion(context),
+      switchInCurve: kEase,
+      layoutBuilder: (current, previous) => Stack(alignment: Alignment.topCenter, children: <Widget>[
+        // The one that leaves neither takes touches nor keeps the height.
+        for (final p in previous) Positioned(left: 0, right: 0, top: 0, child: IgnorePointer(child: p)),
+        ?current,
+      ]),
+      child: child,
+    );
+    if (reduceMotion(context)) return fade;
+    return AnimatedSize(duration: motion(context), curve: kEase, alignment: Alignment.topCenter, child: fade);
   }
 }
 

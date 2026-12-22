@@ -41,13 +41,16 @@ class ConnectScreen extends StatelessWidget {
         ),
       );
 
+  /// Step 2 is the sound (AC5); without it there is nothing to count.
+  String get _step => controller.soundKnown ? 'Pair your badge' : 'Step 1 of 2';
+
   /// Eyebrow, headline and explanation for the state we are in.
   (String, String, String) _words() {
     if (controller.bluetoothProblem case final problem?) return _problemWords(problem);
     if (controller.stage == ConnectStage.pairing) {
       return controller.outOfReach
           ? ('Found it', 'Welcome\nback.', 'Connecting to your badge.')
-          : ('Step 2 of 2', 'Say yes on\nyour phone.', 'If your phone asks to pair with Fony Bitman, tap Pair.');
+          : (_step, 'Say yes on\nyour phone.', 'If your phone asks to pair with Fony Bitman, tap Pair.');
     }
     if (controller.stage == ConnectStage.refused && controller.pairingSeconds == 0) {
       return (
@@ -65,7 +68,7 @@ class ConnectScreen extends StatelessWidget {
       );
     }
     return (
-      'Step 1 of 2',
+      _step,
       'Hold Play\nfor three\nseconds.',
       'The lights pulse blue when your badge is ready to pair. You only do this once.',
     );
@@ -152,13 +155,7 @@ class ConnectScreen extends StatelessWidget {
       if (button != null)
         button
       else if (problem == PhoneBluetooth.off)
-        _Card(
-          child: Row(spacing: 14, children: <Widget>[
-            const _Bars(level: 0),
-            Expanded(
-                child: Text('Waiting for Bluetooth', style: AppText.label.copyWith(color: AppColors.muted))),
-          ]),
-        ),
+        const WaitingCard('Waiting for Bluetooth'),
       _helpButton(context),
     ]);
   }
@@ -214,17 +211,7 @@ class ConnectScreen extends StatelessWidget {
       const Eyebrow('Nearby'),
       const SizedBox(height: 14),
       if (found.isEmpty)
-        _Card(
-          child: Row(spacing: 14, children: <Widget>[
-            const _Bars(level: 0),
-            Expanded(
-              child: Text(
-                'Looking for badges…',
-                style: AppText.label.copyWith(color: AppColors.muted),
-              ),
-            ),
-          ]),
-        )
+        const WaitingCard('Looking for badges…')
       else
         for (final (i, badge) in found.indexed)
           Padding(padding: EdgeInsets.only(top: i == 0 ? 0 : 8), child: _badgeRow(badge, only: found.length == 1)),
@@ -326,6 +313,21 @@ class _Card extends StatelessWidget {
           border: Border.all(color: outlined ? AppColors.text : AppColors.surface, width: 2),
         ),
         child: child,
+      );
+}
+
+/// Something that ends by itself.
+class WaitingCard extends StatelessWidget {
+  const WaitingCard(this.text, {super.key});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => _Card(
+        child: Row(spacing: 14, children: <Widget>[
+          const _Bars(level: 0),
+          Expanded(child: Text(text, style: AppText.label.copyWith(color: AppColors.muted))),
+        ]),
       );
 }
 

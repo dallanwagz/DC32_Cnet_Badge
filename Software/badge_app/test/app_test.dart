@@ -257,7 +257,7 @@ void main() {
       expect(find.text('Fire'), findsOneWidget);
       link.pushStatus(status(a2dp: false, playing: false));
       await settle(tester);
-      expect(find.text('No phone playing'), findsOneWidget);
+      expect(find.text('Connect for sound'), findsOneWidget); // AC1
     });
 
     testWidgets('a mode chosen with the pads is shown (W6)', (tester) async {
@@ -339,9 +339,9 @@ void main() {
       expect(link.commandWrites, <List<int>>[[0x20], [0x21], [0x22], [0x23]]);
       expect(find.text('MUTED'), findsOneWidget);
       link.pushStatus(status(a2dp: false, playing: false));
-      await settle(tester, 100);
+      await settle(tester);
       expect(find.byKey(const Key('play-button')), findsNothing); // the badge would ignore it
-      expect(find.text('No phone playing'), findsOneWidget);
+      expect(find.text('Connect for sound'), findsOneWidget); // AC1
     });
 
     testWidgets('dragging the volume writes ten times a second at most and ends on the released value (P3)',

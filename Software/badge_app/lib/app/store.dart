@@ -58,7 +58,7 @@ class AppStore {
 
   final KeyValueStore _store;
 
-  static const String badgeKey = 'badge', settingsKey = 'settings', presetsKey = 'presets', paletteKey = 'palette';
+  static const String badgeKey = 'badge', settingsKey = 'settings', presetsKey = 'presets', paletteKey = 'palette', soundKey = 'sound';
 
   Future<T?> _load<T>(String key, T? Function(Object? json) parse) async {
     try {
@@ -97,6 +97,11 @@ class AppStore {
       <int>[];
 
   Future<void> savePalette(List<int> stops) => _save(paletteKey, stops);
+
+  /// Audio was seen, or its first-run step was skipped (AC6).
+  Future<bool> loadSoundKnown() async => await _load(soundKey, (j) => j == true) ?? false;
+
+  Future<void> saveSoundKnown() => _save(soundKey, true);
 
   Future<List<LightingPreset>> loadPresets() async =>
       await _load(presetsKey, (j) => <LightingPreset>[

@@ -49,6 +49,9 @@ abstract interface class PhonePort {
   Future<void> turnOnBluetooth();
   Future<void> openLocationSettings();
 
+  /// Where the phone connects to the badge for music. Android only: iOS has no public way to open that page (AC4).
+  Future<void> openBluetoothSettings();
+
   /// The app let the badge go and may be stopped (SRA1).
   Future<void> backgroundDone();
 }
@@ -85,6 +88,9 @@ class ChannelPhonePort implements PhonePort {
 
   @override
   Future<void> openLocationSettings() => _channel.invokeMethod<void>('openLocationSettings');
+
+  @override
+  Future<void> openBluetoothSettings() => _channel.invokeMethod<void>('openBluetoothSettings');
 
   @override
   Future<void> backgroundDone() async {

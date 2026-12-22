@@ -80,6 +80,9 @@ Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `F
 - **Primary button.** 60 high, radius 999, `text` fill, black label. One per screen.
 - **Update card.** `accent` fill, black text, black button. The only large area of accent in the app,
   shown only when an update is available.
+- **Sound prompt.** `surface` card, radius 24, in the place of volume and now playing while no phone is connected for
+  music: accent eyebrow, card title, three numbered steps (mono numbers in `muted`), and on Android a 52 high primary
+  button. The same steps fill the screen as step 2 of the first run (SPEC-APP AC1..AC8).
 - **Tab bar.** Live, Studio, Device. Active is `accent`; 1 px `line` on top.
 - **Link chip.** Top right of Live: dot plus `Connected`, `Reconnecting…` or `Offline`.
 

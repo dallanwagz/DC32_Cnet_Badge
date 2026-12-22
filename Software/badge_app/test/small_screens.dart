@@ -117,6 +117,21 @@ void smallScreenTests(Size size) {
       await _lookThrough(tester, 'resting');
     });
 
+    for (final android in const <bool>[true, false]) {
+      testWidgets('Connect for sound, first run and Live, ${android ? 'Android' : 'iPhone'}, $on', (tester) async {
+        final link = FakeBadgeLink(badges: const <FoundBadge>[badgeA], status: status(a2dp: false, playing: false));
+        await pumpApp(tester, link,
+            store: MemoryStore(), phone: FakePhone(isAndroid: android), size: size, textScale: scale);
+        await settle(tester, 1000);
+        await tapKey(tester, 'pair-button');
+        expect(find.text('STEP 2 OF 2'), findsOneWidget);
+        await _lookThrough(tester, 'first run');
+        await tapKey(tester, 'skip-sound-button');
+        await _lookThrough(tester, 'Live');
+        expect(find.text('Connect for sound'), findsOneWidget);
+      });
+    }
+
     testWidgets('Update, running and done, $on', (tester) async {
       final link = HalfwayLink()..infoBuild = 6;
       await pumpApp(tester, link, bundle: firmware(size: 40000), size: size, textScale: scale);

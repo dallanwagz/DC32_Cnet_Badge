@@ -319,3 +319,31 @@ of quota; these override SR1..SR17):
 - SRA11 (PA13) `scan()` no longer reports Bluetooth problems; it waits until Bluetooth is ready.
 - SRA12 (SR12, SR13; SPEC-V3 VA11, A35) Returning to the app is a new connection, so it also wakes lights that were dimmed while
   idle. A palette being dragged when the app goes to the background is sent whole, as one value.
+
+## AC. Audio connection (2026-12-22; found in the first hardware pass; overrides U3, P5 and PA7 where they disagree)
+
+The app's own connection carries no music. The phone plays to the badge over a second one (Classic Bluetooth, A2DP), which
+only the phone's Bluetooth settings can make. "Audio" below is STATUS a2dpConnected.
+
+- AC1 Live shows a prompt when STATUS has been read and there is no audio, with any firmware: eyebrow "No music source", title
+  "Connect for sound", and three steps: Bluetooth settings on this phone, choose FONY BITMAN, play something. It
+  is part of the page, in the place of volume and now playing, and blocks nothing. While the link is lost it stays,
+  dimmed like every control (N2).
+- AC2 Without audio the volume slider, the mute button, the now-playing card and the "Sound" row are not shown. The badge ignores
+  transport then, and a volume would change nothing that can be heard. The prompt is how U3's "audio link" is shown.
+- AC3 When STATUS reports audio the prompt gives way to those controls by itself, with the usual transition (none with reduce
+  motion) and one success haptic. That also holds when the change is only seen after a reconnect, which is the normal
+  case: going to the phone's settings puts the app in the background (SR12). A badge that has audio from the start
+  gives no haptic.
+- AC4 Android has a button that opens the system's Bluetooth settings, or the phone's main settings if there is no such page. An
+  iPhone offers no public way to open that page, so there is no button; the first step names the path
+  "Settings > Bluetooth". The difference is decided by `PhonePort.isAndroid`.
+- AC5 First run, step 2 of 2: when a badge that was not the remembered one has just been paired on Connect and there is no
+  audio, the same steps fill the screen before Live opens, with "Skip for now". Holding Play and the phone's pairing
+  question together are step 1. The step ends by itself when STATUS reports audio (success haptic).
+- AC6 The phone remembers (S1) that audio was seen on a paired badge, at any time, or that the step was skipped. After that the
+  step is never shown again, also not after "Forget all phones" or with another badge, and Connect no longer counts
+  steps. Audio of a badge that is not paired yet does not count.
+- AC7 The step stays while the link is lost and says that it is reconnecting. N4 and SR6 still open Connect; when the badge is
+  back the step continues. If the app is closed during the step, the next launch opens Live, where the prompt is (N1).
+- AC8 The app does not say that the phone may list the badge twice. That could not be verified on an iPhone.
