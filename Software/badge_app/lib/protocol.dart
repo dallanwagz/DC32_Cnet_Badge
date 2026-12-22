@@ -3,6 +3,7 @@
 /// No Flutter imports: this file must stay usable from plain Dart tests.
 library;
 
+import 'dart:convert';
 import 'dart:typed_data';
 
 // ---------------------------------------------------------------------------
@@ -592,3 +593,167 @@ class FirmwareManifest {
         for (var i = 0; i < 64; i += 2) int.parse(sha256.substring(i, i + 2), radix: 16),
       ];
 }
+
+// ---------------------------------------------------------------------------
+// SPEC-PLAYER: transport, now playing, live LED frames, sleep timer
+// ---------------------------------------------------------------------------
+
+/// PLAYER characteristic (N2): capabilities and the sleep timer. No encryption needed.
+const String playerCharacteristicUuid = '3be38368-8c57-4f88-8836-1d8f82cade6e';
+
+/// NOW_PLAYING characteristic (N5): track text, read and notify, encryption required.
+const String nowPlayingCharacteristicUuid = '3be38369-8c57-4f88-8836-1d8f82cade6e';
+
+/// LED_FRAME characteristic (N7): what the LEDs show, notify only, encryption required.
+const String ledFrameCharacteristicUuid = '3be3836a-8c57-4f88-8836-1d8f82cade6e';
+
+const int commandPlayPause = 0x20;
+const int commandNextTrack = 0x21;
+const int commandPreviousTrack = 0x22;
+const int commandMuteToggle = 0x23;
+const int commandSetVolume = 0x24;
+const int commandSleepStart = 0x25;
+const int commandSleepCancel = 0x26;
+
+const int maxVolume = 127;
+const int maxSleepMinutes = 240;
+
+/// The set-volume COMMAND (N4); [volume] is clamped to 0..127.
+Uint8List setVolumeCommand(int volume) =>
+    Uint8List.fromList(<int>[commandSetVolume, volume.clamp(0, maxVolume)]);
+
+/// The start-sleep-timer COMMAND (N4); [minutes] is clamped to 1..240.
+Uint8List sleepStartCommand(int minutes) =>
+    Uint8List.fromList(<int>[commandSleepStart, minutes.clamp(1, maxSleepMinutes)]);
+
+/// Sleep timer states (N14).
+enum SleepState { off, running, fading, asleep }
+
+/// The PLAYER value (N2): what this badge supports, and its sleep timer.
+class PlayerState {
+  /// Capability bits (N3). Use the getters.
+  final int capabilities;
+  final SleepState sleepState;
+
+  /// Seconds until the badge goes to sleep; 0 unless running. Notified about once a minute: count down locally.
+  final int sleepSecondsLeft;
+
+  /// The minutes the timer was set to; 0 when off.
+  final int sleepMinutesSet;
+
+  const PlayerState({
+    required this.capabilities,
+    this.sleepState = SleepState.off,
+    this.sleepSecondsLeft = 0,
+    this.sleepMinutesSet = 0,
+  });
+
+  /// A badge without the PLAYER characteristic: none of these features (N3).
+  static const PlayerState unsupported = PlayerState(capabilities: 0);
+
+  /// Every capability this app knows.
+  static const int allCapabilities = 0x1F;
+
+  bool get hasTransport => capabilities & 0x01 != 0;
+  bool get hasVolume => capabilities & 0x02 != 0;
+  bool get hasNowPlaying => capabilities & 0x04 != 0;
+  bool get hasLedFrames => capabilities & 0x08 != 0;
+  bool get hasSleepTimer => capabilities & 0x10 != 0;
+
+  Uint8List encode() {
+    final out = Uint8List(9);
+    out[0] = 1;
+    _putU32(out, 1, capabilities);
+    out[5] = sleepState.index;
+    out[6] = sleepSecondsLeft & 0xFF;
+    out[7] = (sleepSecondsLeft >> 8) & 0xFF;
+    out[8] = sleepMinutesSet;
+    return out;
+  }
+
+  /// Null when shorter than 9 bytes or version 0. Later layouts only append, so extra bytes are ignored.
+  static PlayerState? decode(List<int> bytes) {
+    if (bytes.length < 9 || bytes[0] == 0) return null;
+    return PlayerState(
+      capabilities: _getU32(bytes, 1),
+      sleepState: bytes[5] < SleepState.values.length ? SleepState.values[bytes[5]] : SleepState.off,
+      sleepSecondsLeft: bytes[6] | bytes[7] << 8,
+      sleepMinutesSet: bytes[8],
+    );
+  }
+
+  @override
+  String toString() => 'PlayerState(capabilities: $capabilities, sleep: ${sleepState.name}, '
+      'left: $sleepSecondsLeft s, set: $sleepMinutesSet min)';
+}
+
+/// The NOW_PLAYING value (N5). Empty texts and no duration mean the source has told the badge nothing.
+class NowPlaying {
+  final String title;
+  final String artist;
+  final String album;
+
+  /// Null when unknown.
+  final Duration? duration;
+
+  const NowPlaying({this.title = '', this.artist = '', this.album = '', this.duration});
+
+  static const NowPlaying empty = NowPlaying();
+
+  bool get isEmpty => title.isEmpty && artist.isEmpty && album.isEmpty && duration == null;
+
+  /// The wire value. The badge cuts the texts to its limits; this does not.
+  Uint8List encode() {
+    final texts = <List<int>>[utf8.encode(title), utf8.encode(artist), utf8.encode(album)];
+    final head = Uint8List(8);
+    head[0] = 1;
+    _putU32(head, 1, duration?.inMilliseconds ?? 0);
+    for (var i = 0; i < 3; i++) {
+      head[5 + i] = texts[i].length;
+    }
+    return Uint8List.fromList(<int>[...head, for (final t in texts) ...t]);
+  }
+
+  /// Null when the value is malformed or was cut short by a small MTU (then read the characteristic).
+  static NowPlaying? decode(List<int> bytes) {
+    if (bytes.length < 8 || bytes[0] == 0) return null;
+    final titleEnd = 8 + bytes[5];
+    final artistEnd = titleEnd + bytes[6];
+    final albumEnd = artistEnd + bytes[7];
+    if (bytes.length < albumEnd) return null;
+    String text(int from, int to) => utf8.decode(bytes.sublist(from, to), allowMalformed: true);
+    final ms = _getU32(bytes, 1);
+    return NowPlaying(
+      title: text(8, titleEnd),
+      artist: text(titleEnd, artistEnd),
+      album: text(artistEnd, albumEnd),
+      duration: ms == 0 ? null : Duration(milliseconds: ms),
+    );
+  }
+
+  @override
+  String toString() => 'NowPlaying($title, $artist, $album, $duration)';
+}
+
+/// The LED_FRAME value (N7): the pixels as sent to the LEDs, pixel 0 (the bottom of the meter) first.
+class LedFrame {
+  /// 0xRRGGBB per pixel. Dim by design (r+g+b <= 255); brighten for a screen.
+  final List<int> pixels;
+
+  const LedFrame(this.pixels);
+
+  Uint8List encode() => Uint8List.fromList(<int>[
+        pixels.length,
+        for (final p in pixels) ...<int>[(p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF],
+      ]);
+
+  /// Null unless the length matches the pixel count.
+  static LedFrame? decode(List<int> bytes) {
+    if (bytes.isEmpty || bytes[0] == 0 || bytes.length != 1 + 3 * bytes[0]) return null;
+    return LedFrame(List<int>.unmodifiable(<int>[
+      for (var i = 1; i < bytes.length; i += 3) bytes[i] << 16 | bytes[i + 1] << 8 | bytes[i + 2],
+    ]));
+  }
+}
+
+int _getU32(List<int> b, int at) => b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24;

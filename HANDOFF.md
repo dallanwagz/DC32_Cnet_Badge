@@ -79,16 +79,16 @@ $A upload  --fqbn $FQBN --input-dir /tmp/badge-build -p /dev/cu.usbserial-XXXX S
   (`cb:<longest us>us/<largest call>B x<calls> bands:<analysis on>`). Lines starting `[ble]` and `[ota]` are event logs.
   Set `DEBUG_SERIAL 0` to silence them.
 
-### Host tests (about 820 checks, all must pass)
+### Host tests (about 950 checks, all must pass)
 
-`Software/led_fx_tests/run_host_tests.sh` builds and runs all ten suites in parallel. By hand:
+`Software/led_fx_tests/run_host_tests.sh` builds and runs all eleven suites in parallel. By hand:
 
 ```sh
 cd Software/led_fx_tests; S=../DC32_Cnet_Badge
-for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes; do
-  clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp -o /tmp/$t && /tmp/$t | tail -1
+for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p; do
+  clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 76 app tests
+cd ../badge_app && flutter analyze && flutter test        # APPTESTS app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -136,6 +136,8 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 | `badge_settings.h/.cpp` | Settings blob encode/decode (protocol v2, v1 accepted), STATUS/PADS encoders, pairing gate. Pure C++ | yes |
 | `badge_ota.h/.cpp` | OTA transfer state machine and SHA-256. Pure C++ behind an `OtaFlash` interface | yes |
 | `ota_service.h/.cpp` | ESP-IDF glue: OTA characteristics, OTA task, health check and rollback, LED progress | no (hardware) |
+| `badge_player.h/.cpp` | Player link: command queue, now-playing batching, frame scheduling, sleep timer. Pure C++ | yes |
+| `player_service.h/.cpp` | BLE glue for the player link: per-connection subscriptions and sends | no (hardware) |
 | `fw_version.h` | `FW_BUILD` (release number, only goes up) and `FW_VERSION` | n/a |
 
 **Threads and the rules between them:**
@@ -159,8 +161,8 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 - **Flash:** about 1.15 MB of 1.9 MB per slot (58%).
 - **RAM:** about 40 KB globals; earlier measurement while streaming with BLE connected: heap low-water about
   107 KB.
-- **BLE:** Bluedroid allows 3 links (`CONFIG_BTDM_CTRL_BLE_MAX_CONN=3`). The service was created with 32 attribute
-  handles; raise that before adding characteristics.
+- **BLE:** Bluedroid allows 3 links (`CONFIG_BTDM_CTRL_BLE_MAX_CONN=3`). The service was created with 40 attribute
+  handles, 27 used; raise that before running out.
 
 ## 5. BLE contract
 
@@ -172,10 +174,13 @@ One primary service, `3be38360-8c57-4f88-8836-1d8f82cade6e`, advertised every 50
 | `3be38361` | STATUS | read, notify | open | 10 B | SPEC-BLE P3 + SPEC-IDLE Q2 |
 | `3be38362` | SETTINGS | read, write | encrypted | 20 B (16 B v1 accepted on write) | SPEC-BLE P4 + SPEC-IDLE Q1 |
 | `3be38363` | PADS | read, notify | encrypted | 13 B | SPEC-BLE P5 |
-| `3be38364` | COMMAND | write | encrypted | 1 B (`01` reset settings, `02` forget all phones) | SPEC-BLE P6 |
+| `3be38364` | COMMAND | write | encrypted | 1-2 B: `01` reset settings, `02` forget all phones, `20`..`26` player | SPEC-BLE P6, SPEC-PLAYER N4 |
 | `3be38365` | INFO | read | open | 40 B (build, slot, image state, OTA state, version) | SPEC-OTA T1 |
 | `3be38366` | OTA_CONTROL | read, write, notify | encrypted | commands in, 6 B status out | SPEC-OTA T2/T4, G3 |
 | `3be38367` | OTA_DATA | write without response | encrypted | offset + up to 508 B | SPEC-OTA T3, G2 |
+| `3be38368` | PLAYER | read, notify | open | 9 B: capability bits, sleep timer | SPEC-PLAYER N2, N3 |
+| `3be38369` | NOW_PLAYING | read, notify | encrypted | 8..180 B: duration, title, artist, album | SPEC-PLAYER N5 |
+| `3be3836a` | LED_FRAME | notify | encrypted | 25 B: the 8 pixels shown, at most 10 per second | SPEC-PLAYER N7, N13 |
 
 **Pairing and security:**
 
@@ -192,6 +197,8 @@ them. If you change the protocol, add vectors first.
 
 - **New setting:** append bytes, bump the version (v3), and keep decoding older lengths as the firmware does for
   v1. Update the three implementations (`badge_settings.cpp`, `protocol.dart`, `badgectl.py`) and the vectors.
+- **New feature:** give it the next capability bit in PLAYER (SPEC-PLAYER N3), so apps need not guess from the
+  build number.
 - **New characteristic:** add its UUID in `badge_link.dart` `connect()` → `servicesWithCharacteristicsToDiscover`,
   or iOS will never discover it (gotcha 4). Raise the service handle count too.
 - **GATT changes and iPhones:** the badge sends Service Changed to bonded phones automatically. An iPhone that
@@ -272,6 +279,9 @@ A `uv run` script using `bleak`.
 | `mode rainbow`, `idle twinkle` | Choose the music mode or the idle animation |
 | `pads` | Live touch readings, for tuning thresholds |
 | `reset`, `forget` | Reset settings; forget all paired phones |
+| `play`, `next`, `prev`, `mute`, `vol 64` | Transport and volume |
+| `now`, `frames` | The current track; live LED colours |
+| `sleep 30`, `sleep off`, `player` | Sleep timer; what the badge supports |
 | `info` | Firmware version and update state |
 | `ota FILE.bin` | Install a firmware image |
 | `selftest` | Check against the protocol vectors, no badge needed |
