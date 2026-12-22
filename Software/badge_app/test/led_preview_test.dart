@@ -1,0 +1,149 @@
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:fony_bitman/protocol.dart';
+import 'package:fony_bitman/ui/led_frame.dart';
+import 'package:fony_bitman/ui/led_preview.dart';
+import 'package:fony_bitman/ui/led_views.dart';
+
+int _sum(int c) => MeterFrame.r(c) + MeterFrame.g(c) + MeterFrame.b(c);
+
+/// Frames every [every] ms for [ms].
+List<MeterFrame> _play(PreviewLedSource p, {int ms = 8000, int every = 20}) =>
+    <MeterFrame>[for (var t = 0; t <= ms; t += every) p.frameAt(t)];
+
+/// Lit pixels counted from the bottom of the meter, which is index 7.
+int _bar(MeterFrame f) {
+  var n = 0;
+  while (n < ledCount && f.pixels[ledCount - 1 - n] != 0) {
+    n++;
+  }
+  return n;
+}
+
+void main() {
+  final looks = <String, PreviewLedSource Function()>{
+    for (var m = 0; m < modeCount; m++) 'mode $m': () => PreviewLedSource(settings: BadgeSettings(mode: m)),
+    for (var a = 0; a <= idleCycleAll; a++)
+      'idle $a': () => PreviewLedSource(settings: BadgeSettings(idleAnim: a), kind: PreviewKind.idle),
+  };
+
+  looks.forEach((name, make) {
+    test('$name: within the power cap (L4), moving, and the same at any frame rate (L3, M10)', () {
+      final slow = _play(make());
+      final fast = make();
+      final at20 = <MeterFrame>[];
+      for (var t = 0; t <= 8000; t += 4) {
+        final f = fast.frameAt(t);
+        if (t % 20 == 0) at20.add(f);
+      }
+      expect(at20, slow);
+      expect(slow.toSet().length, greaterThan(5));
+      for (final f in slow) {
+        expect(f.pixels.every((p) => _sum(p) <= 255), isTrue);
+      }
+    });
+
+    test('$name: brightness scales every channel (M11)', () {
+      final full = _play(make());
+      final p = make()..settings = (make().settings..brightness = 51);
+      final dim = _play(p);
+      for (var i = 0; i < full.length; i++) {
+        for (var px = 0; px < ledCount; px++) {
+          expect(MeterFrame.r(dim[i].pixels[px]), MeterFrame.r(full[i].pixels[px]) * 51 ~/ 255);
+        }
+      }
+    });
+  });
+
+  test('gradient grows from the bottom, green to red, without gaps except the peak dot (L1, M11)', () {
+    var sawPeak = false;
+    for (final f in _play(PreviewLedSource(settings: BadgeSettings()))) {
+      final n = _bar(f);
+      final above = <int>[for (var i = 0; i < ledCount - n; i++) if (f.pixels[i] != 0) f.pixels[i]];
+      expect(above.length, lessThanOrEqualTo(1));
+      if (above.isNotEmpty) {
+        sawPeak = true;
+        expect(above.single, 0x555555);
+      }
+      if (n > 1) expect(f.pixels[ledCount - 1], 0x00FF00);
+    }
+    expect(sawPeak, isTrue);
+  });
+
+  test('a slower fall never shows a lower bar (M11)', () {
+    final slow = _play(PreviewLedSource(settings: BadgeSettings(mode: 1, fallPxPerS: 5)));
+    final fast = _play(PreviewLedSource(settings: BadgeSettings(mode: 1, fallPxPerS: 100)));
+    var higher = 0;
+    for (var i = 0; i < slow.length; i++) {
+      expect(_bar(slow[i]), greaterThanOrEqualTo(_bar(fast[i])));
+      if (_bar(slow[i]) > _bar(fast[i])) higher++;
+    }
+    expect(higher, greaterThan(20));
+  });
+
+  test('classic uses one color per frame', () {
+    for (final f in _play(PreviewLedSource(settings: BadgeSettings(mode: 1)))) {
+      expect(f.pixels.where((p) => p != 0).toSet().length, lessThanOrEqualTo(1));
+    }
+  });
+
+  test('a higher beat ratio never gives more comets', () {
+    int launches(int ratio) {
+      final frames = _play(PreviewLedSource(settings: BadgeSettings(mode: 3, beatRatioX10: ratio)), ms: 16000);
+      var n = 0;
+      for (var i = 1; i < frames.length; i++) {
+        // A new comet is a pixel of full strength arriving at the bottom.
+        if (_sum(frames[i].pixels[7]) >= 250 && _sum(frames[i - 1].pixels[7]) < 250) n++;
+      }
+      return n;
+    }
+
+    final counts = <int>[for (final r in const <int>[11, 15, 25, 40]) launches(r)];
+    expect(counts.first, greaterThan(10));
+    for (var i = 1; i < counts.length; i++) {
+      expect(counts[i], lessThanOrEqualTo(counts[i - 1]));
+    }
+    expect(counts.last, lessThan(counts.first));
+  });
+
+  test('the scanner visits both ends', () {
+    final heads = <int>{
+      for (final f in _play(PreviewLedSource(settings: BadgeSettings(idleAnim: 3), kind: PreviewKind.idle)))
+        List<int>.generate(ledCount, (i) => i).reduce((a, b) => _sum(f.pixels[b]) > _sum(f.pixels[a]) ? b : a),
+    };
+    expect(heads, containsAll(<int>[0, 7]));
+  });
+
+  test('Cycle all moves on after the chosen minutes, only while idle is shown', () {
+    final p = PreviewLedSource(settings: BadgeSettings(idleCycleMin: 1), kind: PreviewKind.idle, warmUpMs: 0);
+    p.frameAt(0);
+    for (var t = 0; t <= 59000; t += 1000) {
+      p.frameAt(t);
+    }
+    expect(p.shownIdle, 0);
+    p.frameAt(60000);
+    expect(p.shownIdle, 1);
+    p.kind = PreviewKind.music;
+    for (var t = 61000; t <= 200000; t += 1000) {
+      p.frameAt(t);
+    }
+    expect(p.shownIdle, 1);
+  });
+
+  test('time never runs backwards, and a long gap is skipped cheaply (L3)', () {
+    final p = PreviewLedSource(settings: BadgeSettings());
+    final now = p.frameAt(5000);
+    expect(p.frameAt(1000), now);
+    final a = PreviewLedSource(settings: BadgeSettings())..frameAt(0);
+    final b = PreviewLedSource(settings: BadgeSettings())..frameAt(0);
+    expect(a.frameAt(3600000), b.frameAt(1000));
+  });
+
+  test('screen color: a pixel at the power cap is vivid, off is the unlit gray', () {
+    expect(ledDisplayColor(0).intensity, 0);
+    final yellow = ledDisplayColor(0x7F8000);
+    expect(yellow.intensity, 1);
+    expect(yellow.color.g, greaterThan(0.95));
+    expect(ledDisplayColor(0x003300).intensity, inExclusiveRange(0.3, 0.6));
+  });
+}

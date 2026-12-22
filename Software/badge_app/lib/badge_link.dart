@@ -108,6 +108,13 @@ abstract class BadgeLink {
   /// badge refuses pairing.
   Future<BadgeSettings> writeSettings(BadgeSettings settings);
 
+  /// Writes the whole SETTINGS value and returns when the badge has it, without reading back (SPEC-APP N8).
+  /// Throws [PairingRefusedException] when the badge refuses pairing.
+  Future<void> sendSettings(BadgeSettings settings);
+
+  /// True when a link comes up, false when it is lost without [disconnect] being called (SPEC-APP N8).
+  Stream<bool> connectionChanges();
+
   /// Writes one COMMAND byte (P6). Throws [PairingRefusedException] when the
   /// badge refuses pairing.
   Future<void> sendCommand(int command);
@@ -221,6 +228,10 @@ class ReactiveBleBadgeLink implements BadgeLink {
 
   String? _deviceId;
   StreamSubscription<ConnectionStateUpdate>? _connectionSub;
+  final StreamController<bool> _connectionChanges = StreamController<bool>.broadcast();
+
+  @override
+  Stream<bool> connectionChanges() => _connectionChanges.stream;
 
   String get _id {
     final id = _deviceId;
@@ -362,16 +373,21 @@ class ReactiveBleBadgeLink implements BadgeLink {
         if (update.connectionState == DeviceConnectionState.connected &&
             !completer.isCompleted) {
           completer.complete();
+          _connectionChanges.add(true);
         } else if (update.connectionState ==
                 DeviceConnectionState.disconnected &&
             !completer.isCompleted) {
           completer.completeError(
               const BadgeLinkException('Connection to the badge failed'));
+        } else if (update.connectionState == DeviceConnectionState.disconnected) {
+          _connectionChanges.add(false);
         }
       },
       onError: (Object error) {
         if (!completer.isCompleted) {
           completer.completeError(BadgeLinkException('Connection failed: $error'));
+        } else {
+          _connectionChanges.add(false);
         }
       },
     );
@@ -416,6 +432,11 @@ class ReactiveBleBadgeLink implements BadgeLink {
         );
         await Future<void>.delayed(rereadDelay);
         return _readSettings();
+      });
+
+  @override
+  Future<void> sendSettings(BadgeSettings settings) => _guard(() async {
+        await _ble.writeCharacteristicWithResponse(_settingsChar, value: settings.encode());
       });
 
   @override
@@ -603,8 +624,10 @@ class FakeBadgeLink implements BadgeLink {
 
   @override
   Future<void> connect(String id) async {
-    connectedId = id;
     connectCount++;
+    if (connectError case final error?) throw error;
+    connectedId = id;
+    _connectionController.add(true);
     if (_restartPending) {
       // The fake badge "restarted" into the new image, which waits for CONFIRM (SPEC-OTA G8)
       _restartPending = false;
@@ -640,6 +663,33 @@ class FakeBadgeLink implements BadgeLink {
     return storedSettings;
   }
 
+  /// When set, [sendSettings] waits for it, to simulate a slow radio.
+  Future<void> Function()? sendDelay;
+
+  /// Thrown by the next [connect] calls while set.
+  Object? connectError;
+
+  final StreamController<bool> _connectionController = StreamController<bool>.broadcast();
+
+  @override
+  Stream<bool> connectionChanges() => _connectionController.stream;
+
+  /// Loses the link, as when the badge is switched off or out of range.
+  void dropLink() {
+    connectedId = null;
+    _connectionController.add(false);
+  }
+
+  @override
+  Future<void> sendSettings(BadgeSettings settings) async {
+    _throwIfRefusing();
+    await sendDelay?.call();
+    final encoded = settings.encode();
+    settingsWrites.add(encoded);
+    _blob = BadgeSettings.decode(encoded).settings!.encode();
+  }
+
+  /// Like the badge: reset restores the defaults, forget drops the link (P6).
   @override
   Future<void> sendCommand(int command) => writeCommand(<int>[command & 0xFF]);
 
@@ -649,6 +699,8 @@ class FakeBadgeLink implements BadgeLink {
     commandWrites.add(List<int>.unmodifiable(bytes));
     if (bytes.isEmpty) return;
     commands.add(bytes[0]);
+    if (bytes.length == 1 && bytes[0] == commandResetSettings) _blob = BadgeSettings.defaults().encode();
+    if (bytes.length == 1 && bytes[0] == commandForgetAllPhones) dropLink();
     if (playerState.capabilities != 0) _runPlayerCommand(bytes);
   }
 
@@ -931,6 +983,7 @@ class FakeBadgeLink implements BadgeLink {
 
   Future<void> close() async {
     await _otaController.close();
+    await _connectionController.close();
     await _statusController.close();
     await _padsController.close();
     await _playerController.close();

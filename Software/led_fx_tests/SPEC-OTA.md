@@ -72,7 +72,7 @@ SPEC-IDLE.md stay true unless a rule here overrides them.
 - V1 Build: `Software/tools/bundle_firmware.sh` compiles the firmware (pinned toolchain, min_spiffs), and
   writes `badge_app/assets/firmware/badge.bin` plus `badge.json` `{build, version, size, sha256}`; both are
   listed in pubspec.yaml assets. The app reads them at start.
-- V2 Settings tab, "Badge firmware" section: shows the badge's version (INFO) and the bundled version. When the
+- V2 (now in the Device tab, SPEC-APP.md U2, 2026-12-22) Settings tab, "Badge firmware" section: shows the badge's version (INFO) and the bundled version. When the
   bundled build is newer, an "Update badge firmware" button; otherwise "Reinstall firmware" under an advanced
   expander. Both confirm first ("Keep the phone near the badge and the badge powered; music must be stopped;
   about 2 minutes").

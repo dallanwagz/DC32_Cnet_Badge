@@ -1,0 +1,93 @@
+/// Names, one-line descriptions and card colours of the music modes and idle animations.
+library;
+
+import 'dart:math' as math;
+
+import 'package:material_ui/material_ui.dart';
+
+import '../protocol.dart';
+
+class ModeInfo {
+  const ModeInfo(this.name, this.description, this.dots);
+
+  final String name;
+  final String description;
+
+  /// The four dots of the mode card.
+  final List<Color> dots;
+}
+
+const Color _red = Color(0xFFFF3B5C);
+const Color _orange = Color(0xFFFF7A1A);
+const Color _yellow = Color(0xFFFFD21F);
+const Color _green = Color(0xFF5CE65C);
+const Color _teal = Color(0xFF1FD1C1);
+const Color _blue = Color(0xFF3D7BFF);
+const Color _violet = Color(0xFF8A5CFF);
+
+/// The music modes in settings order (P4 byte 1). Add a mode here when the firmware gains one.
+const List<ModeInfo> musicModes = <ModeInfo>[
+  ModeInfo('Gradient', 'A green to red level meter with a peak dot that hangs on.',
+      <Color>[_green, _yellow, _orange, _red]),
+  ModeInfo('Classic', 'The original look: one color at a time, changing as it goes.',
+      <Color>[_teal, _teal, _teal, Color(0x401FD1C1)]),
+  ModeInfo('Rainbow', 'All eight lights drift through the rainbow, brighter when it gets loud.',
+      <Color>[_red, _yellow, _teal, _violet]),
+  ModeInfo('Comets', 'Every beat launches a comet up the meter.',
+      <Color>[Color(0x403D7BFF), Color(0x903D7BFF), _blue, Color(0xFF242424)]),
+];
+
+/// How many modes the rail shows (SPEC-APP U6).
+int visibleModeCount(BadgeStatus? status) =>
+    math.min(status == null || status.modes == 0 ? modeCount : status.modes, musicModes.length);
+
+/// The mode's info; a mode this app does not know still gets a name (U6).
+ModeInfo modeInfo(int mode) => mode >= 0 && mode < musicModes.length
+    ? musicModes[mode]
+    : ModeInfo('Mode ${mode + 1}', 'A newer mode on your badge.', const <Color>[_teal, _teal, _teal, _teal]);
+
+/// Idle animation name for a settings value, including Cycle all.
+String idleName(int anim) =>
+    anim >= 0 && anim < idleAnimationNames.length ? idleAnimationNames[anim] : 'Cycle all';
+
+/// The six touch pads, in pad order (P4).
+const List<String> padLabels = <String>['Play', 'Rewind', 'Forward', 'Volume down', 'Volume up', 'Mute'];
+
+// Human-readable slider values.
+
+/// 8-bit scale as a percentage, never 0 % (the badge's floor is 8 of 255).
+String percentOf255(int v) => '${math.max(1, (v * 100 / 255).round())}%';
+
+/// Volume 0..127 as a percentage.
+String volumePercent(int v) => '${(v.clamp(0, 127) * 100 / 127).round()}%';
+
+String fallWord(int pxPerS) => switch (pxPerS) {
+      < 12 => 'Lazy',
+      < 22 => 'Smooth',
+      < 40 => 'Balanced',
+      < 70 => 'Snappy',
+      _ => 'Instant',
+    };
+
+String cometWord(int pxPerS) => switch (pxPerS) {
+      < 12 => 'Drifting',
+      < 26 => 'Steady',
+      < 42 => 'Fast',
+      _ => 'Warp',
+    };
+
+/// A low ratio reacts to more beats.
+String beatWord(int ratioX10) => switch (ratioX10) {
+      < 14 => 'Every tap',
+      < 19 => 'Most beats',
+      < 27 => 'Strong beats',
+      _ => 'Big drops only',
+    };
+
+String seconds(double s) => '${s.toStringAsFixed(1)} s';
+
+String holdText(int hold10ms) => hold10ms == 0 ? 'Off' : seconds(hold10ms / 100);
+
+String speedText(int x10) => '${(x10 / 10).toStringAsFixed(1)}×';
+
+String minutesText(int m) => '$m min';
