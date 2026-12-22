@@ -109,6 +109,9 @@ class FakePhone implements PhonePort {
   Future<void> openLocationSettings() async => calls.add('location settings');
 
   @override
+  Future<void> openBluetoothSettings() async => calls.add('bluetooth settings');
+
+  @override
   Future<void> backgroundDone() async => calls.add('background done');
 }
 

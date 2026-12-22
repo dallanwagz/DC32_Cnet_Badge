@@ -80,6 +80,10 @@ Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `F
 - **Primary button.** 60 high, radius 999, `text` fill, black label. One per screen.
 - **Update card.** `accent` fill, black text, black button. The only large area of accent in the app,
   shown only when an update is available.
+- **Sound prompt.** Compact `surface` card, radius 20, between the hero and the mode rail while no phone is connected for
+  music: item title, one `muted` sentence, and on Android a 44 high primary button. The meter shrinks to 168 high (140 below
+  360 pt width) to make room, so nothing of it is below the fold. The first run has a full screen with the same steps, numbered (mono
+  numbers in `muted`), as step 2 (SPEC-APP AC1..AC8).
 - **Tab bar.** Live, Studio, Device. Active is `accent`; 1 px `line` on top.
 - **Link chip.** Top right of Live: dot plus `Connected`, `Reconnecting…` or `Offline`.
 

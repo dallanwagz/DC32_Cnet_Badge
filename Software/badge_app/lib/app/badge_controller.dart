@@ -174,6 +174,34 @@ class BadgeController extends ChangeNotifier {
     return connected && s != null && (player.asleep || player.lightsOff && _idlePicture(s));
   }
 
+  bool _soundKnown = false;
+  bool _soundStep = false;
+
+  /// Audio was seen before, or the person skipped its first-run step: it will not come again (AC6).
+  bool get soundKnown => _soundKnown;
+
+  /// The first-run step "Connect for sound" is due (AC5).
+  bool get soundStep => _soundStep;
+
+  void skipSoundStep() {
+    _endSoundStep();
+    _changed();
+  }
+
+  void _endSoundStep() {
+    _soundStep = false;
+    if (_soundKnown) return;
+    _soundKnown = true;
+    unawaited(_store.saveSoundKnown());
+  }
+
+  /// Only for a badge that is ours and ready: audio of an unpaired one says nothing about this phone (AC6).
+  void _lookForSound() {
+    if (!connected || !(_status?.a2dpConnected ?? false)) return;
+    if (_soundStep && !_background) unawaited(HapticFeedback.successNotification());
+    _endSoundStep();
+  }
+
   static bool _idlePicture(BadgeStatus s) => !(s.a2dpConnected && (s.playing || s.muted));
 
   void _changed() {
@@ -192,6 +220,7 @@ class BadgeController extends ChangeNotifier {
     _badge = await _store.loadBadge();
     _presets = await _store.loadPresets();
     _ownPalette = await _store.loadPalette();
+    _soundKnown = await _store.loadSoundKnown();
     final last = await _store.loadSettings();
     if (_disposed) return;
     if (last != null) _sync.show(last);
@@ -417,6 +446,7 @@ class BadgeController extends ChangeNotifier {
       final idle = s.idleAnim != before.idleAnim && s.idleAnim != settings.idleAnim;
       if (mode || idle) _sync.markStale();
     }
+    _lookForSound();
     _changed();
   }
 
@@ -428,11 +458,13 @@ class BadgeController extends ChangeNotifier {
       player.forget();
       _info = null;
       _updatesUnavailable = false;
+      _soundStep = !_soundKnown && !(_status?.a2dpConnected ?? false);
     }
     _badge = badge;
     _store.saveBadge(badge);
     _phase = AppPhase.home;
     _link = LinkState.connected;
+    _lookForSound();
     _sync.attach(settings);
     if (_background) {
       _letGo();

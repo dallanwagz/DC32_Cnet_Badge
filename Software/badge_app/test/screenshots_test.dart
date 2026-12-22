@@ -102,6 +102,19 @@ void main() {
     await _shot(tester, '02f-live-resting');
   });
 
+  for (final (android, a, b) in const <(bool, String, String)>[(true, 'k', 'g'), (false, 'l', 'h')]) {
+    final suffix = android ? '' : '-iphone';
+    testWidgets('no music source$suffix', (tester) async {
+      final l = link(now: status(a2dp: false, playing: false, idleAnim: 5));
+      await pumpApp(tester, l, store: MemoryStore(), phone: FakePhone(isAndroid: android));
+      await settle(tester, 1000);
+      await tapKey(tester, 'pair-button');
+      await _shot(tester, '01$a-connect-sound$suffix');
+      await tapKey(tester, 'skip-sound-button');
+      await _shot(tester, '02$b-live-no-music$suffix');
+    });
+  }
+
   testWidgets('sleep timer', (tester) async {
     await pumpApp(tester, link());
     await tapKey(tester, 'tab-device');

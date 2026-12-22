@@ -14,7 +14,7 @@ import io.flutter.plugin.common.MethodChannel
 
 /**
  * Answers lib/app/phone_access.dart: the Bluetooth permission, which flutter_reactive_ble does not ask for, and the
- * system pages that solve a Bluetooth problem (SPEC-APP SR5, SR7). What the answers mean is decided in Dart.
+ * system pages that solve a Bluetooth problem or connect the sound (SPEC-APP SR5, SR7, AC4). What the answers mean is decided in Dart.
  */
 class MainActivity : FlutterActivity() {
     private var asking: MethodChannel.Result? = null
@@ -46,6 +46,10 @@ class MainActivity : FlutterActivity() {
                 }
                 "openLocationSettings" -> {
                     open(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                    result.success(null)
+                }
+                "openBluetoothSettings" -> {
+                    if (!open(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))) open(Intent(Settings.ACTION_SETTINGS))
                     result.success(null)
                 }
                 else -> result.notImplemented()

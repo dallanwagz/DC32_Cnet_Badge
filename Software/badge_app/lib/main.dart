@@ -12,6 +12,7 @@ import 'app/store.dart';
 import 'badge_link.dart';
 import 'screens/connect_screen.dart';
 import 'screens/home_shell.dart';
+import 'screens/sound_screen.dart';
 import 'ui/tokens.dart';
 
 void main() {
@@ -67,6 +68,7 @@ class _FonyBitmanAppState extends State<FonyBitmanApp> with WidgetsBindingObserv
   final GlobalKey<ScaffoldMessengerState> _messenger = GlobalKey<ScaffoldMessengerState>();
   late final StreamSubscription<String> _messages;
   AppPhase _phase = AppPhase.loading;
+  bool _soundStep = false;
 
   @override
   void initState() {
@@ -97,10 +99,13 @@ class _FonyBitmanAppState extends State<FonyBitmanApp> with WidgetsBindingObserv
   }
 
   void _onChange() {
-    if (_controller.phase == _phase) return;
+    if (_controller.phase == _phase && _controller.soundStep == _soundStep) return;
     // Pages opened from Device make no sense once Connect takes over.
     if (_controller.phase == AppPhase.connect) _navigator.currentState?.popUntil((route) => route.isFirst);
-    setState(() => _phase = _controller.phase);
+    setState(() {
+      _phase = _controller.phase;
+      _soundStep = _controller.soundStep;
+    });
   }
 
   @override
@@ -132,6 +137,7 @@ class _FonyBitmanAppState extends State<FonyBitmanApp> with WidgetsBindingObserv
             child: switch (_phase) {
               AppPhase.loading => const ColoredBox(color: AppColors.bg, child: SizedBox.expand()),
               AppPhase.connect => ConnectScreen(controller: _controller),
+              AppPhase.home when _soundStep => SoundStepScreen(controller: _controller),
               AppPhase.home => HomeShell(controller: _controller, otaSleep: widget.otaSleep),
             },
           ),
