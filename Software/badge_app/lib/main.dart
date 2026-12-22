@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'app/badge_controller.dart';
 import 'app/extras.dart';
 import 'app/firmware_bundle.dart';
+import 'app/screen_awake.dart';
 import 'app/store.dart';
 import 'badge_link.dart';
 import 'screens/connect_screen.dart';
@@ -37,6 +38,7 @@ class FonyBitmanApp extends StatefulWidget {
     required this.store,
     this.firmwareLoader = loadBundledFirmware,
     this.extrasBuilder = noExtras,
+    this.screenAwake = const PhoneScreenAwake(),
     this.otaSleep,
   });
 
@@ -44,6 +46,7 @@ class FonyBitmanApp extends StatefulWidget {
   final KeyValueStore store;
   final BundledFirmwareLoader firmwareLoader;
   final BadgeExtrasBuilder extrasBuilder;
+  final ScreenAwake screenAwake;
 
   /// Tests inject a no-wait sleep for the update's pauses.
   final Future<void> Function(Duration)? otaSleep;
@@ -58,6 +61,7 @@ class _FonyBitmanAppState extends State<FonyBitmanApp> with WidgetsBindingObserv
     store: widget.store,
     firmwareLoader: widget.firmwareLoader,
     extrasBuilder: widget.extrasBuilder,
+    screenAwake: widget.screenAwake,
   );
   final GlobalKey<NavigatorState> _navigator = GlobalKey<NavigatorState>();
   final GlobalKey<ScaffoldMessengerState> _messenger = GlobalKey<ScaffoldMessengerState>();

@@ -86,6 +86,9 @@ class PlayerSync {
     _stateSub = null;
     _trackSub = null;
     _queue.clear();
+    _pump = null; // a command still being written belongs to the old link; the next one does not wait for it
+    _gap?.cancel();
+    _gap = null;
     _endVolumeHold();
     _dragging = false;
     _countdown?.cancel();
@@ -123,7 +126,7 @@ class PlayerSync {
 
   Future<void> _run() async {
     final pump = _pump = Completer<void>();
-    while (_queue.isNotEmpty) {
+    while (_pump == pump && _queue.isNotEmpty) {
       if (_queue.first[0] == commandSetVolume && _gap != null) break; // the gap timer continues
       final command = _queue.removeAt(0);
       final generation = _generation;
@@ -140,7 +143,7 @@ class PlayerSync {
       }
       if (command[0] == commandSetVolume && generation == _generation) _volumeWritten();
     }
-    _pump = null;
+    if (_pump == pump) _pump = null;
     pump.complete();
   }
 

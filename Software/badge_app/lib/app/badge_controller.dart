@@ -13,6 +13,7 @@ import 'extras.dart';
 import 'firmware_bundle.dart';
 import 'player.dart';
 import 'presets.dart';
+import 'screen_awake.dart';
 import 'settings_sync.dart';
 import 'store.dart';
 
@@ -53,6 +54,7 @@ class BadgeController extends ChangeNotifier {
     required KeyValueStore store,
     this.firmwareLoader = loadBundledFirmware,
     this.extrasBuilder = noExtras,
+    this.screenAwake = const PhoneScreenAwake(),
   }) : _store = AppStore(store) {
     _sync = SettingsSync(
       read: () => _guard(link.readSettings()),
@@ -90,6 +92,7 @@ class BadgeController extends ChangeNotifier {
   final BadgeLink link;
   final BundledFirmwareLoader firmwareLoader;
   final BadgeExtrasBuilder extrasBuilder;
+  final ScreenAwake screenAwake;
   final AppStore _store;
   late final SettingsSync _sync;
 
@@ -467,7 +470,7 @@ class BadgeController extends ChangeNotifier {
     if (_selected == null) {
       _pickTimer ??= Timer(pickAfter, () {
         _pickTimer = null;
-        if (_selected == null && _found.isNotEmpty) select(_found.first);
+        if (_selected == null && _found.isNotEmpty) _select(_found.first);
       });
     }
   }
@@ -475,8 +478,14 @@ class BadgeController extends ChangeNotifier {
   Map<String, FoundBadge>? get _selectedById =>
       _selected == null ? null : <String, FoundBadge>{_selected!.id: _selected!};
 
+  /// The person picked [badge]: from now on the remembered one no longer connects by itself (N10).
   void select(FoundBadge badge) {
     if (_stage == ConnectStage.pairing) return;
+    _autoPaired = true;
+    _select(badge);
+  }
+
+  void _select(FoundBadge badge) {
     if (_selected?.id != badge.id) _pairingSeconds = 0;
     _selected = badge;
     _stage = ConnectStage.ready;
@@ -512,6 +521,7 @@ class BadgeController extends ChangeNotifier {
     final badge = _selected;
     if (badge == null || _stage == ConnectStage.pairing || _phase != AppPhase.connect) return;
     _probeTimer?.cancel();
+    _autoPaired = true;
     _stage = ConnectStage.pairing;
     _changed();
     final reuse = _probed && link.deviceId == badge.id;
@@ -611,20 +621,25 @@ class BadgeController extends ChangeNotifier {
     _updating = true;
     _link = LinkState.reconnecting; // until _takeBack() has read the badge again
     _stopReconnect();
-    await player.quiesce();
-    await _sync.quiesce();
-    _newGeneration();
-    _sync.detach();
-    _changed();
     try {
+      _screen(screenAwake.hold);
+      await player.quiesce();
+      await _sync.quiesce();
+      _newGeneration();
+      _sync.detach();
+      _changed();
       final info = await updater.run(onProgress);
       _info = info;
       return info;
     } finally {
+      _screen(screenAwake.release);
       _updating = false;
       if (!_disposed) unawaited(_takeBack());
     }
   }
+
+  /// The update goes on without it when the phone refuses.
+  static void _screen(Future<void> Function() call) => unawaited(Future<void>.sync(call).catchError((Object _) {}));
 
   Future<void> _takeBack() async {
     final badge = _badge;

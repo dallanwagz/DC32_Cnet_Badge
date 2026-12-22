@@ -59,7 +59,8 @@ class _HomeShellState extends State<HomeShell> {
       );
 }
 
-/// Dims [child] and ignores touches while the badge cannot be reached (N2).
+/// Dims [child] and ignores touches while the badge cannot be reached (N2). [IgnorePointer] blocks the actions of
+/// screen readers too; the label tells them why (U12).
 class LinkGate extends StatelessWidget {
   const LinkGate({super.key, required this.controller, required this.child});
 
@@ -67,12 +68,17 @@ class LinkGate extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => IgnorePointer(
-        ignoring: !controller.connected,
-        child: AnimatedOpacity(
-          opacity: controller.connected ? 1 : 0.4,
-          duration: motion(context),
-          child: child,
+  Widget build(BuildContext context) => Semantics(
+        container: !controller.connected,
+        explicitChildNodes: !controller.connected,
+        label: controller.connected ? null : 'Unavailable until your badge is connected',
+        child: IgnorePointer(
+          ignoring: !controller.connected,
+          child: AnimatedOpacity(
+            opacity: controller.connected ? 1 : 0.4,
+            duration: motion(context),
+            child: child,
+          ),
         ),
       );
 }

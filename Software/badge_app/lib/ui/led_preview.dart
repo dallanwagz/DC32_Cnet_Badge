@@ -223,8 +223,9 @@ class PreviewLedSource implements LedFrameSource {
   }
 
   /// Draws bottom-up like the renderer, then flips to hardware order and applies the brightness.
+  /// Works in two reused buffers; a new frame is made only when the picture changed (L8).
   MeterFrame _draw() {
-    final out = List<int>.filled(ledCount, 0);
+    final out = _logical..fillRange(0, ledCount, 0);
     if (kind == PreviewKind.music) {
       _drawMusic(out);
     } else {
@@ -234,8 +235,15 @@ class PreviewLedSource implements LedFrameSource {
       }
     }
     final bright = settings.brightness.clamp(0, 255);
-    return MeterFrame(<int>[for (var i = ledCount - 1; i >= 0; i--) _scale(_limit(out[i]), bright, 255)]);
+    for (var i = 0; i < ledCount; i++) {
+      _hardware[ledCount - 1 - i] = _scale(_limit(out[i]), bright, 255);
+    }
+    return _shown.shows(_hardware) ? _shown : _shown = MeterFrame(_hardware);
   }
+
+  final List<int> _logical = List<int>.filled(ledCount, 0);
+  final List<int> _hardware = List<int>.filled(ledCount, 0);
+  MeterFrame _shown = MeterFrame.off;
 
   void _drawMusic(List<int> out) {
     switch (settings.mode) {

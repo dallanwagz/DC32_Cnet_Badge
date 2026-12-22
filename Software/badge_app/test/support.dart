@@ -1,3 +1,4 @@
+import 'dart:io' show sleep;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -5,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:fony_bitman/app/extras.dart';
 import 'package:fony_bitman/app/firmware_bundle.dart';
+import 'package:fony_bitman/app/screen_awake.dart';
 import 'package:fony_bitman/app/store.dart';
 import 'package:fony_bitman/badge_link.dart';
 import 'package:fony_bitman/main.dart';
@@ -55,6 +57,24 @@ Future<void> settle(WidgetTester tester, [int ms = 600]) async {
   }
 }
 
+class FakeScreen implements ScreenAwake {
+  final List<String> calls = <String>[];
+
+  /// The phone refuses.
+  bool broken = false;
+
+  Future<void> _call(String name) async {
+    calls.add(name);
+    if (broken) throw StateError('no wakelock');
+  }
+
+  @override
+  Future<void> hold() => _call('hold');
+
+  @override
+  Future<void> release() => _call('release');
+}
+
 /// Runs the whole app on an iPhone-sized screen.
 Future<void> pumpApp(
   WidgetTester tester,
@@ -62,6 +82,7 @@ Future<void> pumpApp(
   MemoryStore? store,
   BundledFirmware? bundle,
   BadgeExtrasBuilder extras = noExtras,
+  FakeScreen? screen,
   double textScale = 1,
   Size size = const Size(390, 844),
 }) async {
@@ -77,6 +98,7 @@ Future<void> pumpApp(
     store: store ?? rememberedStore(),
     firmwareLoader: () async => bundle,
     extrasBuilder: extras,
+    screenAwake: screen ?? FakeScreen(),
     otaSleep: (_) async {},
   ));
   // Leave nothing running: the controller owns timers.
@@ -101,5 +123,25 @@ Future<void> settleReal(WidgetTester tester, [int ms = 3000]) async {
   for (var t = 0; t < ms; t += 100) {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 1)));
     await tester.pump(const Duration(milliseconds: 100));
+  }
+}
+
+/// Stops taking data part of the way, so the progress screen can be seen.
+class HalfwayLink extends FakeBadgeLink {
+  HalfwayLink() : super(badges: const <FoundBadge>[badgeA], status: status());
+
+  bool _open = false;
+  int _sent = 0;
+
+  void resume() => _open = true;
+
+  @override
+  Future<void> otaData(List<int> bytes) async {
+    _sent += bytes.length;
+    if (!_open && _sent > 24000) sleep(const Duration(milliseconds: 260)); // the updater reports every 250 ms
+    while (!_open && _sent > 25000) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    return super.otaData(bytes);
   }
 }

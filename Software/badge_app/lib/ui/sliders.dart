@@ -1,6 +1,8 @@
 /// The two sliders of the design: the control-centre style [FillSlider] and the thin [LineSlider].
 library;
 
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -41,6 +43,18 @@ class _ValueDragState extends State<_ValueDrag> {
   /// Unrounded position of the drag, 0..1.
   double _at = 0;
   late int _sent = widget.value;
+  bool _dragging = false;
+
+  /// Taken away under the finger (a second finger on a tab): the value still ends, once building is over. A cancelled
+  /// touch needs nothing extra: after a drag has started, Flutter reports it as onHorizontalDragEnd.
+  @override
+  void dispose() {
+    if (_dragging) {
+      final (end, value) = (widget.onEnd, _sent);
+      scheduleMicrotask(() => end(value));
+    }
+    super.dispose();
+  }
 
   int get _min => widget.limits.min;
   int get _max => widget.limits.max;
@@ -84,11 +98,15 @@ class _ValueDragState extends State<_ValueDrag> {
             excludeFromSemantics: true,
             dragStartBehavior: DragStartBehavior.down,
             onHorizontalDragStart: (_) {
+              _dragging = true;
               _sent = widget.value;
               _at = _fraction(widget.value);
             },
             onHorizontalDragUpdate: (d) => _move(_at + d.delta.dx / width),
-            onHorizontalDragEnd: (_) => widget.onEnd(_sent),
+            onHorizontalDragEnd: (_) {
+              _dragging = false;
+              widget.onEnd(_sent);
+            },
             onTapUp: (d) {
               _sent = widget.value;
               _move((d.localPosition.dx - widget.inset) / width);

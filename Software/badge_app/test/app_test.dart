@@ -177,6 +177,30 @@ void main() {
       expect(find.text('Connected'), findsOneWidget);
     });
 
+    for (final picked in const <bool>[true, false]) {
+      testWidgets('Connect, remembered badge seen late: ${picked ? 'the badge the person picked wins' : 'it connects'} '
+          '(N4, N10)', (tester) async {
+        final link = _ScanLink();
+        addTearDown(link.seen.close);
+        await pumpApp(tester, link);
+        link
+          ..connectError = const BadgeLinkException('gone')
+          ..dropLink();
+        await settle(tester);
+        await tester.tap(find.byType(LinkChip));
+        link.connectError = null;
+        await settle(tester, 100);
+        link.seen.add(const <FoundBadge>[badgeB]);
+        await settle(tester, 1000);
+        expect(link.connectedId, 'B'); // picked for them, to show the countdown
+        if (picked) await tapKey(tester, 'badge-B');
+        link.seen.add(const <FoundBadge>[badgeB, badgeA]);
+        await settle(tester, 1000);
+        expect(link.connectedId, picked ? 'B' : 'A');
+        expect(find.byType(picked ? ConnectScreen : HomeShell), findsOneWidget);
+      });
+    }
+
     testWidgets('a badge that forgot this phone leads to Connect (N5)', (tester) async {
       final link = _badge()..refusePairing = true;
       await pumpApp(tester, link);
@@ -450,6 +474,44 @@ void main() {
     });
   });
 
+  group('Drags that do not end normally (U13)', () {
+    testWidgets('cancelled by the system: final write, and the badge’s volume shows again', (tester) async {
+      final link = _badge();
+      await pumpApp(tester, link);
+      for (final key in const <String>['brightness-slider', 'volume-slider']) {
+        final slider = find.byKey(Key(key));
+        await tester.ensureVisible(slider);
+        await tester.pump();
+        final finger = await tester.startGesture(tester.getCenter(slider));
+        await finger.moveBy(const Offset(-30, 0));
+        await tester.pump();
+        await finger.moveBy(const Offset(-30, 0));
+        await finger.cancel();
+        await settle(tester, 2100);
+      }
+      expect(link.settingsWrites.last[2], tester.widget<FillSlider>(find.byKey(const Key('brightness-slider'))).value);
+      link.pushStatus(status(volume: 20));
+      await settle(tester, 100);
+      expect(tester.widget<FillSlider>(find.byKey(const Key('volume-slider'))).value, 20);
+    });
+
+    testWidgets('slider removed under the finger', (tester) async {
+      final ends = <int>[];
+      final slider = FillSlider(
+          label: 'x', value: 100, limits: SettingsLimits.brightness, valueText: (v) => '$v',
+          onChanged: (_) {}, onEnd: ends.add);
+      await tester.pumpWidget(MaterialApp(home: Center(child: slider)));
+      final finger = await tester.startGesture(tester.getCenter(find.byType(FillSlider)));
+      await finger.moveBy(const Offset(60, 0));
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      expect(ends, hasLength(1));
+      expect(ends.single, greaterThan(100));
+      await finger.up();
+      expect(ends, hasLength(1));
+    });
+  });
+
   group('Studio', () {
     testWidgets('every music slider writes its field', (tester) async {
       final link = _badge();
@@ -658,9 +720,58 @@ void main() {
       expect(find.text('All done'), findsOneWidget);
     });
 
-    testWidgets('a running update cannot be left, only cancelled (M1)', (tester) async {
+    testWidgets('Cancel stops the transfer, the badge keeps its firmware and the app is connected again (V3, N9)',
+        (tester) async {
+      final link = HalfwayLink();
+      final screen = FakeScreen();
+      await pumpApp(tester, link, bundle: firmware(size: 40000), screen: screen);
+      expect(screen.calls, isEmpty);
+      await tapKey(tester, 'tab-device');
+      await tapKey(tester, 'ota-update-button');
+      await tapKey(tester, 'dialog-confirm');
+      await settleReal(tester, 1500);
+      expect(find.text('Sending'), findsOneWidget);
+      expect(screen.calls, <String>['hold']);
+      await tapKey(tester, 'ota-cancel-button');
+      expect(find.text('Stopping…'), findsOneWidget);
+      link.resume();
+      await settleReal(tester, 1500);
+      expect(find.text('Update stopped'), findsOneWidget);
+      expect(find.text('Update cancelled. The badge keeps its current firmware.'), findsOneWidget);
+      expect(link.otaControlWrites.last, <int>[otaCommandAbort]);
+      expect(link.infoBuild, 1);
+      expect(screen.calls, <String>['hold', 'release']);
+      await tapKey(tester, 'ota-done-button');
+      await tapKey(tester, 'tab-live');
+      expect(find.text('Connected'), findsOneWidget);
+    });
+
+    testWidgets('a phone that cannot keep its screen on still updates (N9)', (tester) async {
+      final screen = FakeScreen()..broken = true;
+      await pumpApp(tester, _badge(), bundle: firmware(), screen: screen);
+      await tapKey(tester, 'tab-device');
+      await tapKey(tester, 'ota-update-button');
+      await tapKey(tester, 'dialog-confirm');
+      await settleReal(tester);
+      expect(find.text('All done'), findsOneWidget);
+      expect(screen.calls, <String>['hold', 'release']);
+    });
+
+    testWidgets('no update service: says how to fix it and offers no update (G10)', (tester) async {
+      await pumpApp(tester, _NoUpdatesLink(), bundle: firmware());
+      await tapKey(tester, 'tab-device');
+      expect(find.byType(UpdateCard), findsNothing);
+      await tapKey(tester, 'row-firmware');
+      expect(tester.widget<Text>(find.byKey(const Key('firmware-problem'))).data, OtaUnavailableException.help);
+      expect(find.byKey(const Key('firmware-update-button')), findsNothing);
+      expect(find.byKey(const Key('ota-reinstall-button')), findsNothing);
+      expect(find.text('Look again'), findsOneWidget);
+    });
+
+    testWidgets('a running update cannot be left, and ends by itself when the link is lost (M1, N9)', (tester) async {
       final link = _badge()..otaHangReads = true;
-      await pumpApp(tester, link, bundle: firmware());
+      final screen = FakeScreen();
+      await pumpApp(tester, link, bundle: firmware(), screen: screen);
       await tapKey(tester, 'tab-device');
       await tapKey(tester, 'ota-update-button');
       await tapKey(tester, 'dialog-confirm');
@@ -671,8 +782,10 @@ void main() {
       link.dropLink(); // the updater owns the link: no reconnect behind its back
       await settle(tester, 3000);
       expect(link.connectCount, 1);
+      expect(screen.calls, <String>['hold']);
       await settleReal(tester, 9000);
       expect(find.text('Update stopped'), findsOneWidget);
+      expect(screen.calls, <String>['hold', 'release']);
     });
   });
 
@@ -714,6 +827,27 @@ void main() {
       handle.dispose();
     });
 
+    testWidgets('while reconnecting screen readers can read the controls but not use them, and hear why (U12)',
+        (tester) async {
+      final handle = tester.ensureSemantics();
+      final link = _badge();
+      await pumpApp(tester, link);
+      bool can(String label, SemanticsAction action) =>
+          tester.getSemantics(find.bySemanticsLabel(label)).getSemanticsData().hasAction(action);
+      final why = find.bySemanticsLabel('Unavailable until your badge is connected');
+      expect(why, findsNothing);
+      expect(can('Brightness', SemanticsAction.increase), isTrue);
+      expect(can('Classic', SemanticsAction.tap), isTrue);
+      link
+        ..connectError = const BadgeLinkException('gone')
+        ..dropLink();
+      await settle(tester);
+      expect(why, findsOneWidget);
+      expect(can('Brightness', SemanticsAction.increase), isFalse);
+      expect(can('Classic', SemanticsAction.tap), isFalse);
+      handle.dispose();
+    });
+
     testWidgets('mode changes give a selection click', (tester) async {
       final haptics = <Object?>[];
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
@@ -725,6 +859,24 @@ void main() {
       expect(haptics, <Object?>['HapticFeedbackType.selectionClick']);
     });
   });
+}
+
+/// The phone does not see the badge's update service.
+class _NoUpdatesLink extends FakeBadgeLink {
+  _NoUpdatesLink() : super(badges: const <FoundBadge>[badgeA], status: status());
+
+  @override
+  Future<BadgeInfo> readInfo() async => throw const OtaUnavailableException();
+}
+
+/// Reports badges when told to.
+class _ScanLink extends FakeBadgeLink {
+  _ScanLink() : super(status: status());
+
+  final StreamController<List<FoundBadge>> seen = StreamController<List<FoundBadge>>.broadcast();
+
+  @override
+  Stream<List<FoundBadge>> scan() => seen.stream;
 }
 
 /// Takes commands but never changes its volume.

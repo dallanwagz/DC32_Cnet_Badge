@@ -4,6 +4,8 @@ import 'package:fony_bitman/protocol.dart';
 import 'package:fony_bitman/ui/led_frame.dart';
 import 'package:fony_bitman/ui/led_preview.dart';
 import 'package:fony_bitman/ui/led_views.dart';
+import 'package:fony_bitman/ui/tokens.dart';
+import 'package:material_ui/material_ui.dart';
 
 int _sum(int c) => MeterFrame.r(c) + MeterFrame.g(c) + MeterFrame.b(c);
 
@@ -151,11 +153,41 @@ void main() {
     expect(a.frameAt(3600000), b.frameAt(1000));
   });
 
-  test('screen color: a pixel at the power cap is vivid, off is the unlit gray', () {
-    expect(ledDisplayColor(0).intensity, 0);
-    final yellow = ledDisplayColor(0x7F8000);
-    expect(yellow.intensity, 1);
-    expect(yellow.color.g, greaterThan(0.95));
-    expect(ledDisplayColor(0x003300).intensity, inExclusiveRange(0.3, 0.6));
+  test('an unchanged picture is the same frame object (L8)', () {
+    final p = PreviewLedSource(settings: BadgeSettings(mode: 1, fallPxPerS: 5));
+    final frames = _play(p, every: 10);
+    for (var i = 1; i < frames.length; i++) {
+      expect(identical(frames[i], frames[i - 1]), frames[i] == frames[i - 1]);
+    }
+  });
+
+  group('screen color (L9)', () {
+    int scale(int c, int k) =>
+        (MeterFrame.r(c) * k ~/ 255) << 16 | (MeterFrame.g(c) * k ~/ 255) << 8 | MeterFrame.b(c) * k ~/ 255;
+
+    test('unlit is exactly surface2', () => expect(ledDisplayColor(0), (color: AppColors.surface2, intensity: 0)));
+
+    test('hue and saturation are kept, and a lit pixel is never dark', () {
+      for (final full in const <int>[0xFF0000, 0x00FF00, 0x0000FF, 0xB64900, 0x6D9200, 0x555555, 0x800080]) {
+        for (final k in const <int>[255, 128, 64, 32]) {
+          final rgb = scale(full, k);
+          final led = HSVColor.fromColor(Color(0xFF000000 | rgb));
+          final shown = HSVColor.fromColor(ledDisplayColor(rgb).color);
+          expect(shown.saturation, closeTo(led.saturation, 0.01));
+          if (led.saturation > 0) expect(shown.hue, closeTo(led.hue, 1));
+          expect(shown.value, greaterThan(0.7), reason: '$k of ${full.toRadixString(16)}');
+        }
+      }
+    });
+
+    test('more power never looks dimmer, and halving it can be seen', () {
+      double value(int k) => HSVColor.fromColor(ledDisplayColor(k << 8).color).value;
+      for (var k = 1; k <= 255; k++) {
+        expect(value(k), greaterThanOrEqualTo(value(k - 1)));
+      }
+      expect(value(255), 1);
+      expect(value(255) - value(128), greaterThan(0.08));
+      expect(value(128) - value(32), greaterThan(0.1));
+    });
   });
 }

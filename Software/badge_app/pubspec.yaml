@@ -38,6 +38,8 @@ dependencies:
   flutter_reactive_ble: ^5.6.0
   # The remembered badge and the lighting presets (SPEC-APP S1, S4)
   shared_preferences: ^2.5.6
+  # Keeps the screen on during a firmware update (SPEC-APP N9)
+  wakelock_plus: ^1.8.2
 
 dev_dependencies:
   flutter_test:

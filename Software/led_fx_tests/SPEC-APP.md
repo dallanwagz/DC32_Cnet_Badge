@@ -189,3 +189,21 @@ Code review findings (Gemini 4 Hydrogen in place of GPT-6, 2026-12-22):
 - PA13 (N6) When a scan ends by itself (Bluetooth switched off), the next one starts after 2 s and reports the problem.
 - PA14 (L7) Mute counts only while an A2DP source is connected, as in the firmware.
 - PA15 Firmware details belong to one badge and are cleared when another becomes ready.
+
+Pull request review by the coordinator (2026-12-22):
+
+- U12 While the controls are dimmed (N2) screen readers can still read them but not act on them, and hear "Unavailable
+  until your badge is connected".
+- U13 A drag always ends with its final write (W3): on release, when the system cancels the touch, and when the slider is
+  taken off the screen under the finger.
+- L8 LED views draw without per-frame garbage where they can: shapes, paints and work buffers are reused, and a new frame
+  object is made only when the picture changed. The small previews on the idle cards share one clock at about 15 fps.
+- L9 One function maps LED values to screen colours, for the preview and the badge's own frames alike. Hue and saturation
+  are kept; brightness is lifted along a gamma curve so that any lit pixel looks like a glowing LED, more power never
+  looks dimmer, and an unlit pixel is exactly `surface2`. Below 4/255 of the power cap it fades towards `surface2`.
+- N9 The phone's screen is kept awake from the start of a firmware update until it has ended, in every way it can end
+  (done, failed, cancelled), and at no other time. If the phone refuses, the update goes on.
+- N10 (N4) Once the person has picked a badge or tapped Pair on Connect, the remembered badge no longer connects by
+  itself on that screen.
+- PA16 (P2, P3) The 100 ms volume gap and a command still being written belong to their link; neither delays the first
+  command on the next one.

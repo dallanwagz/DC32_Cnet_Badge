@@ -28,6 +28,12 @@ Future<void> _shot(WidgetTester tester, String name) async {
   });
 }
 
+/// Tapping scrolls the tapped thing into view; show the screen from its top again.
+Future<void> _toTop(WidgetTester tester) async {
+  await tester.drag(find.byType(ListView).first, const Offset(0, 600));
+  await settle(tester);
+}
+
 void main() {
   FakeBadgeLink link({BadgeStatus? now, BadgeSettings? settings}) =>
       FakeBadgeLink(badges: const <FoundBadge>[badgeA], status: now ?? status(idleAnim: 5))
@@ -56,10 +62,12 @@ void main() {
     await _shot(tester, '02-live');
     await tapKey(tester, 'mode-card-2');
     await settle(tester, 100);
+    await _toTop(tester);
     await _shot(tester, '02b-live-rainbow');
     await tester.drag(find.byKey(const Key('mode-card-2')), const Offset(-900, 0));
     await settle(tester);
     await tapKey(tester, 'mode-card-4');
+    await _toTop(tester);
     await _shot(tester, '02d-live-spectrum');
   });
 
@@ -135,7 +143,7 @@ void main() {
   });
 
   testWidgets('update', (tester) async {
-    final l = _HalfwayLink()
+    final l = HalfwayLink()
       ..infoBuild = 6
       ..infoVersion = '6-ab12cd3';
     await pumpApp(tester, l, bundle: firmware(size: 40000));
@@ -149,24 +157,4 @@ void main() {
     await settleReal(tester);
     await _shot(tester, '05c-update-done');
   });
-}
-
-/// Stops taking data part of the way, so the progress screen can be seen.
-class _HalfwayLink extends FakeBadgeLink {
-  _HalfwayLink() : super(badges: const <FoundBadge>[badgeA], status: status());
-
-  bool _open = false;
-  int _sent = 0;
-
-  void resume() => _open = true;
-
-  @override
-  Future<void> otaData(List<int> bytes) async {
-    _sent += bytes.length;
-    if (!_open && _sent > 24000) sleep(const Duration(milliseconds: 260)); // the updater reports every 250 ms
-    while (!_open && _sent > 25000) {
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-    }
-    return super.otaData(bytes);
-  }
 }

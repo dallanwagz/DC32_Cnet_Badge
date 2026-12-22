@@ -154,13 +154,14 @@ class _StudioScreenState extends State<StudioScreen> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
             const Eyebrow('When nothing is playing'),
             const SizedBox(height: 12),
-            for (var row = 0; row < 3; row++)
-              Padding(
-                padding: EdgeInsets.only(top: row == 0 ? 0 : 10),
-                child: Row(spacing: 10, children: <Widget>[
-                  for (var i = row * 3; i < row * 3 + 3; i++) Expanded(child: _idleCard(s, i)),
-                ]),
-              ),
+            LedDotsClock(
+              child: Column(spacing: 10, children: <Widget>[
+                for (var row = 0; row < 3; row++)
+                  Row(spacing: 10, children: <Widget>[
+                    for (var i = row * 3; i < row * 3 + 3; i++) Expanded(child: _idleCard(s, i)),
+                  ]),
+              ]),
+            ),
             const SizedBox(height: 26),
             const Eyebrow('Feel'),
             const SizedBox(height: 6),

@@ -88,7 +88,7 @@ cd Software/led_fx_tests; S=../DC32_Cnet_Badge
 for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p; do
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 188 app tests
+cd ../badge_app && flutter analyze && flutter test        # 202 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -98,7 +98,7 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
   1 and 2.
 - **iOS identity:** bundle id `com.dallanwagz.fonyBitman`, team `TLYZS5M3LM`. The Android applicationId is
   `com.dallanwagz.fony_bitman`.
-- **iOS 15+ only.** BLE is through `flutter_reactive_ble` 5.6.0, and `shared_preferences` keeps the remembered badge and the presets.
+- **iOS 15+ only.** BLE is through `flutter_reactive_ble` 5.6.0, and `shared_preferences` keeps the remembered badge and the presets; `wakelock_plus` keeps the screen on during an update.
 
 ## 3. Hardware
 
@@ -256,7 +256,7 @@ Behaviour rules: `Software/led_fx_tests/SPEC-APP.md`. Look: `Docs/app-design/DES
 | `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, storage, pad calibration, and `extras.dart` (features the firmware does not offer yet; null hides them) |
 | `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, LED views and the LED preview |
 | `lib/screens/` | Connect, Live, Studio (music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
-| `test/` | Protocol vectors, link, screens, player, updater (188 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
+| `test/` | Protocol vectors, link, screens, player, updater (202 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
 
 **Building and installing on an iPhone from the command line:**
 

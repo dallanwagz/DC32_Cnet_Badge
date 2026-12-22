@@ -13,6 +13,14 @@ class MeterFrame {
       : assert(pixels.length == ledCount),
         pixels = List<int>.unmodifiable(pixels);
 
+  /// True when [other] holds the same pixels.
+  bool shows(List<int> other) {
+    for (var i = 0; i < ledCount; i++) {
+      if (pixels[i] != other[i]) return false;
+    }
+    return true;
+  }
+
   static final MeterFrame off = MeterFrame(List<int>.filled(ledCount, 0));
 
   static int r(int c) => (c >> 16) & 0xFF;
@@ -20,13 +28,7 @@ class MeterFrame {
   static int b(int c) => c & 0xFF;
 
   @override
-  bool operator ==(Object other) {
-    if (other is! MeterFrame) return false;
-    for (var i = 0; i < ledCount; i++) {
-      if (pixels[i] != other.pixels[i]) return false;
-    }
-    return true;
-  }
+  bool operator ==(Object other) => other is MeterFrame && shows(other.pixels);
 
   @override
   int get hashCode => Object.hashAll(pixels);
