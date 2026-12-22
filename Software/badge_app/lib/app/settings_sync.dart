@@ -145,6 +145,15 @@ class SettingsSync {
     }
   }
 
+  /// Sends the unsent edits now, without the gap between writes (SRA2). Completes when none is left.
+  Future<void> flush() async {
+    if (_dirty.isNotEmpty) {
+      _final = true;
+      _run();
+    }
+    await _pumpDone?.future;
+  }
+
   /// Drops unsent edits, waits for the running operation and stops until [attach] or the end of [exclusive].
   Future<void> quiesce() async {
     _paused = true;

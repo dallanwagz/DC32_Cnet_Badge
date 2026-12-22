@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../app/badge_controller.dart';
+import '../app/phone_access.dart';
 import '../badge_link.dart';
 import '../ui/components.dart';
 import '../ui/icons.dart';
@@ -42,9 +43,7 @@ class ConnectScreen extends StatelessWidget {
 
   /// Eyebrow, headline and explanation for the state we are in.
   (String, String, String) _words() {
-    if (controller.bluetoothProblem case final problem?) {
-      return ('Bluetooth', 'Bluetooth\nis not ready.', problem);
-    }
+    if (controller.bluetoothProblem case final problem?) return _problemWords(problem);
     if (controller.stage == ConnectStage.pairing) {
       return controller.outOfReach
           ? ('Found it', 'Welcome\nback.', 'Connecting to your badge.')
@@ -71,6 +70,104 @@ class ConnectScreen extends StatelessWidget {
       'The lights pulse blue when your badge is ready to pair. You only do this once.',
     );
   }
+
+  /// What stops the phone, in words for people (SR5).
+  (String, String, String) _problemWords(PhoneBluetooth problem) {
+    final android = controller.access.port.isAndroid;
+    switch (problem) {
+      case PhoneBluetooth.off:
+        return (
+          'Bluetooth',
+          'Bluetooth\nis off.',
+          android
+              ? 'Your phone talks to the badge over Bluetooth. Turn it on to go on.'
+              : 'Turn it on in Control Center or in Settings. This screen goes on by itself.',
+        );
+      case PhoneBluetooth.locationOff:
+        return (
+          'Location',
+          'Turn on\nlocation.',
+          'On this version of Android, finding Bluetooth devices only works while location is on. '
+              'The app never looks at where you are.',
+        );
+      case PhoneBluetooth.unsupported:
+        return (
+          'Bluetooth',
+          'This phone\ncan’t do it.',
+          'Your badge needs Bluetooth Low Energy, and this device doesn’t have it. Try the app on another phone.',
+        );
+      case PhoneBluetooth.notAllowed || PhoneBluetooth.unknown || PhoneBluetooth.ready:
+        final legacy = controller.access.legacy;
+        final what = legacy ? 'location' : 'nearby devices';
+        return switch (controller.accessStep) {
+          AccessStep.askAgain => (
+              'Permission',
+              'It needs\nyour OK.',
+              legacy
+                  ? 'Without location, Android doesn’t let the app find your badge. The app never looks at where '
+                      'you are.'
+                  : 'Without nearby devices, the app can’t find your badge or talk to it. It’s used for nothing else.',
+            ),
+          AccessStep.settings => (
+              'Permission',
+              'Allow it in\nSettings.',
+              android
+                  ? 'Open Settings, tap Permissions, then allow $what. The app can’t reach your badge without it.'
+                  : 'Open Settings and switch on Bluetooth for Fony Bitman. The app can’t reach your badge without it.',
+            ),
+          _ => (
+              'Before we start',
+              'Let’s find\nyour badge.',
+              legacy
+                  ? 'Android asks for your location next, because it counts finding Bluetooth devices as that. '
+                      'The app never looks at where you are.'
+                  : 'Android asks next if the app may find and connect to nearby devices. It’s only used for your '
+                      'badge.',
+            ),
+        };
+    }
+  }
+
+  /// The one thing that solves [problem], if the app can help (SR5).
+  Widget? _problemButton(PhoneBluetooth problem) {
+    final port = controller.access.port;
+    final (String label, VoidCallback onTap)? action = switch (problem) {
+      PhoneBluetooth.off when port.isAndroid => ('Turn on Bluetooth', port.turnOnBluetooth),
+      PhoneBluetooth.locationOff => ('Open location settings', port.openLocationSettings),
+      PhoneBluetooth.notAllowed => switch (controller.accessStep) {
+          AccessStep.ask => ('Continue', controller.askForAccess),
+          AccessStep.askAgain => ('Ask again', controller.askForAccess),
+          AccessStep.settings => ('Open Settings', port.openAppSettings),
+          AccessStep.granted || null => null,
+        },
+      _ => null,
+    };
+    if (action == null) return null;
+    return PrimaryButton(key: const Key('bluetooth-button'), label: action.$1, onTap: action.$2);
+  }
+
+  Widget _problem(BuildContext context, PhoneBluetooth problem) {
+    final button = _problemButton(problem);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
+      if (button != null)
+        button
+      else if (problem == PhoneBluetooth.off)
+        _Card(
+          child: Row(spacing: 14, children: <Widget>[
+            const _Bars(level: 0),
+            Expanded(
+                child: Text('Waiting for Bluetooth', style: AppText.label.copyWith(color: AppColors.muted))),
+          ]),
+        ),
+      _helpButton(context),
+    ]);
+  }
+
+  Widget _helpButton(BuildContext context) => QuietButton(
+        key: const Key('help-button'),
+        label: 'Can’t see it? Get help',
+        onTap: () => _showHelp(context),
+      );
 
   Widget _intro(BuildContext context) {
     final (eyebrow, title, body) = _words();
@@ -109,6 +206,7 @@ class ConnectScreen extends StatelessWidget {
   }
 
   Widget _nearby(BuildContext context) {
+    if (controller.bluetoothProblem case final problem?) return _problem(context, problem);
     final found = controller.found;
     final pairing = controller.stage == ConnectStage.pairing;
     final retry = controller.stage == ConnectStage.refused;
@@ -121,7 +219,7 @@ class ConnectScreen extends StatelessWidget {
             const _Bars(level: 0),
             Expanded(
               child: Text(
-                controller.bluetoothProblem == null ? 'Looking for badges…' : 'Waiting for Bluetooth',
+                'Looking for badges…',
                 style: AppText.label.copyWith(color: AppColors.muted),
               ),
             ),
@@ -137,11 +235,7 @@ class ConnectScreen extends StatelessWidget {
         busy: pairing,
         onTap: controller.selected == null ? null : controller.pair,
       ),
-      QuietButton(
-        key: const Key('help-button'),
-        label: 'Can’t see it? Get help',
-        onTap: () => _showHelp(context),
-      ),
+      _helpButton(context),
     ]);
   }
 

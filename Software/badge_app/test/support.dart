@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:fony_bitman/app/firmware_bundle.dart';
+import 'package:fony_bitman/app/phone_access.dart';
 import 'package:fony_bitman/app/screen_awake.dart';
 import 'package:fony_bitman/app/store.dart';
 import 'package:fony_bitman/badge_link.dart';
@@ -74,6 +75,52 @@ class FakeScreen implements ScreenAwake {
   Future<void> release() => _call('release');
 }
 
+/// A phone whose system questions the test answers.
+class FakePhone implements PhonePort {
+  FakePhone({this.isAndroid = true});
+
+  @override
+  bool isAndroid;
+
+  AccessReport now = const AccessReport(granted: true, explain: false);
+
+  /// What the next request answers; it becomes [now].
+  AccessReport? answer;
+
+  /// Everything the app asked for, in order.
+  final List<String> calls = <String>[];
+
+  @override
+  Future<AccessReport> permission() async => now;
+
+  @override
+  Future<AccessReport> request() async {
+    calls.add('request');
+    return now = answer ?? now;
+  }
+
+  @override
+  Future<void> openAppSettings() async => calls.add('app settings');
+
+  @override
+  Future<void> turnOnBluetooth() async => calls.add('bluetooth on');
+
+  @override
+  Future<void> openLocationSettings() async => calls.add('location settings');
+
+  @override
+  Future<void> backgroundDone() async => calls.add('background done');
+}
+
+/// The app goes to the background, step by step as on a phone.
+void leaveApp(WidgetTester tester) => <AppLifecycleState>[
+      AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused,
+    ].forEach(tester.binding.handleAppLifecycleStateChanged);
+
+void returnToApp(WidgetTester tester) => <AppLifecycleState>[
+      AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed,
+    ].forEach(tester.binding.handleAppLifecycleStateChanged);
+
 /// Runs the whole app on an iPhone-sized screen.
 Future<void> pumpApp(
   WidgetTester tester,
@@ -81,6 +128,7 @@ Future<void> pumpApp(
   MemoryStore? store,
   BundledFirmware? bundle,
   FakeScreen? screen,
+  FakePhone? phone,
   double textScale = 1,
   Size size = const Size(390, 844),
 }) async {
@@ -96,6 +144,7 @@ Future<void> pumpApp(
     store: store ?? rememberedStore(),
     firmwareLoader: () async => bundle,
     screenAwake: screen ?? FakeScreen(),
+    phone: phone ?? FakePhone(),
     otaSleep: (_) async {},
   ));
   // Leave nothing running: the controller owns timers.

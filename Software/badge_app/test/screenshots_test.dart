@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:fony_bitman/app/phone_access.dart';
 import 'package:fony_bitman/app/store.dart';
 import 'package:fony_bitman/badge_link.dart';
 import 'package:fony_bitman/protocol.dart';
@@ -56,6 +57,23 @@ void main() {
     await tapKey(tester, 'help-button');
     await _shot(tester, '01c-connect-help');
   });
+
+  for (final (name, problem, android, report) in const <(String, PhoneBluetooth, bool, AccessReport?)>[
+    ('01d-connect-bluetooth-off', PhoneBluetooth.off, true, null),
+    ('01e-connect-bluetooth-off-iphone', PhoneBluetooth.off, false, null),
+    ('01f-connect-permission', PhoneBluetooth.notAllowed, true, AccessReport(granted: false, explain: false)),
+    ('01g-connect-permission-refused', PhoneBluetooth.notAllowed, true, AccessReport(granted: false, explain: true)),
+    ('01h-connect-permission-settings', PhoneBluetooth.notAllowed, false, null),
+    ('01i-connect-location-off', PhoneBluetooth.locationOff, true, null),
+    ('01j-connect-unsupported', PhoneBluetooth.unsupported, true, null),
+  ]) {
+    testWidgets(name, (tester) async {
+      final phone = FakePhone(isAndroid: android);
+      if (report != null) phone.now = report;
+      await pumpApp(tester, link()..bluetooth = problem, store: MemoryStore(), phone: phone);
+      await _shot(tester, name);
+    });
+  }
 
   testWidgets('live', (tester) async {
     await pumpApp(tester, link());

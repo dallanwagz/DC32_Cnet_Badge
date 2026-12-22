@@ -88,7 +88,7 @@ cd Software/led_fx_tests; S=../DC32_Cnet_Badge
 for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p test_v3; do
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 262 app tests
+cd ../badge_app && flutter analyze && flutter test        # 513 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -257,10 +257,24 @@ Behaviour rules: `Software/led_fx_tests/SPEC-APP.md`. Look: `Docs/app-design/DES
 | `lib/protocol.dart` | Pure Dart protocol: UUIDs, `BadgeSettings` (v3; reads and writes v1 and v2), `BadgeStatus`, `PadReadings`, limits table, OTA packets, `BadgeInfo`, `OtaStatus`, `FirmwareManifest` |
 | `lib/badge_link.dart` | `BadgeLink` interface; `ReactiveBleBadgeLink` (real); `FakeBadgeLink` (in-memory badge, including a simulated OTA target) for tests |
 | `lib/ota_updater.dart` | The update sequence (independent of the UI, tested with the fake) |
-| `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, palettes, storage, pad calibration |
+| `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, palettes, storage, pad calibration, and `phone_access.dart` (Bluetooth permission and system pages; the native half is `MainActivity.kt` and `AppDelegate.swift`) |
 | `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, LED views and the LED preview |
 | `lib/screens/` | Connect, Live, Studio (palette and its editor, music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
-| `test/` | Protocol vectors, link, screens, player, palettes, updater (262 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
+| `test/` | Protocol vectors, link, screens, player, palettes, updater, phone and background, small screens (513 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
+| `tool/` | `make_icons.py` draws the icon in every size; `check_android_release.sh` checks a release APK |
+
+Build, test and release steps are in `Software/badge_app/README.md`.
+
+**Store readiness (SPEC-APP section SR):**
+
+- **Permissions:** `flutter_reactive_ble` never asks for any. The app asks itself on Android, and only when the person
+  taps. Android 12+ asks for "nearby devices"; Android 7 to 11 ask for location.
+- **Manifest:** RxAndroidBle adds location permissions without a limit. The manifest removes them, so Android 12+ shows
+  no location permission. Run `tool/check_android_release.sh` after updating the BLE library.
+- **Bluetooth off, not allowed or unsupported:** each has its own state on Connect, which opens at once.
+- **Background:** the app has no background Bluetooth. It sends what was already done, disconnects, and reconnects on
+  return. Updates and pairing keep their link.
+- **Signing:** `android/key.properties` holds the upload key; without it release builds use the debug key.
 
 **Building and installing on an iPhone from the command line:**
 
@@ -359,6 +373,6 @@ The first use pairs: hold Play for 3 s first.
 - **Badge-to-badge effects over BLE advertising:** link budget and coexistence need measuring.
 - **Equaliser or bass boost:** the audio path passes through `audioLevelReader`; DSP costs CPU in the Bluetooth
   task, so measure.
-- **Android release:** builds, but is untested on a device; check the BLE permissions in the manifest.
+- **Android release:** builds and its manifest is checked, but it is untested on a device.
 - **OTA hardening:** test power cuts, music during updates and a second phone; consider signed images.
 - **Mac/PC tool parity:** a desktop UI over the same protocol.

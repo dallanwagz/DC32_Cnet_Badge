@@ -57,12 +57,19 @@ class PairingRefusedException extends BadgeLinkException {
   String toString() => 'PairingRefusedException: $message';
 }
 
-/// Bluetooth on the phone is off, not allowed for this app, or missing.
-class BluetoothNotReadyException extends BadgeLinkException {
-  const BluetoothNotReadyException(super.message);
+/// Bluetooth on this phone, as far as the app is concerned (SPEC-APP SR4).
+enum PhoneBluetooth {
+  /// Not known yet, or restarting.
+  unknown,
+  ready,
+  off,
 
-  @override
-  String toString() => message;
+  /// The person has not allowed the app to use it.
+  notAllowed,
+  unsupported,
+
+  /// Android 11 and older find no devices while location is switched off.
+  locationOff,
 }
 
 /// The key fragments of a platform error text that mean "pairing refused".
@@ -89,8 +96,11 @@ bool isPairingErrorText(String text) {
 
 /// The operations the badge offers, abstracted so tests can use a fake.
 abstract class BadgeLink {
-  /// Scans for badges advertising the P1 service. Each event is the list of
-  /// badges found so far, in discovery order.
+  /// The state of the phone's Bluetooth, starting with the current one (SPEC-APP SR4).
+  Stream<PhoneBluetooth> phoneBluetooth();
+
+  /// Scans for badges advertising the P1 service, as soon as Bluetooth is ready.
+  /// Each event is the list of badges found so far, in discovery order.
   Stream<List<FoundBadge>> scan();
 
   /// Connects to the badge with the given device [id].
@@ -309,28 +319,22 @@ class ReactiveBleBadgeLink implements BadgeLink {
   }
 
   @override
+  Stream<PhoneBluetooth> phoneBluetooth() => _ble.statusStream.map((status) => switch (status) {
+        BleStatus.unknown => PhoneBluetooth.unknown,
+        BleStatus.ready => PhoneBluetooth.ready,
+        BleStatus.poweredOff => PhoneBluetooth.off,
+        BleStatus.unauthorized => PhoneBluetooth.notAllowed,
+        BleStatus.unsupported => PhoneBluetooth.unsupported,
+        BleStatus.locationServicesDisabled => PhoneBluetooth.locationOff,
+      });
+
+  @override
   Stream<List<FoundBadge>> scan() async* {
     final found = <String, FoundBadge>{};
     // A scan started before Bluetooth is ready (on iOS, while the permission
     // prompt is still up) never reports anything, so wait for ready first.
-    // Off or not allowed is reported, and the wait goes on: the scan starts
-    // as soon as the person fixes it.
-    BleStatus? reported;
     await for (final status in _ble.statusStream) {
       if (status == BleStatus.ready) break;
-      final problem = switch (status) {
-        BleStatus.poweredOff => 'Bluetooth is off. Turn it on to find your badge.',
-        BleStatus.unauthorized =>
-          'This app is not allowed to use Bluetooth. Allow it in Settings.',
-        BleStatus.unsupported => 'This phone does not support Bluetooth LE.',
-        BleStatus.locationServicesDisabled =>
-          'Location services are off; Android needs them to scan.',
-        _ => null,
-      };
-      if (problem != null && status != reported) {
-        reported = status;
-        yield* Stream<List<FoundBadge>>.error(BluetoothNotReadyException(problem));
-      }
     }
     yield* _ble
         .scanForDevices(withServices: <Uuid>[_serviceUuid])
@@ -346,7 +350,9 @@ class ReactiveBleBadgeLink implements BadgeLink {
 
   @override
   Future<void> connect(String id) async {
-    await disconnect();
+    final call = ++_calls;
+    await _drop();
+    if (call != _calls) throw const BadgeLinkException('Not wanted any more');
     final completer = Completer<void>();
     _connectionSub = _ble
         .connectToDevice(
@@ -395,7 +401,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
     try {
       await completer.future;
     } catch (_) {
-      await disconnect();
+      if (call == _calls) await _drop();
       rethrow;
     }
   }
@@ -515,10 +521,20 @@ class ReactiveBleBadgeLink implements BadgeLink {
           ).cast<PadReadings>();
 
   @override
-  Future<void> disconnect() async {
-    await _connectionSub?.cancel();
+  Future<void> disconnect() {
+    _calls++;
+    return _drop();
+  }
+
+  /// Goes up with every [connect] and [disconnect]; an older [connect] gives up (SPEC-APP SRA3).
+  int _calls = 0;
+
+  /// Forgets the link before waiting for its end, so that a newer one is never touched.
+  Future<void> _drop() async {
+    final link = _connectionSub;
     _connectionSub = null;
     _deviceId = null;
+    await link?.cancel();
   }
 
   /// The stream counterpart of [_guard].
@@ -626,9 +642,34 @@ class FakeBadgeLink implements BadgeLink {
     _blob = settings.encode(settingsVersion);
   }
 
+  PhoneBluetooth _bluetooth = PhoneBluetooth.ready;
+  final StreamController<PhoneBluetooth> _bluetoothController = StreamController<PhoneBluetooth>.broadcast();
+
+  /// The phone's Bluetooth changes. Like a phone, anything but ready ends the link.
+  set bluetooth(PhoneBluetooth now) {
+    _bluetooth = now;
+    if (now != PhoneBluetooth.ready && now != PhoneBluetooth.locationOff && connectedId != null) dropLink();
+    _bluetoothController.add(now);
+  }
+
   @override
-  Stream<List<FoundBadge>> scan() =>
-      Stream<List<FoundBadge>>.value(List<FoundBadge>.unmodifiable(badges));
+  Stream<PhoneBluetooth> phoneBluetooth() => _startingWith(() => _bluetooth, _bluetoothController);
+
+  /// Number of times [scan] was listened to.
+  int scanCount = 0;
+
+  @override
+  Stream<List<FoundBadge>> scan() => Stream<List<FoundBadge>>.multi((out) {
+        scanCount++;
+        late final StreamSubscription<PhoneBluetooth> waiting;
+        waiting = phoneBluetooth().listen((now) {
+          if (now != PhoneBluetooth.ready || out.isClosed) return;
+          out
+            ..add(List<FoundBadge>.unmodifiable(badges))
+            ..close();
+        });
+        out.onCancel = () => unawaited(waiting.cancel());
+      });
 
   @override
   Future<void> connect(String id) async {
@@ -1009,6 +1050,7 @@ class FakeBadgeLink implements BadgeLink {
   Future<void> close() async {
     await _otaController.close();
     await _connectionController.close();
+    await _bluetoothController.close();
     await _statusController.close();
     await _padsController.close();
     await _playerController.close();

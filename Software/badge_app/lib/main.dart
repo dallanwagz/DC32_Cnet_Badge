@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app/badge_controller.dart';
 import 'app/firmware_bundle.dart';
+import 'app/phone_access.dart';
 import 'app/screen_awake.dart';
 import 'app/store.dart';
 import 'badge_link.dart';
@@ -37,6 +38,7 @@ class FonyBitmanApp extends StatefulWidget {
     required this.store,
     this.firmwareLoader = loadBundledFirmware,
     this.screenAwake = const PhoneScreenAwake(),
+    this.phone = const ChannelPhonePort(),
     this.otaSleep,
   });
 
@@ -44,6 +46,7 @@ class FonyBitmanApp extends StatefulWidget {
   final KeyValueStore store;
   final BundledFirmwareLoader firmwareLoader;
   final ScreenAwake screenAwake;
+  final PhonePort phone;
 
   /// Tests inject a no-wait sleep for the update's pauses.
   final Future<void> Function(Duration)? otaSleep;
@@ -58,6 +61,7 @@ class _FonyBitmanAppState extends State<FonyBitmanApp> with WidgetsBindingObserv
     store: widget.store,
     firmwareLoader: widget.firmwareLoader,
     screenAwake: widget.screenAwake,
+    phone: widget.phone,
   );
   final GlobalKey<NavigatorState> _navigator = GlobalKey<NavigatorState>();
   final GlobalKey<ScaffoldMessengerState> _messenger = GlobalKey<ScaffoldMessengerState>();
@@ -87,6 +91,8 @@ class _FonyBitmanAppState extends State<FonyBitmanApp> with WidgetsBindingObserv
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // `inactive` does not count: the app is still there under a system question or Control Center (SR12).
+    if (state == AppLifecycleState.paused) unawaited(_controller.paused());
     if (state == AppLifecycleState.resumed) _controller.resumed();
   }
 
