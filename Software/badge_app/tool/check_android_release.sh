@@ -22,5 +22,12 @@ dex=$(mktemp -d); unzip -qo "$apk" 'classes*.dex' -d "$dex"
 check "BLE messages kept by R8" \
   "$(cat "$dex"/*.dex | strings | grep -c 'Lcom/signify/hue/flutterreactiveble/ProtobufModel$BleStatusInfo;')" 1
 rm -r "$dex"
-echo "signed by: $("$tools/apksigner" verify --print-certs "$apk" 2>/dev/null | sed -n 's/^.*certificate DN: //p' | head -1)"
+# apksigner needs Java; use the one Flutter uses when none is on the path.
+java -version > /dev/null 2>&1 || {
+  JAVA_HOME=$(flutter config --list 2> /dev/null | sed -n 's/^ *jdk-dir: \(\/[^ ]*\).*/\1/p')
+  export JAVA_HOME
+}
+signer=$("$tools/apksigner" verify --print-certs "$apk" 2>&1 | sed -n 's/^.*certificate DN: //p' | head -1)
+echo "signed by: ${signer:-unknown (apksigner failed)}"
+[ -n "$signer" ] || bad=1
 exit $bad
