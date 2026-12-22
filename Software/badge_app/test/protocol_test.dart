@@ -13,11 +13,18 @@ String toHex(List<int> bytes) =>
 
 const String v1Hex = '01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03';
 const String v2InHex = '01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF';
-// SPEC-IDLE Q4 supersedes the P7 encodings: v1 values still decode, and everything encodes as 20-byte v2.
-const String v2OutHex = '02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF';
+// SPEC-IDLE Q4 supersedes the P7 encodings: v1 values still decode, and SPEC-V3 VV1 (2026-12-22)
+// supersedes that: everything encodes as 36-byte v3, or in the version asked for.
+const String v3Tail = ' 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20';
+const String v2OutHex = '03 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF$v3Tail';
 const String w1Hex = '02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF';
 const String w3InHex = '02 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00';
-const String w3OutHex = '02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08';
+const String w3OutHex = '03 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08$v3Tail';
+const String vv1Hex = '03 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF$v3Tail';
+const String vv2InHex = '03 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00 '
+    '05 01 02 03 04 05 06 07 08 09 0A 0B FF 02 F1 FF';
+const String vv2Hex = '03 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08 '
+    '04 01 02 03 04 05 06 07 08 09 0A 0B FF 01 F0 FF';
 
 void main() {
   group('UUIDs and constants', () {
@@ -31,9 +38,12 @@ void main() {
     });
 
     test('version and command bytes', () {
-      expect(protoVersion, 2);
+      expect(protoVersion, 3);
+      expect(protoVersionV2, 2);
+      expect(statusVersion, 2); // SPEC-V3 V7
       expect(protoVersionV1, 1);
-      expect(settingsLength, 20);
+      expect(settingsLength, 36);
+      expect(settingsLengthV2, 20);
       expect(settingsLengthV1, 16);
       expect(statusLength, 10);
       expect(commandResetSettings, 0x01);
@@ -46,7 +56,7 @@ void main() {
       for (final h in [v1Hex, w1Hex]) {
         final r = BadgeSettings.decode(hex(h));
         expect(r.status, DecodeStatus.ok);
-        expect(toHex(r.settings!.encode()), w1Hex);
+        expect(toHex(r.settings!.encode()), vv1Hex);
       }
     });
 
@@ -71,9 +81,52 @@ void main() {
     });
   });
 
+  group('SPEC-V3 vectors', () {
+    test('VV1, VV2: defaults, clamping, every field', () {
+      expect(toHex(BadgeSettings.decode(hex(vv1Hex)).settings!.encode()), vv1Hex);
+      final s = BadgeSettings.decode(hex(vv2InHex)).settings!;
+      expect(toHex(s.encode()), vv2Hex);
+      expect(s.activePalette, [0x010203, 0x040506, 0x070809, 0x0A0BFF]);
+      expect([s.beatFlash, s.dimAfterMin, s.dimLevel], [true, 240, 255]);
+      expect(toHex(s.copy().encode()), vv2Hex);
+    });
+
+    test('VV3 lengths and versions', () {
+      for (final n in [0, 15, 17, 19, 21, 35, 37]) {
+        expect(BadgeSettings.decode(List.filled(n, 3)).status, DecodeStatus.badLength, reason: '$n');
+      }
+      for (final (n, version) in [(16, 1), (20, 2), (36, 3)]) {
+        for (var v = 0; v < 6; v++) {
+          expect(BadgeSettings.decode([v, ...List.filled(n - 1, 0)]).isOk, v == version, reason: '$n bytes, v$v');
+        }
+      }
+    });
+
+    test('VV5 and V4: written back in the version it was read in', () {
+      final s = BadgeSettings.decode(hex(vv2Hex)).settings!;
+      expect(toHex(s.encode(2)), '02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08');
+      expect(toHex(s.encode(1)), '01 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14');
+    });
+
+    test('VV6 capability bits', () {
+      final p = PlayerState.decode(hex('01 FF 00 00 00 00 00 00 00'))!;
+      expect(p.capabilities, PlayerState.allCapabilities);
+      expect([p.hasPalette, p.hasBeatFlash, p.hasIdleDim], [true, true, true]);
+      final old = PlayerState.decode(hex('01 1F 00 00 00 00 00 00 00'))!;
+      expect([old.hasSleepTimer, old.hasPalette, old.hasBeatFlash, old.hasIdleDim], [true, false, false, false]);
+    });
+
+    test('VA4 choosing stops leaves the others alone', () {
+      final s = BadgeSettings()..activePalette = [1, 2];
+      expect(s.palette, [1, 2, 0xFF2E88, 0xFF9A2E]);
+      expect((s..activePalette = []).palette, [1, 2, 0xFF2E88, 0xFF9A2E]);
+      expect(s.paletteStops, 0);
+    });
+  });
+
   group('P7 vectors', () {
-    test('W1 encode(defaults) (SPEC-IDLE Q4, replaces V1)', () {
-      expect(toHex(BadgeSettings.defaults().encode()), w1Hex);
+    test('VV1 encode(defaults) (SPEC-V3, replaces W1)', () {
+      expect(toHex(BadgeSettings.defaults().encode()), vv1Hex);
     });
 
     test('V2 decode clamps, and re-encode matches', () {
@@ -142,7 +195,7 @@ void main() {
     test('V6 decode(V1) = defaults, and round trip of many settings', () {
       final result = BadgeSettings.decode(hex(v1Hex));
       expect(result.status, DecodeStatus.ok);
-      expect(toHex(result.settings!.encode()), w1Hex); // v1 input -> idle defaults
+      expect(toHex(result.settings!.encode()), vv1Hex); // v1 input -> idle and v3 defaults
 
       // Pseudo-random in-limit settings round trip exactly.
       var seed = 12345;
@@ -167,9 +220,14 @@ void main() {
           idleSpeedX10: next(2, 40),
           idleCycleMin: next(1, 60),
           idleBrightness: next(8, 255),
+          paletteStops: next(0, 4),
+          palette: [for (var i = 0; i < 4; i++) next(0, 0xFFFFFF)],
+          beatFlash: next(0, 1) == 1,
+          dimAfterMin: next(0, 240),
+          dimLevel: next(0, 255),
         );
         final encoded = s.encode();
-        expect(encoded.length, 20);
+        expect(encoded.length, 36);
         final decoded = BadgeSettings.decode(encoded);
         expect(decoded.status, DecodeStatus.ok);
         final d = decoded.settings!;
@@ -282,7 +340,7 @@ void main() {
         ..touchThreshold = [0, 4, 5, 121, 1000, 120]
         ..touchHysteresis = 0;
       final b = s.encode();
-      expect(b[0], 2); // SPEC-IDLE: always version 2
+      expect(b[0], 3); // SPEC-V3 V2
       expect(b[1], 0);
       expect(b[2], 8);
       expect(b[3], 100);
@@ -340,7 +398,7 @@ void main() {
     });
 
     test('every field has a label and is listed in all', () {
-      expect(SettingsLimits.all.length, 14); // + 4 idle fields (SPEC-IDLE Q1)
+      expect(SettingsLimits.all.length, 18); // + 4 idle fields (SPEC-IDLE Q1), + 4 of SPEC-V3 V1
       for (final entry in SettingsLimits.all.entries) {
         expect(entry.value.label, isNotEmpty, reason: entry.key);
         expect(entry.value.min, lessThanOrEqualTo(entry.value.max));

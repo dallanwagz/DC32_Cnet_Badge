@@ -414,6 +414,9 @@ class ReactiveBleBadgeLink implements BadgeLink {
   @override
   Future<BadgeSettings> readSettings() => _guard(_readSettings);
 
+  /// The version this badge's SETTINGS had when last read; it ignores a write in one it does not know (SPEC-V3 V4).
+  int _settingsVersion = protoVersion;
+
   Future<BadgeSettings> _readSettings() async {
     final bytes = await _ble.readCharacteristic(_settingsChar);
     final result = BadgeSettings.decode(bytes);
@@ -421,6 +424,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
     if (!result.isOk || settings == null) {
       throw BadgeLinkException('Bad SETTINGS value: ${result.status}');
     }
+    _settingsVersion = bytes[0];
     return settings;
   }
 
@@ -428,7 +432,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
   Future<BadgeSettings> writeSettings(BadgeSettings settings) => _guard(() async {
         await _ble.writeCharacteristicWithResponse(
           _settingsChar,
-          value: settings.encode(),
+          value: settings.encode(_settingsVersion),
         );
         await Future<void>.delayed(rereadDelay);
         return _readSettings();
@@ -436,7 +440,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
 
   @override
   Future<void> sendSettings(BadgeSettings settings) => _guard(() async {
-        await _ble.writeCharacteristicWithResponse(_settingsChar, value: settings.encode());
+        await _ble.writeCharacteristicWithResponse(_settingsChar, value: settings.encode(_settingsVersion));
       });
 
   @override
@@ -552,8 +556,12 @@ class ReactiveBleBadgeLink implements BadgeLink {
 /// into the streams.
 class FakeBadgeLink implements BadgeLink {
   /// Settings blob currently stored "in the badge", always a valid SETTINGS
-  /// value (20 bytes).
+  /// value in [settingsVersion].
   Uint8List _blob;
+
+  /// The SETTINGS version of the firmware: 2 plays a badge from before SPEC-V3, which has none of its fields.
+  int get settingsVersion => _blob[0];
+  set settingsVersion(int version) => _blob = storedSettings.encode(version);
 
   /// When true, [readSettings], [writeSettings] and [sendCommand] throw
   /// [PairingRefusedException].
@@ -597,7 +605,7 @@ class FakeBadgeLink implements BadgeLink {
         badges = badges ?? <FoundBadge>[],
         currentStatus = status ??
             const BadgeStatus(
-              protoVersionValue: protoVersion,
+              protoVersionValue: statusVersion,
               mode: 0,
               a2dpConnected: false,
               playing: false,
@@ -615,7 +623,7 @@ class FakeBadgeLink implements BadgeLink {
   /// Replaces the stored settings without recording a write (e.g. to set up a
   /// test).
   void setStoredSettings(BadgeSettings settings) {
-    _blob = settings.encode();
+    _blob = settings.encode(settingsVersion);
   }
 
   @override
@@ -649,14 +657,14 @@ class FakeBadgeLink implements BadgeLink {
   @override
   Future<BadgeSettings> writeSettings(BadgeSettings settings) async {
     _throwIfRefusing();
-    final encoded = settings.encode();
+    final encoded = settings.encode(settingsVersion);
     settingsWrites.add(encoded);
     final decoded = BadgeSettings.decode(encoded);
     final stored = decoded.settings;
     if (!decoded.isOk || stored == null) {
       throw BadgeLinkException('Bad SETTINGS value: ${decoded.status}');
     }
-    _blob = stored.encode();
+    _blob = stored.encode(settingsVersion);
     if (simulatedWriteDelay) {
       await Future<void>.delayed(rereadDelay);
     }
@@ -684,9 +692,9 @@ class FakeBadgeLink implements BadgeLink {
   Future<void> sendSettings(BadgeSettings settings) async {
     _throwIfRefusing();
     await sendDelay?.call();
-    final encoded = settings.encode();
+    final encoded = settings.encode(settingsVersion);
     settingsWrites.add(encoded);
-    _blob = BadgeSettings.decode(encoded).settings!.encode();
+    _blob = BadgeSettings.decode(encoded).settings!.encode(settingsVersion);
   }
 
   /// Like the badge: reset restores the defaults, forget drops the link (P6).
@@ -699,7 +707,7 @@ class FakeBadgeLink implements BadgeLink {
     commandWrites.add(List<int>.unmodifiable(bytes));
     if (bytes.isEmpty) return;
     commands.add(bytes[0]);
-    if (bytes.length == 1 && bytes[0] == commandResetSettings) _blob = BadgeSettings.defaults().encode();
+    if (bytes.length == 1 && bytes[0] == commandResetSettings) _blob = BadgeSettings.defaults().encode(settingsVersion);
     if (bytes.length == 1 && bytes[0] == commandForgetAllPhones) dropLink();
     if (playerState.capabilities != 0) _runPlayerCommand(bytes);
   }

@@ -8,7 +8,7 @@ namespace badge {
 const uint8_t PROTO_VERSION = 3;      // of SETTINGS (SPEC-V3 V1)
 const uint8_t PROTO_VERSION_V2 = 2;   // 20-byte values still decode
 const uint8_t PROTO_VERSION_V1 = 1;   // and 16-byte ones (SPEC-IDLE Q1)
-const uint8_t STATUS_VERSION = 2;     // STATUS did not change with v3 (SPEC-V3 V7)
+const uint8_t STATUS_VERSION = 2;     // of STATUS and INFO, which did not change with v3 (SPEC-V3 V7, VA10)
 const int NUM_PADS = 6;
 const int SETTINGS_LEN = 36;
 const int SETTINGS_LEN_V2 = 20;

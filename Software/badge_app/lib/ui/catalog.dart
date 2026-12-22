@@ -104,3 +104,10 @@ String holdText(int hold10ms) => hold10ms == 0 ? 'Off' : seconds(hold10ms / 100)
 String speedText(int x10) => '${(x10 / 10).toStringAsFixed(1)}×';
 
 String minutesText(int m) => '$m min';
+
+String dimLevelText(int v) => v == 0 ? 'Off' : percentOf255(v);
+
+/// A word for a hue in degrees, which says more than a number, also to a screen reader.
+String hueWord(int degrees) => const <String>[
+      'Red', 'Orange', 'Yellow', 'Lime', 'Green', 'Mint', 'Cyan', 'Azure', 'Blue', 'Violet', 'Magenta', 'Pink',
+    ][((degrees + 15) ~/ 30) % 12];

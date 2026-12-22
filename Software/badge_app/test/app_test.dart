@@ -539,7 +539,7 @@ void main() {
       expect(find.text('LIVE ON BADGE'), findsOneWidget);
       expect(find.byKey(const Key('idle-cycle-min-slider')), findsOneWidget);
       await tapKey(tester, 'idle-mode-card-5');
-      expect(link.settingsWrites.last.length, 20);
+      expect(link.settingsWrites.last.length, settingsLength);
       expect(link.storedSettings.idleAnim, 5);
       expect(find.byKey(const Key('idle-cycle-min-slider')), findsNothing);
       expect(find.byKey(const Key('idle-speed-slider')), findsOneWidget);

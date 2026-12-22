@@ -5,6 +5,9 @@ a slow cyan breath while audio was connected but paused. This replaces both with
 sequences, colour cycles) that the person picks, plus a short flash when the audio link comes or goes.
 Everything in SPEC.md and SPEC-BLE.md stays true unless a rule here overrides it.
 
+Amended 2026-12-22 by `SPEC-V3.md`: SETTINGS v3 (Q1, J2), palettes in E3..E10, dimming after D5; a v1 write now keeps
+the idle fields (E12).
+
 ## D. Renderer (led_fx.h / led_fx.cpp)
 
 - D1 New enum `IdleAnim { IDLE_RAINBOW = 0, IDLE_THEATER, IDLE_WIPE, IDLE_LARSON, IDLE_TWINKLE, IDLE_FIRE,

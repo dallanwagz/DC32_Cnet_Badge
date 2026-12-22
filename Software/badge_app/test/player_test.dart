@@ -13,7 +13,7 @@ const String nv6 = '08 00 00 00 01 02 03 02 04 06 03 06 09 04 08 0C 05 0A 0F 06 
 void main() {
   group('vectors', () {
     test('NV1..NV3 PLAYER', () {
-      expect(const PlayerState(capabilities: PlayerState.allCapabilities).encode(), hex(nv1));
+      expect(const PlayerState(capabilities: 0x1F).encode(), hex(nv1));
       for (final input in <List<int>>[hex(nv2), <int>[...hex(nv2), 0xAA]]) {
         final s = PlayerState.decode(input)!;
         expect((s.capabilities, s.sleepState, s.sleepSecondsLeft, s.sleepMinutesSet),

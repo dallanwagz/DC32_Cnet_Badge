@@ -1,6 +1,8 @@
 /// The reusable pieces of DESIGN.md "Components" that are not LEDs or sliders.
 library;
 
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -376,13 +378,58 @@ class PaletteSwatch extends StatelessWidget {
             child: DecoratedBox(
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: colors),
+                color: colors.length == 1 ? colors.single : null,
+                gradient: colors.length == 1
+                    ? null
+                    : LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: colors),
               ),
             ),
           ),
           Text(name, style: AppText.small.copyWith(color: selected ? AppColors.text : AppColors.muted)),
         ]),
       );
+}
+
+/// A dashed circle with a plus, the size of a [PaletteSwatch]: something of your own can go here.
+class AddSwatch extends StatelessWidget {
+  const AddSwatch({super.key, required this.label, this.name, required this.onTap});
+
+  /// For screen readers.
+  final String label;
+  final String? name;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Pressable(
+        label: label,
+        onTap: onTap,
+        child: Column(mainAxisSize: MainAxisSize.min, spacing: 8, children: <Widget>[
+          const CustomPaint(
+            painter: _DashedCircle(),
+            child: SizedBox.square(dimension: 68, child: Center(child: AppIconView(AppIcon.plus, size: 20))),
+          ),
+          if (name case final name?) Text(name, style: AppText.small.copyWith(color: AppColors.muted)),
+        ]),
+      );
+}
+
+class _DashedCircle extends CustomPainter {
+  const _DashedCircle();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5
+      ..color = AppColors.muted;
+    const dashes = 20, step = 2 * math.pi / dashes;
+    for (var i = 0; i < dashes; i++) {
+      canvas.drawArc((Offset.zero & size).deflate(2.75), i * step, step * 0.55, false, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DashedCircle old) => false;
 }
 
 /// Two or more choices in a pill, for example Music / Idle.

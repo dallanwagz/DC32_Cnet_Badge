@@ -1,8 +1,10 @@
-/// The two sliders of the design: the control-centre style [FillSlider] and the thin [LineSlider].
+/// The sliders of the design: the control-centre style [FillSlider], the thin [LineSlider], and [ColorSlider], which
+/// shows the colors it chooses from.
 library;
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -271,4 +273,84 @@ class _LinePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_LinePainter old) => old.fraction != fraction;
+}
+
+/// A [LineSlider] whose 24 px track shows the colors along it, with a thumb of the chosen one.
+class ColorSlider extends StatelessWidget {
+  const ColorSlider({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.limits,
+    required this.valueText,
+    required this.track,
+    required this.thumb,
+    required this.onChanged,
+    required this.onEnd,
+  });
+
+  final String label;
+  final int value;
+  final FieldLimits limits;
+  final String Function(int) valueText;
+  final List<Color> track;
+  final Color thumb;
+  final ValueChanged<int> onChanged;
+  final ValueChanged<int> onEnd;
+
+  @override
+  Widget build(BuildContext context) => _ValueDrag(
+        label: label,
+        value: value,
+        limits: limits,
+        valueText: valueText,
+        onChanged: onChanged,
+        onEnd: onEnd,
+        inset: 14,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 14),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
+            Row(children: <Widget>[
+              Expanded(child: Text(label, style: AppText.label)),
+              const SizedBox(width: 12),
+              Text(valueText(value),
+                  style: AppText.label.copyWith(fontWeight: FontWeight.w400, color: AppColors.muted)),
+            ]),
+            CustomPaint(
+                size: const Size.fromHeight(44), painter: _ColorPainter(_fractionOf(value, limits), track, thumb)),
+          ]),
+        ),
+      );
+}
+
+class _ColorPainter extends CustomPainter {
+  const _ColorPainter(this.fraction, this.track, this.thumb);
+
+  final double fraction;
+  final List<Color> track;
+  final Color thumb;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final y = size.height / 2;
+    final bar = RRect.fromLTRBR(0, y - 12, size.width, y + 12, const Radius.circular(12));
+    canvas.drawRRect(
+        bar,
+        Paint()
+          ..shader = LinearGradient(colors: track).createShader(Rect.fromLTRB(14, 0, size.width - 14, size.height)));
+    // The dark end of a track stays visible on black
+    canvas.drawRRect(
+        bar,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..color = AppColors.line);
+    final at = Offset(14 + (size.width - 28) * fraction, y);
+    canvas.drawCircle(at, 14, Paint()..color = AppColors.ink);
+    canvas.drawCircle(at, 13, Paint()..color = AppColors.text);
+    canvas.drawCircle(at, 10, Paint()..color = thumb);
+  }
+
+  @override
+  bool shouldRepaint(_ColorPainter old) =>
+      old.fraction != fraction || old.thumb != thumb || !listEquals(old.track, track);
 }

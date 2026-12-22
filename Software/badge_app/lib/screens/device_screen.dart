@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../app/badge_controller.dart';
-import '../app/extras.dart';
 import '../app/player.dart';
 import '../protocol.dart';
 import '../ui/catalog.dart';
@@ -73,11 +72,13 @@ class DeviceScreen extends StatelessWidget {
                 value: _sleepText(c.player),
                 onTap: () => _choose(context, _sleepChoice(c.player)),
               ),
-            for (final choice in c.extras.deviceChoices)
+            if (c.player.hasIdleDim)
               AppRow(
-                label: choice.label,
-                value: choice.options[choice.selected],
-                onTap: () => _choose(context, choice),
+                key: const Key('row-dim'),
+                label: 'Dim lights when idle',
+                description: 'After a while without music or touch',
+                value: _dimText(c.settings.dimAfterMin),
+                onTap: () => _dim(context),
               ),
             AppRow(
               key: const Key('row-volume-step'),
@@ -172,9 +173,64 @@ class DeviceScreen extends StatelessWidget {
         SleepState.asleep => 'Asleep',
       };
 
-  static ChoiceSetting _sleepChoice(PlayerSync player) {
+  static String _dimText(int minutes) => minutes == 0 ? 'Never' : 'After ${minutesText(minutes)}';
+
+  void _dim(BuildContext context) => showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        builder: (context) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(kSide, 0, kSide, 16),
+            child: ListenableBuilder(
+              listenable: controller,
+              builder: (context, _) {
+                final s = controller.settings;
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Semantics(header: true, child: const Text('Dim lights when idle', style: AppText.cardTitle)),
+                    const SizedBox(height: 8),
+                    Text('Music, a touch or a change in this app brings the lights back.',
+                        style: AppText.body.copyWith(color: AppColors.muted)),
+                    LinkGate(
+                      controller: controller,
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
+                        for (final m in const <int>[0, 1, 5, 10, 15, 30, 60])
+                          AppRow(
+                            key: Key('dim-after-$m'),
+                            label: _dimText(m),
+                            trailing: m == s.dimAfterMin
+                                ? const AppIconView(AppIcon.check, size: 20, color: AppColors.accent)
+                                : const SizedBox.square(dimension: 20),
+                            onTap: () => controller.edit((s) => s.dimAfterMin = m),
+                          ),
+                        if (s.dimAfterMin > 0)
+                          LineSlider(
+                            key: const Key('dim-level-slider'),
+                            label: 'Dim to',
+                            value: s.dimLevel,
+                            limits: SettingsLimits.dimLevel,
+                            valueText: dimLevelText,
+                            divider: false,
+                            onChanged: (v) => controller.edit((s) => s.dimLevel = v, done: false),
+                            onEnd: (v) => controller.edit((s) => s.dimLevel = v),
+                          ),
+                      ]),
+                    ),
+                    const SizedBox(height: 16),
+                    PrimaryButton(key: const Key('dim-done'), label: 'Done', onTap: () => Navigator.of(context).pop()),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+  static _Choice _sleepChoice(PlayerSync player) {
     const minutes = <int>[0, ...PlayerSync.sleepChoices];
-    return ChoiceSetting(
+    return (
       label: 'Sleep timer',
       options: <String>[
         player.sleepState == SleepState.asleep ? 'Wake the lights' : 'Off',
@@ -187,7 +243,7 @@ class DeviceScreen extends StatelessWidget {
     );
   }
 
-  void _choose(BuildContext context, ChoiceSetting choice) => showModalBottomSheet<void>(
+  void _choose(BuildContext context, _Choice choice) => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
         builder: (context) => SafeArea(
@@ -211,6 +267,8 @@ class DeviceScreen extends StatelessWidget {
         ),
       );
 }
+
+typedef _Choice = ({String label, List<String> options, int selected, void Function(int) onSelect});
 
 /// Steps of 127, as a share of the full volume.
 String volumeStepText(int step) => '${(step * 100 / 127).round()}%';

@@ -5,6 +5,9 @@ behaviour that is tested. It replaces the screen descriptions of SPEC-BLE.md A4,
 SPEC-OTA.md V2, and the "no other runtime dependencies" part of SPEC-BLE.md A1. The byte protocol (P, Q, T), the
 update sequence (V3, G2..G15) and its CONFIRM step are unchanged.
 
+Amended 2026-12-22 by `SPEC-V3.md` (A31..A38): palettes, Beat flash and Dim when idle in the app (U5), a palette is one
+value (M2), presets hold it (S2), and the flash pixel is not a gap (M11).
+
 ## U. Screens
 
 - U1 Three tabs: Live, Studio, Device. Connect is a separate screen shown on first run, after the phones are

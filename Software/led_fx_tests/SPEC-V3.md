@@ -169,3 +169,5 @@ The reviewer recomputed VV1..VV7 and found them right.
 - VA8 (B32) `loadStored` returns false when neither key is valid. "settings" is written first: it wins on load, so a power
   cut between the two writes keeps the newest common fields.
 - VA9 (Z2, H9) The subtractions are guarded: below the limit t is 0, and flashMs never goes below 0.
+- VA10 (V7, found while building) INFO byte 0 (SPEC-OTA T1) carried the same constant; it stays 2 too, so nothing about
+  updates changes.
