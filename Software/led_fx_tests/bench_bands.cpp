@@ -1,4 +1,5 @@
-// Cost of the band analysis on the host, against the Goertzel alternatives (SPEC.md F2, F11, I24). Not a test.
+// Cost of the band analysis on the host, against the Goertzel alternatives (SPEC.md F2). Not a test. For the cost on the
+// ESP32 use esp32_cost.sh.
 //   clang++ -std=c++11 -O2 -I../DC32_Cnet_Badge bench_bands.cpp ../DC32_Cnet_Badge/audio_bands.cpp -o /tmp/bench && /tmp/bench
 #include "audio_bands.h"
 #include <chrono>
@@ -41,7 +42,11 @@ int main() {
   bands::Analyzer a;
   uint8_t out[8] = { 0 };
   Clock::time_point t0 = Clock::now();
-  for (uint32_t at = 0; at < frames; at += 512) sink = sink + a.process(&p[2 * at], 512, out) + out[0];
+  int16_t mono[bands::Block::FRAMES];
+  for (uint32_t at = 0; at < frames; at += bands::Block::FRAMES) {
+    for (int i = 0; i < bands::Block::FRAMES; ++i) mono[i] = (int16_t)((p[2 * (at + i)] + p[2 * (at + i) + 1]) >> 1);
+    sink = sink + a.analyse(mono, out) + out[0];
+  }
   printf("dual-rate FFT (this module)      %7.1f ns/frame  covers 60 Hz - 12 kHz, %u bytes\n", nsPerFrame(t0, frames),
          (unsigned)sizeof(a));
   printf("Goertzel, 8 bins (1 per band)    %7.1f ns/frame  hears only 8 x 43 Hz\n", goertzel(p, 8));

@@ -20,9 +20,9 @@ const int32_t REF_MIN = 8960;
 const int32_t RANGE = 2560;
 const uint32_t REF_FALL_PER_S = 256;
 
-// Y2: a * c + b * s in Q15, rounded once
+// Y15: a * c + b * s for factors in Q31. Each product is one MULSH instruction on the ESP32.
 inline int32_t mulSum(int32_t a, int32_t c, int32_t b, int32_t s) {
-  return (int32_t)(((int64_t)a * c + (int64_t)b * s + 16384) >> 15);
+  return ((int32_t)(((int64_t)a * c) >> 32) + (int32_t)(((int64_t)b * s) >> 32)) * 2;
 }
 
 // F7: log2 in 1/256 steps, linear between powers of two
@@ -40,6 +40,60 @@ inline int bitReverse7(int v) {
 }
 
 }  // namespace
+
+BlockQueue::BlockQueue() : head_(0), tail_(0), dropped_(0), fill_(0) {
+  slot_[0].generation = 0;
+  slot_[0].rate = 0;
+}
+
+void BlockQueue::push(const int16_t *stereo, uint32_t frames, uint32_t generation, uint32_t rate) {
+  uint32_t head = head_.load(std::memory_order_relaxed);
+  if (slot_[head].generation != generation || slot_[head].rate != rate) fill_ = 0;
+  while (frames > 0) {
+    Block &b = slot_[head];
+    if (fill_ == 0) {
+      b.generation = generation;
+      b.rate = rate;
+    }
+    int n = Block::FRAMES - fill_;
+    if ((uint32_t)n > frames) n = (int)frames;
+    int16_t *to = b.mono + fill_;
+    for (int i = 0; i < n; ++i) {
+      to[i] = (int16_t)(((int32_t)stereo[0] + stereo[1]) >> 1);
+      stereo += 2;
+    }
+    frames -= (uint32_t)n;
+    fill_ += n;
+    if (fill_ < Block::FRAMES) return;
+    fill_ = 0;
+    uint32_t next = (head + 1) % SLOTS;
+    if (next == tail_.load(std::memory_order_acquire)) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);   // fill the same slot again
+      continue;
+    }
+    slot_[next].generation = generation;                  // so the test above sees what is being filled
+    slot_[next].rate = rate;
+    head_.store(next, std::memory_order_release);
+    head = next;
+  }
+}
+
+const Block *BlockQueue::front() const {
+  uint32_t tail = tail_.load(std::memory_order_relaxed);
+  return tail == head_.load(std::memory_order_acquire) ? nullptr : &slot_[tail];
+}
+
+void BlockQueue::pop() {
+  uint32_t tail = tail_.load(std::memory_order_relaxed);
+  if (tail != head_.load(std::memory_order_acquire)) tail_.store((tail + 1) % SLOTS, std::memory_order_release);
+}
+
+int BlockQueue::waiting() const {
+  uint32_t head = head_.load(std::memory_order_acquire), tail = tail_.load(std::memory_order_relaxed);
+  return (int)((head + SLOTS - tail) % SLOTS);
+}
+
+uint32_t BlockQueue::dropped() const { return dropped_.load(std::memory_order_relaxed); }
 
 Analyzer::Analyzer() : synced_(false), generation_(0) {
   for (int i = 0; i <= 64; ++i) {
@@ -68,11 +122,8 @@ void Analyzer::reset(uint32_t sampleRate) {
   }
   memset(integ_, 0, sizeof(integ_));
   memset(comb_, 0, sizeof(comb_));
-  memset(high_, 0, sizeof(high_));
   memset(low_, 0, sizeof(low_));
   memset(highPower_, 0, sizeof(highPower_));
-  decimCount_ = 0;
-  highPos_ = 0;
   lowPos_ = 0;
   lowNew_ = 0;
   ref_ = REF_MIN;
@@ -96,62 +147,67 @@ uint16_t Analyzer::edgeBin(int i) const {
   return i >= NUM_BANDS ? binHi_[NUM_BANDS - 1] : binLo_[i];
 }
 
-// F6: the windowed 256 real points as a 128-point complex FFT (decimation in time), left in re_/im_
+// F6, Y15: the windowed 256 real points as a 128-point complex FFT (decimation in time), left in re_/im_
 void Analyzer::transform(const int16_t *ring, int start) {
   for (int i = 0; i < M; ++i) {
     int j = rev_[i];
     int n0 = 2 * i, n1 = 2 * i + 1;
     int32_t w0 = (32767 - (int32_t)sin_[(n0 + 64) & 255]) >> 1;
     int32_t w1 = (32767 - (int32_t)sin_[(n1 + 64) & 255]) >> 1;
-    re_[j] = ((int32_t)ring[(start + n0) & (N - 1)] * w0) >> 11;
-    im_[j] = ((int32_t)ring[(start + n1) & (N - 1)] * w1) >> 11;
+    re_[j] = ((int32_t)ring[(start + n0) & (N - 1)] * w0) >> 7;
+    im_[j] = ((int32_t)ring[(start + n1) & (N - 1)] * w1) >> 7;
   }
-  // The first stage has only the twiddle 1
-  for (int a = 0; a < M; a += 2) {
-    int32_t tr = re_[a + 1], ti = im_[a + 1];
-    re_[a + 1] = re_[a] - tr;
-    im_[a + 1] = im_[a] - ti;
-    re_[a] += tr;
-    im_[a] += ti;
+  // The first two stages have only the twiddles 1 and -i
+  for (int a = 0; a < M; a += 4) {
+    int32_t *re = re_ + a, *im = im_ + a;
+    int32_t r0 = re[0] + re[1], r1 = re[0] - re[1], r2 = re[2] + re[3], r3 = re[2] - re[3];
+    int32_t i0 = im[0] + im[1], i1 = im[0] - im[1], i2 = im[2] + im[3], i3 = im[2] - im[3];
+    re[0] = r0 + r2; im[0] = i0 + i2;
+    re[1] = r1 + i3; im[1] = i1 - r3;
+    re[2] = r0 - r2; im[2] = i0 - i2;
+    re[3] = r1 - i3; im[3] = i1 + r3;
   }
-  for (int half = 2; half < M; half <<= 1) {
-    int step = N / (2 * half);
-    for (int k = 0; k < half; ++k) {
-      int32_t c = sin_[(k * step + 64) & 255];
-      int32_t s = sin_[k * step];      // W = c - i s
+  for (int half = 4; half < M; half <<= 1) {
+    const int step = N / (2 * half);
+    for (int a = 0; a < M; a += 2 * half) {     // twiddle 1
+      int b = a + half;
+      int32_t tr = re_[b], ti = im_[b];
+      re_[b] = re_[a] - tr;
+      im_[b] = im_[a] - ti;
+      re_[a] += tr;
+      im_[a] += ti;
+    }
+    for (int k = 1; k < half; ++k) {
+      const int32_t c = (int32_t)sin_[(k * step + 64) & 255] * 65536;
+      const int32_t s = (int32_t)sin_[k * step] * 65536;      // W = c - i s
       for (int a = k; a < M; a += 2 * half) {
-        int b = a + half;
-        int32_t tr = mulSum(re_[b], c, im_[b], s);
-        int32_t ti = mulSum(im_[b], c, re_[b], -s);
-        re_[b] = re_[a] - tr;
-        im_[b] = im_[a] - ti;
-        re_[a] += tr;
-        im_[a] += ti;
+        int32_t *ra = re_ + a, *ia = im_ + a;
+        int32_t rb = ra[half], ib = ia[half];
+        int32_t tr = mulSum(rb, c, ib, s);
+        int32_t ti = mulSum(ib, c, rb, -s);
+        int32_t r0 = *ra, i0 = *ia;
+        ra[half] = r0 - tr;
+        ia[half] = i0 - ti;
+        *ra = r0 + tr;
+        *ia = i0 + ti;
       }
     }
   }
 }
 
-// |X[k]|^2 of the real signal, 1 <= k < 128
-uint64_t Analyzer::binPower(int k) const {
-  int m = M - k;
-  int32_t er = (re_[k] + re_[m]) >> 1, ei = (im_[k] - im_[m]) >> 1;
-  int32_t odr = (im_[k] + im_[m]) >> 1, odi = (re_[m] - re_[k]) >> 1;
-  int32_t c = sin_[(k + 64) & 255], s = sin_[k];
-  int64_t xr = (int64_t)er + mulSum(odr, c, odi, s);
-  int64_t xi = (int64_t)ei + mulSum(odi, c, odr, -s);
-  return (uint64_t)(xr * xr) + (uint64_t)(xi * xi);
-}
-
+// The sum of |X[k]|^2 of the real signal over the bins of a band, 1 <= k < 128
 uint64_t Analyzer::bandPower(int band) const {
   uint64_t e = 0;
-  for (int k = binLo_[band]; k < binHi_[band]; ++k) e += binPower(k);
+  for (int k = binLo_[band]; k < binHi_[band]; ++k) {
+    int m = M - k;
+    int32_t er = (re_[k] + re_[m]) >> 1, ei = (im_[k] - im_[m]) >> 1;
+    int32_t odr = (im_[k] + im_[m]) >> 1, odi = (re_[m] - re_[k]) >> 1;
+    int32_t c = (int32_t)sin_[(k + 64) & 255] * 65536, s = (int32_t)sin_[k] * 65536;
+    int32_t xr = (er + mulSum(odr, c, odi, s)) >> 4;      // back to F7's scale
+    int32_t xi = (ei + mulSum(odi, c, odr, -s)) >> 4;
+    e += (uint64_t)((int64_t)xr * xr) + (uint64_t)((int64_t)xi * xi);
+  }
   return e;
-}
-
-void Analyzer::highBlock() {
-  transform(high_, 0);
-  for (int i = LOW_BANDS; i < NUM_BANDS; ++i) highPower_[i] += bandPower(i);
 }
 
 // F8
@@ -174,39 +230,35 @@ void Analyzer::tick(uint8_t level[NUM_BANDS]) {
   }
 }
 
-int Analyzer::process(const int16_t *stereo, uint32_t frames, uint8_t out[NUM_BANDS]) {
-  int ticks = 0;
-  for (uint32_t f = 0; f < frames; ++f) {
-    int32_t mono = ((int32_t)stereo[2 * f] + stereo[2 * f + 1]) >> 1;
-    high_[highPos_++] = (int16_t)mono;
-    integ_[0] += (uint32_t)mono;
-    integ_[1] += integ_[0];
-    integ_[2] += integ_[1];
-    if (highPos_ == N) {
-      highPos_ = 0;
-      highBlock();
+bool Analyzer::analyse(const int16_t *mono, uint8_t out[NUM_BANDS]) {
+  transform(mono, 0);
+  for (int i = LOW_BANDS; i < NUM_BANDS; ++i) highPower_[i] += bandPower(i);
+
+  // The decimator (F3, Y1). FRAMES is a multiple of every D.
+  uint32_t i0 = integ_[0], i1 = integ_[1], i2 = integ_[2];
+  for (const int16_t *end = mono + Block::FRAMES; mono < end;) {
+    for (int i = 0; i < decim_; ++i) {
+      i0 += (uint32_t)(int32_t)*mono++;
+      i1 += i0;
+      i2 += i1;
     }
-    if (++decimCount_ < decim_) continue;
-    decimCount_ = 0;
-    uint32_t y = integ_[2];
+    uint32_t y = i2;
     for (int i = 0; i < 3; ++i) {
       uint32_t d = y - comb_[i];
       comb_[i] = y;
       y = d;
     }
-    int32_t s = ((int32_t)y + (1 << (cicShift_ - 1))) >> cicShift_;
-    low_[lowPos_] = (int16_t)s;
+    low_[lowPos_] = (int16_t)(((int32_t)y + (1 << (cicShift_ - 1))) >> cicShift_);
     lowPos_ = (lowPos_ + 1) & (N - 1);
-    if (++lowNew_ < M) continue;
-    lowNew_ = 0;
-    uint8_t level[NUM_BANDS];
-    tick(level);
-    for (int i = 0; i < NUM_BANDS; ++i) {
-      if (ticks == 0 || level[i] > out[i]) out[i] = level[i];
-    }
-    ++ticks;
+    ++lowNew_;
   }
-  return ticks;
+  integ_[0] = i0;
+  integ_[1] = i1;
+  integ_[2] = i2;
+  if (lowNew_ < M) return false;       // M is a multiple of FRAMES / D, so a tick ends with its block
+  lowNew_ = 0;
+  tick(out);
+  return true;
 }
 
 Hold::Hold() : valid_(false), generation_(0), at_(0) { memset(last_, 0, sizeof(last_)); }

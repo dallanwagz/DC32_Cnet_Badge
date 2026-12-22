@@ -392,3 +392,63 @@ public:
   through a queue, so a reset can come slightly after the first audio of the new stream; that audio is then dropped from
   the analysis, never from playback.
 - Y12 (app) The mode cards are the first min(STATUS[7], known names) modes, or the first four while no STATUS has been read.
+
+## Amendments after the first hardware pass (2026-12-22, firmware build 8; these override anything above that disagrees)
+
+Measured on the badge, 44.1 kHz, 4096-byte calls, app connected, about a minute: the longest call per half second averaged
+2448 us and peaked at 3606 us in SPECTRUM, against 345 us and 1220 us in GRADIENT. The budget of I24 was broken.
+
+- Y13 (replaces the times of Y10) Why the estimate was wrong. `esp32_cost.sh` now runs the compiled ESP32 code in an instruction
+  simulator (`xtensa_cost.py`) whose results equal the host's.
+  - The instruction count was nearly right: 241.5 k simulated against 228 k estimated. 64-bit products, the per-sample
+    decimation and -Os were all in it. The code uses no floating point and takes the lock only after the analysis.
+  - Pipeline waits (loads, products, taken branches) make it 1.10 to 1.29 cycles per instruction: 1.11 to 1.30 ms. Y10 had
+    allowed for that too, as 0.95 to 1.4 ms.
+  - Y10 left out the peak/bass loop: another 0.10 to 0.14 ms.
+  - The rest, 1.0 to 1.2 ms on average, is not in the instruction stream. The badge reports elapsed time, and the longest of
+    about 21 calls, not CPU time: the Bluetooth controller, interrupts and the stack share core 0 and pre-empt the callback,
+    and code runs from flash through a cache they also use (the analysis touches 55 lines of 32 bytes). The level loop
+    shows the same thing without any analysis: 0.10 to 0.14 ms simulated, 0.345 ms measured. How it divides
+    between pre-emption and cache misses CANNOT be told from these figures.
+  - So the mistake was to treat a CPU-time estimate as the elapsed worst case. A longer call is also exposed to more
+    pre-emption, so the cure is a short callback, not a slightly faster one.
+- Y14 (replaces "It runs in the A2DP data callback", F2's buffering, I20's and I21's hand-off) The callback only stores mono samples.
+  `bands::BlockQueue` is a single-producer, single-consumer ring of 16 blocks of 256 mono frames (8.3 KB; 15 can wait, 87 ms
+  at 44.1 kHz), each tagged with generation and sample rate:
+  - `push(stereo, frames, generation, rate)` (Bluetooth task) fills blocks and publishes full ones. If the generation or
+    rate differs from the block being filled, that part block is discarded and the block starts again. If no block is
+    free, the block just filled is discarded and counted in `dropped()`; it never waits and never overwrites a waiting block.
+  - `front()` / `pop()` / `waiting()` (loop() only) read the oldest full block. No lock: head and tail are atomics.
+  - `Analyzer::analyse(mono, out)` replaces `process()`: it takes exactly one block, returns true if a tick completed and
+    only then writes out. A tick is still every 128 * D frames, which is always a whole number of blocks.
+  - Each pass of loop() discards waiting blocks that are not of the current generation (or all, if bandsWanted is false),
+    then analyses at most ONE block. Ticks not yet shown are merged by maximum within a generation, as in I21, but in
+    variables only loop() uses. A result can so arrive a few ms later, one LED frame at the most in normal running.
+  - Lost blocks leave a splice in the audio, which can show as one short flash. Playback is never affected.
+- Y15 (replaces F6's and Y2's arithmetic) 32-bit products. The input is (x[n] * w[n]) >> 7, that is 8 extra fraction bits
+  (|X| < 2^29.5). The first two stages are one radix-4 pass without products; later stages skip the product for W = 1. A
+  twiddle product is (hi(a * c') + hi(b * s')) << 1, with c' = c << 16 and hi the upper 32 bits of the signed 64-bit product.
+  Bins are shifted right by 4 before squaring, so E keeps the scale of F7. The levels stay within 2 of the double-precision
+  model at every rate, as before.
+- Y16 (replaces F11 and Y5) analyse() costs at most two transforms (the HIGH block, and the LOW one when a tick ends).
+  push() costs a fixed amount per frame plus a fixed amount per block, and does no transform.
+- Y17 (replaces I22) The debug line gains, since the last line:
+  `cb:<max>/<avg>us/<bytes>B x<n> bands:<0|1> an:<max>/<avg>us x<blocks> q:<most waiting> drop:<blocks>`. cb is the whole
+  audioLevelReader() call up to the hand-off; an is analyse() alone, one block, on loop()'s core. All are elapsed times. The
+  average is what separates cost from pre-emption: compare cb's average with the simulated time.
+- Y18 (replaces I24 and Y7) Budget: the longest callback of 4096 bytes takes at most 1.5 ms on the badge with the analysis on.
+
+  Simulated cost of a 4096-byte call at 44.1 kHz (random audio, -Os, 240 MHz; exact instruction counts; the range comes from
+  assumed pipeline penalties, 1 to 2 cycles for a load or product used at once and 2 to 4 for a taken branch, as no
+  official figures were found; no cache misses, interrupts or other tasks):
+
+  | | instructions | time |
+  |---|---|---|
+  | build 8: level loop + process() | 19.5 k + 241.5 k | 1.21 to 1.43 ms, in the callback |
+  | now, in the callback: level loop + push() | 19.5 k + 10.5 k | 0.15 to 0.20 ms |
+  | now, in loop(): analyse(), three blocks in four | 25.8 k | 0.12 to 0.14 ms |
+  | now, in loop(): analyse(), the block that ends a tick | 49.7 k | 0.23 to 0.26 ms |
+
+  Expected on the badge, NOT measured: cb's longest call per half second 0.4 to 0.55 ms on average (GRADIENT's 0.345 ms
+  plus push() stretched by the same factor), with rare peaks near GRADIENT's own 1.2 ms plus 0.2 ms. Those peaks are
+  pre-emption, so this change cannot lower them.
