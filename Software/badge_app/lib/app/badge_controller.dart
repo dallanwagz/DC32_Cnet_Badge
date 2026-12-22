@@ -11,6 +11,7 @@ import '../ota_updater.dart';
 import '../protocol.dart';
 import 'firmware_bundle.dart';
 import 'palettes.dart';
+import 'phone_access.dart';
 import 'player.dart';
 import 'presets.dart';
 import 'screen_awake.dart';
@@ -43,7 +44,6 @@ class LinkLostException implements Exception {
 /// A sentence for people about [error] (U9).
 String plainError(Object error) => switch (error) {
       PairingRefusedException() => 'Your badge doesn’t know this phone. Hold Play for three seconds, then pair again.',
-      BluetoothNotReadyException(:final message) => message,
       LinkLostException() || SyncDetachedException() || TimeoutException() => 'Lost touch with your badge. Move closer and try again.',
       _ => 'That didn’t reach your badge. Please try again.',
     };
@@ -54,7 +54,9 @@ class BadgeController extends ChangeNotifier {
     required KeyValueStore store,
     this.firmwareLoader = loadBundledFirmware,
     this.screenAwake = const PhoneScreenAwake(),
-  }) : _store = AppStore(store) {
+    PhonePort phone = const ChannelPhonePort(),
+  })  : _store = AppStore(store),
+        access = PhoneAccess(phone, store) {
     _sync = SettingsSync(
       read: () => _guard(link.readSettings()),
       send: (s) => _guard(link.sendSettings(s)),
@@ -75,6 +77,7 @@ class BadgeController extends ChangeNotifier {
       _linkUp = up;
       if (!up) _onLost();
     });
+    _bluetoothSub = link.phoneBluetooth().listen(_onBluetooth, onError: (Object _) {});
   }
 
   // N2..N4, N6
@@ -84,6 +87,9 @@ class BadgeController extends ChangeNotifier {
   static const Duration pickAfter = Duration(milliseconds: 800);
   static const Duration connectLimit = Duration(seconds: 20);
   static const Duration callLimit = Duration(seconds: 8);
+
+  /// For what was already done in the app to reach the badge before it is let go (SR12).
+  static const Duration restLimit = Duration(seconds: 2);
 
   /// The person may need to answer the phone's pairing question.
   static const Duration pairLimit = Duration(seconds: 60);
@@ -97,6 +103,10 @@ class BadgeController extends ChangeNotifier {
   /// Volume, transport, sleep timer and live LED frames (section P).
   late final PlayerSync player;
   late final StreamSubscription<bool> _linkSub;
+  late final StreamSubscription<PhoneBluetooth> _bluetoothSub;
+
+  /// The Bluetooth permission and the phone's settings pages.
+  final PhoneAccess access;
 
   final StreamController<String> _messages = StreamController<String>.broadcast();
 
@@ -195,9 +205,58 @@ class BadgeController extends ChangeNotifier {
     _changed();
   }
 
+  bool _background = false;
+
+  /// Every pause has a number; coming back ends it (SRA2).
+  int _pause = 0;
+
+  /// A reset or forget the person confirmed, while it runs.
+  Future<void>? _command;
+
+  /// The app went to the background: sends what was already done, then lets the badge go (SR12).
+  Future<void> paused() async {
+    if (_background || _disposed) return;
+    _background = true;
+    final pause = ++_pause;
+    if (_updating || _stage == ConnectStage.pairing) return; // they let go themselves when they end (SR14)
+    if (connected || _command != null) {
+      await _flush().timeout(restLimit, onTimeout: () {});
+      if (_disposed || pause != _pause) return;
+    }
+    _letGo();
+  }
+
+  Future<void> _flush() async {
+    await Future.wait(<Future<void>>[_sync.flush(), player.flush()]);
+    await _command;
+  }
+
+  /// Ends the link and everything that would start another one, until [resumed].
+  void _letGo() {
+    _stopReconnect();
+    _stopConnectScreen();
+    _newGeneration();
+    _sync.detach();
+    if (_phase == AppPhase.home) _link = LinkState.reconnecting;
+    _pairingSeconds = 0;
+    _probed = false;
+    unawaited(link.disconnect().whenComplete(access.port.backgroundDone).catchError((Object _) {}));
+    _changed();
+  }
+
   /// The app came back to the foreground.
   void resumed() {
-    if (_updating || _phase != AppPhase.home) return;
+    final wasAway = _background;
+    _background = false;
+    _pause++;
+    if (_bluetooth == PhoneBluetooth.notAllowed) unawaited(_lookAtAccess()); // SR10
+    if (_updating || _phase == AppPhase.loading || _stage == ConnectStage.pairing) return;
+    if (_phase == AppPhase.connect) {
+      if (!wasAway) return;
+      _startConnectScreen();
+      if (_selected != null) unawaited(_probe());
+      return;
+    }
     if (connected) {
       refresh();
       player.resumed();
@@ -217,11 +276,84 @@ class BadgeController extends ChangeNotifier {
     player.dispose();
     _statusSub?.cancel();
     _linkSub.cancel();
+    _bluetoothSub.cancel();
     _stopConnectScreen();
     _stopReconnect();
     _messages.close();
     link.disconnect();
     super.dispose();
+  }
+
+  // ---------------------------------------------------------------------------
+  // The phone's Bluetooth (SR4..SR10)
+  // ---------------------------------------------------------------------------
+
+  PhoneBluetooth _bluetooth = PhoneBluetooth.unknown;
+  AccessStep? _access;
+
+  /// Why the phone cannot find badges, or null.
+  PhoneBluetooth? get bluetoothProblem => switch (_bluetooth) {
+        PhoneBluetooth.unknown || PhoneBluetooth.ready => null,
+        // Just allowed: the phone reports it within a second.
+        PhoneBluetooth.notAllowed when _access == AccessStep.granted => null,
+        final problem => problem,
+      };
+
+  /// What to do about [PhoneBluetooth.notAllowed]; null while that is being looked up.
+  AccessStep? get accessStep => access.port.isAndroid ? _access : AccessStep.settings;
+
+  /// No link is possible.
+  bool get _blocked => switch (_bluetooth) {
+        PhoneBluetooth.off || PhoneBluetooth.notAllowed || PhoneBluetooth.unsupported => true,
+        _ => false,
+      };
+
+  void _onBluetooth(PhoneBluetooth now) {
+    if (now == _bluetooth || now == PhoneBluetooth.unknown) return; // SRA10
+    final hadProblem = _bluetooth != PhoneBluetooth.unknown && _bluetooth != PhoneBluetooth.ready;
+    _bluetooth = now;
+    if (now == PhoneBluetooth.notAllowed) {
+      _access = null;
+      unawaited(_lookAtAccess());
+    }
+    if (_updating) return; // looked at when the update has ended
+    if (_phase == AppPhase.home && _blocked) {
+      _showConnect(outOfReach: _badge != null);
+    } else if (_phase == AppPhase.connect) {
+      final keep = _personActed || _stage == ConnectStage.refused;
+      if (_blocked) {
+        _probeTimer?.cancel();
+        _pickTimer?.cancel();
+        _pickTimer = null;
+        _newGeneration(); // whatever was running cannot succeed
+        _probed = false;
+        _pairingSeconds = 0;
+        if (!keep) {
+          _found = <FoundBadge>[];
+          _selected = null;
+        }
+      } else if (hadProblem && now == PhoneBluetooth.ready) {
+        if (!keep) _autoPaired = false; // SRA8
+        _scan();
+        if (_selected != null) unawaited(_probe());
+      }
+    }
+    _changed();
+  }
+
+  Future<void> _lookAtAccess() async {
+    final step = await access.step();
+    if (_disposed) return;
+    _access = step;
+    _changed();
+  }
+
+  /// Opens the phone's permission question (SR8: only for a tap).
+  Future<void> askForAccess() async {
+    final step = await access.ask();
+    if (_disposed) return;
+    _access = step;
+    _changed();
   }
 
   // ---------------------------------------------------------------------------
@@ -302,6 +434,10 @@ class BadgeController extends ChangeNotifier {
     _phase = AppPhase.home;
     _link = LinkState.connected;
     _sync.attach(settings);
+    if (_background) {
+      _letGo();
+      return;
+    }
     _changed();
     unawaited(_readInfo(_generation));
     unawaited(player.attach());
@@ -347,6 +483,8 @@ class BadgeController extends ChangeNotifier {
   void _reconnect() {
     _stopReconnect();
     _link = LinkState.reconnecting;
+    if (_background) return _changed(); // resumed() starts again
+    if (_blocked) return _showConnect(outOfReach: true);
     _offlineTimer = Timer(offlineAfter, () {
       _link = LinkState.offline;
       _changed();
@@ -394,9 +532,11 @@ class BadgeController extends ChangeNotifier {
   List<FoundBadge> _found = <FoundBadge>[];
   FoundBadge? _selected;
   ConnectStage _stage = ConnectStage.ready;
-  String? _bluetoothProblem;
   bool _outOfReach = false;
   bool _autoPaired = false;
+
+  /// The person picked a badge or tapped Pair since the screen opened (N10).
+  bool _personActed = false;
   bool _probed = false;
   int _pairingSeconds = 0;
 
@@ -404,9 +544,6 @@ class BadgeController extends ChangeNotifier {
   List<FoundBadge> get found => _found;
   FoundBadge? get selected => _selected;
   ConnectStage get stage => _stage;
-
-  /// Bluetooth is off or not allowed: what to do about it.
-  String? get bluetoothProblem => _bluetoothProblem;
 
   /// The remembered badge could not be reached.
   bool get outOfReach => _outOfReach;
@@ -429,24 +566,28 @@ class BadgeController extends ChangeNotifier {
     _selected = refused;
     _outOfReach = outOfReach;
     _autoPaired = refused != null;
-    _bluetoothProblem = null;
+    _personActed = false;
+    _probed = false;
     _pairingSeconds = 0;
+    if (!_background) _startConnectScreen();
+    _changed();
+  }
+
+  void _startConnectScreen() {
+    _countdown?.cancel();
     _countdown = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_pairingSeconds == 0) return;
       _pairingSeconds--;
       _changed();
     });
-    _changed();
     _scan();
   }
 
   void _scan() {
+    _scanTimer?.cancel();
     _scanSub?.cancel();
-    _scanSub = link.scan().listen(_onFound, onError: (Object e) {
-      _bluetoothProblem = e is BluetoothNotReadyException ? e.message : null;
-      _changed();
-    }, onDone: () {
-      // A scan ends when Bluetooth is switched off; the next one says so, or finds badges again.
+    _scanSub = link.scan().listen(_onFound, onError: (Object _) {}, onDone: () {
+      // A scan ends when Bluetooth is switched off; the next one waits until it is back.
       _scanTimer = Timer(reprobeAfter, _scan);
     });
   }
@@ -462,7 +603,6 @@ class BadgeController extends ChangeNotifier {
   }
 
   void _onFound(List<FoundBadge> badges) {
-    _bluetoothProblem = null;
     final all = <String, FoundBadge>{
       ...?_selectedById,
       for (final b in badges) b.id: b,
@@ -476,7 +616,7 @@ class BadgeController extends ChangeNotifier {
       _autoPaired = true;
       _pickTimer?.cancel();
       _selected = remembered;
-      unawaited(pair());
+      unawaited(_pair());
       return;
     }
     if (_selected == null) {
@@ -493,7 +633,7 @@ class BadgeController extends ChangeNotifier {
   /// The person picked [badge]: from now on the remembered one no longer connects by itself (N10).
   void select(FoundBadge badge) {
     if (_stage == ConnectStage.pairing) return;
-    _autoPaired = true;
+    _autoPaired = _personActed = true;
     _select(badge);
   }
 
@@ -509,6 +649,7 @@ class BadgeController extends ChangeNotifier {
   Future<void> _probe() async {
     final badge = _selected;
     if (badge == null || _phase != AppPhase.connect || _stage == ConnectStage.pairing) return;
+    if (_background || _blocked) return;
     _probeTimer?.cancel();
     _probed = false;
     final generation = _newGeneration();
@@ -525,13 +666,18 @@ class BadgeController extends ChangeNotifier {
   void _probeLost() {
     _probed = false;
     _probeTimer?.cancel();
-    _probeTimer = Timer(reprobeAfter, _probe);
+    if (!_background) _probeTimer = Timer(reprobeAfter, _probe);
   }
 
   /// "Pair this badge": reads SETTINGS, which makes the phone pair.
-  Future<void> pair() async {
+  Future<void> pair() {
+    _personActed = true;
+    return _pair();
+  }
+
+  Future<void> _pair() async {
     final badge = _selected;
-    if (badge == null || _stage == ConnectStage.pairing || _phase != AppPhase.connect) return;
+    if (badge == null || _stage == ConnectStage.pairing || _phase != AppPhase.connect || _blocked) return;
     _probeTimer?.cancel();
     _autoPaired = true;
     _stage = ConnectStage.pairing;
@@ -550,9 +696,9 @@ class BadgeController extends ChangeNotifier {
       if (_disposed || _phase != AppPhase.connect) return;
       unawaited(HapticFeedback.errorNotification());
       _stage = error is PairingRefusedException ? ConnectStage.refused : ConnectStage.ready;
-      if (error is! PairingRefusedException) _say(plainError(error));
+      if (error is! PairingRefusedException && !_blocked) _say(plainError(error)); // the screen says it already
       _changed();
-      _probeLost();
+      _background ? _letGo() : _probeLost();
     }
   }
 
@@ -616,7 +762,13 @@ class BadgeController extends ChangeNotifier {
   }
 
   /// Every setting back to its default, on the badge (P6, M4).
-  Future<void> resetSettings() async {
+  Future<void> resetSettings() => _run(_reset);
+
+  /// Lets [paused] wait for a command the person confirmed.
+  Future<void> _run(Future<void> Function() command) =>
+      _command = command().whenComplete(() => _command = null);
+
+  Future<void> _reset() async {
     if (!connected) return;
     try {
       await player.quiesce();
@@ -628,7 +780,9 @@ class BadgeController extends ChangeNotifier {
   }
 
   /// Removes every phone from the badge, this one too (P6, M4).
-  Future<void> forgetPhones() async {
+  Future<void> forgetPhones() => _run(_forget);
+
+  Future<void> _forget() async {
     if (!connected) return;
     await player.quiesce();
     await _sync.quiesce();
@@ -641,7 +795,7 @@ class BadgeController extends ChangeNotifier {
     } catch (error) {
       if (_disposed) return;
       _say(plainError(error));
-      _reconnect();
+      if (_phase == AppPhase.home) _reconnect();
       return;
     }
     _badge = null;
@@ -683,10 +837,11 @@ class BadgeController extends ChangeNotifier {
 
   Future<void> _takeBack() async {
     final badge = _badge;
+    if (_background) return _letGo();
     final generation = _newGeneration();
     if (badge == null) return;
     try {
-      if (!_linkUp || link.deviceId != badge.id) throw const LinkLostException();
+      if (_blocked || !_linkUp || link.deviceId != badge.id) throw const LinkLostException();
       _status = await _guard(link.readStatus());
       final settings = await _guard(link.readSettings());
       if (generation != _generation) return;

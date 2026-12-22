@@ -185,8 +185,9 @@ class AppRow extends StatelessWidget {
         ),
         if (value != null) ...<Widget>[
           const SizedBox(width: 12),
-          Flexible(
-            flex: 0,
+          // A long value wraps before it squeezes the label (SR17).
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width / 2),
             child: Text(value!,
                 textAlign: TextAlign.right,
                 style: AppText.label.copyWith(fontWeight: FontWeight.w400, color: AppColors.muted)),

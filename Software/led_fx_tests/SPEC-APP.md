@@ -210,3 +210,110 @@ Pull request review by the coordinator (2026-12-22):
   itself on that screen.
 - PA16 (P2, P3) The 100 ms volume gap and a command still being written belong to their link; neither delays the first
   command on the next one.
+
+## SR. Store readiness (2026-12-22)
+
+Everything short of signing and store submission. No change to firmware or protocol.
+
+**Identity**
+
+- SR1 The display name is "Fony Bitman" on both platforms. Bundle id `com.dallanwagz.fonyBitman`, team `TLYZS5M3LM` and
+  applicationId `com.dallanwagz.fony_bitman` do not change.
+- SR2 The icon is the LED meter on black: two sticks of 8 pixels showing the same level (as on the badge), lit pixels in
+  `accent`, a peak pixel in `text`, unlit pixels in `surface2`. `tool/make_icons.py` draws every size from one
+  description. iOS icons have no alpha channel. Android has an adaptive icon (with a monochrome layer) whose
+  picture stays inside the 66 dp safe circle, and square icons for Android 7.
+- SR3 From the tap on the icon to the first frame the screen is plain black, in light and dark system themes, on both
+  platforms. No logo and no white.
+
+**Bluetooth on the phone**
+
+- SR4 `BadgeLink` gains one additive member: `phoneBluetooth()`, a stream of `PhoneBluetooth` (unknown, ready, off,
+  notAllowed, unsupported, locationOff) that starts with the current value. The app decides what to show from this
+  only; `unknown` shows no problem.
+- SR5 On Connect each problem has its own headline, one plain explanation, and one button when the app can help:
+
+  | State | Button |
+  |---|---|
+  | off, Android | Turn on Bluetooth (the system asks) |
+  | off, iPhone | none; says to use Control Center or Settings (iOS offers no way to do it from an app) |
+  | notAllowed, not asked yet (Android) | Continue: opens the system's question |
+  | notAllowed, refused once (Android) | Ask again |
+  | notAllowed, refused for good, or iPhone | Open Settings: the app's own page |
+  | locationOff (Android 11 and older) | Open location settings |
+  | unsupported | none |
+
+  While there is a problem the diagram, the list and the pair button are not shown. Where there is no button, a card
+  says that the app is waiting for Bluetooth (not for unsupported). "Get help" stays. When the problem is solved
+  the screen continues by itself.
+- SR6 `off`, `notAllowed` and `unsupported` outside Connect open Connect at once (instead of 60 s of "Reconnecting…",
+  N4), also when the link still seems up. During an update they are left to the updater (M1) and looked at when it has
+  ended. `locationOff` matters only for scanning, so it is shown on Connect but does not open it.
+  When Bluetooth is ready again the remembered badge connects by itself (N4).
+
+**Android permissions**
+
+- SR7 `flutter_reactive_ble` asks for nothing, so the app does. Android 12+: BLUETOOTH_SCAN (`neverForLocation`) and
+  BLUETOOTH_CONNECT, one question ("nearby devices"). Android 7 to 11: ACCESS_FINE_LOCATION, and the screen
+  says that Android calls Bluetooth scanning "location" and that the app never reads where the phone is. On
+  Android 12+ the merged manifest contains no location permission (libraries add one without a limit).
+- SR8 The question is only opened by the person's tap, never by itself.
+- SR9 Android does not say whether a permission was never asked for or refused for good; both look like "not granted, no
+  explanation wanted". Refused for good is assumed only when (a) the system wanted an explanation at some time since
+  the last grant (kept on the phone, S1), or (b) a request came back unanswered within 400 ms, so no question was
+  shown, or (c) two requests in a row came back so. Dismissing the question once therefore keeps "Continue".
+- SR10 The state is looked up again whenever the app returns to the foreground.
+- SR11 Bluetooth LE is a required feature, location hardware is not. minSdk 24 and targetSdk 36 (Flutter's own).
+
+**Background**
+
+- SR12 The app needs no Bluetooth in the background: no `UIBackgroundModes`, no foreground service. When it goes to the
+  background (lifecycle `paused`; `inactive`, as under a system question or Control Center, does not count) it lets
+  the badge go: edits and commands already made are sent, for at most 2 s, then it disconnects. This frees one of the
+  badge's three links and ends LED frames and STATUS traffic while music plays.
+- SR13 On return it reconnects per N2..N4 with fresh timers. No attempt, scan or timer of N2..N6 runs in the background.
+  Returning before the disconnect has happened keeps the link. On Connect the scan starts again and the selected
+  badge's STATUS is read again.
+- SR14 Exceptions: a firmware update keeps its link (M1); pairing goes on, because the phone's pairing question may be
+  answered outside the app. When either ends in the background SR12 applies then.
+
+**Release**
+
+- SR15 `flutter build apk --release` works without a keystore: with `android/key.properties` present it signs with
+  that key, without it with the debug key. Play refuses debug-signed uploads, so a forgotten key cannot be shipped, and
+  `tool/check_android_release.sh` says which key was used. R8 keeps the BLE library's protobuf messages.
+- SR16 iOS 15 minimum. `ITSAppUsesNonExemptEncryption` is false: the app only uses the system's Bluetooth encryption and a
+  checksum. The app looks dark whatever the system theme.
+
+**Small screens**
+
+- SR17 At 320 x 568, 375 x 667 and 320 x 640, with text at 100 % and 130 %, every screen, sheet and Connect state has no
+  overflow, no word broken in the middle and no text cut off (song titles and names people type may be).
+
+Amendments to SR (2026-12-22; review by Claude Sonnet and by Gemma 4 31B through `harness`, because GPT-6 and Gemini were out
+of quota; these override SR1..SR17):
+
+- SRA1 (SR12) iOS may stop the app moments after it went to the background and keeps its Bluetooth link meanwhile. So the
+  app takes background time (`beginBackgroundTask`) on entering the background and gives it back after the disconnect.
+- SRA2 (SR12) "Sent" means: both queues are flushed without their 100 ms gaps and without a read-back. A confirmed reset or
+  forget counts as a command already made and is waited for within the same 2 s. Every pause has a number; returning
+  ends it, so its time limit cannot cut a later link.
+- SRA3 (SR13) In the background nothing starts: no attempt, scan, probe, countdown or take-back after an update. Going to the
+  background starts a new link generation (M5). `BadgeLink.connect()` gives up when `disconnect()` was called
+  since it began, and a `disconnect()` that is still finishing never touches a newer link.
+- SRA4 (SR13) Returning to Connect restarts the scan, the countdown and the STATUS read only. Refused, the selection, "out of
+  reach" and N10 are kept. The seconds left show again once STATUS was read.
+- SRA5 (SR14) The app does not end an update's link, but the phone may stop the app in the background. The update then ends in
+  success or in a failure that can be retried (SPEC-OTA). When it ends in the background the link is let go. Pairing that
+  succeeds in the background remembers the badge and lets it go; pairing that fails there keeps its result on screen.
+- SRA6 (SR6) A forget or reset that fails while Bluetooth is off or the app is in the background does not reconnect.
+- SRA7 (SR9) A "silent" answer is: not granted, and no explanation wanted afterwards. (b) is a silent answer whose request took
+  less than 400 ms, measured until the answer arrived, so a slow question is never mistaken for none. (c) is for
+  phones that take longer than that to answer without asking. One request at a time.
+  *Rejected:* telling the cases apart with `shouldShowRequestPermissionRationale` alone; it is false in both.
+- SRA8 (SR6, N4, N10) The end of a Bluetooth problem counts as a new appearance of Connect: the remembered badge connects by
+  itself again, unless it refused this phone or the person picked a badge or tapped Pair.
+- SRA9 (SR7) The library's entries are `uses-permission-sdk-23` elements, which a limit on `uses-permission` does not
+  touch. They are removed by the manifest merger. `tool/check_android_release.sh` checks the merged result.
+- SRA10 (SR4) `unknown` after a known value changes nothing (iOS reports it while Bluetooth restarts).
+- SRA11 (PA13) `scan()` no longer reports Bluetooth problems; it waits until Bluetooth is ready.

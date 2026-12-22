@@ -1,28 +1,50 @@
 # Fony Bitman phone app
 
-A Flutter app for iPhone and Android that changes the badge's settings over Bluetooth Low Energy: the LED
-mode, brightness and animation speeds, the volume step, and the touch-pad thresholds (with live pad
-readings for tuning them). It talks to the BLE service described in `../led_fx_tests/SPEC-BLE.md`.
+Flutter app for iPhone (iOS 15+) and Android (7+). It controls the badge over Bluetooth Low Energy: lights, volume,
+touch pads and firmware updates.
 
-## Pairing
+- **Look:** `../../Docs/app-design/DESIGN.md`; every screen is in `../../Docs/app-design/screenshots/`.
+- **Behaviour:** `../led_fx_tests/SPEC-APP.md`. Change the numbered rules first, then the code.
+- **Bluetooth protocol:** `../led_fx_tests/SPEC-BLE.md`, `SPEC-IDLE.md`, `SPEC-OTA.md` and `SPEC-PLAYER.md`.
+- **Code map, signing and known pitfalls:** `../../HANDOFF.md`, sections 7 and 9.
 
-Settings are readable and writable only by a paired phone. To pair, hold Play on the badge for 3 seconds
-until the lights pulse blue, then connect from the app within 60 seconds; the lights flash green when the
-phone is paired. Outside that window the badge refuses new pairings.
+## Build and test
 
-## Build and run
+```sh
+flutter pub get
+flutter analyze
+flutter test                                    # about 30 s, no badge or phone needed
+flutter build apk --release && ./tool/check_android_release.sh
+flutter build ios --release --no-codesign
+```
 
-    flutter pub get
-    flutter test
-    flutter build apk --release      # Android: build/app/outputs/flutter-apk/app-release.apk
-    flutter run                      # on a connected phone
+Install on an iPhone from the Mac, but open the app by hand (HANDOFF.md, gotcha 2).
 
-Android needs compile SDK 37 (set in `android/app/build.gradle.kts`; `flutter_reactive_ble` requires it).
-iOS needs Xcode and CocoaPods, and a signing team set in Xcode before it will run on a phone.
+The tests run the whole app against `FakeBadgeLink` (a badge in memory) and `FakePhone` (Bluetooth permission). To
+render every screen: `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart`.
 
-## Layout
+## Icon and launch screen
 
-- `lib/protocol.dart`: encodes and decodes the badge's byte formats (settings, status, pad readings).
-- `lib/badge_link.dart`: the BLE connection (`ReactiveBleBadgeLink`) and an in-memory fake for tests.
-- `lib/screens/`: the scan screen and the badge screen (status, settings and pads tabs).
-- `test/acceptance_protocol_test.dart`: the spec's test vectors, written separately from the app code.
+`./tool/make_icons.py` (needs `uv`) draws the icon in every size. Change the picture there, not the PNG files. The launch
+screen is plain black: `ios/Runner/Base.lproj/LaunchScreen.storyboard` and
+`android/app/src/main/res/values*/styles.xml`.
+
+## Release
+
+1. Bundle the badge firmware: `../tools/bundle_firmware.sh`. Without it the app builds but cannot offer updates.
+2. Raise `version` in `pubspec.yaml`; the number after `+` must go up for every upload.
+3. Run the tests above.
+4. **Android:** put the upload key in `android/key.properties` (never in git):
+
+   ```
+   storeFile=/path/to/upload.jks
+   storePassword=...
+   keyAlias=upload
+   keyPassword=...
+   ```
+
+   Then `flutter build appbundle --release`. Without that file the build is signed with the debug key, which Play
+   refuses. `check_android_release.sh` prints which key signed an APK.
+5. **iOS:** `flutter build ipa --release` with an Apple Distribution certificate for team `TLYZS5M3LM`. The project
+   sets no team, so choose it in Xcode or pass `DEVELOPMENT_TEAM`.
+6. In both stores the app collects no data. Tell the reviewers that it needs the badge, and give them a video.

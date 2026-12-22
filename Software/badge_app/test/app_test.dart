@@ -116,9 +116,9 @@ void main() {
     });
 
     testWidgets('Bluetooth off is said in plain words, and help opens', (tester) async {
-      await pumpApp(tester, _NoBluetooth(), store: MemoryStore());
-      expect(find.text('Bluetooth is off. Turn it on to find your badge.'), findsOneWidget);
-      expect(tester.widget<PrimaryButton>(find.byKey(const Key('pair-button'))).onTap, isNull);
+      await pumpApp(tester, _badge()..bluetooth = PhoneBluetooth.off, store: MemoryStore());
+      expect(find.text('Bluetooth\nis off.'), findsOneWidget);
+      expect(find.byKey(const Key('pair-button')), findsNothing);
       await tapKey(tester, 'help-button');
       expect(find.text('Finding your badge'), findsOneWidget);
     });
@@ -937,10 +937,4 @@ class _DeafLink extends FakeBadgeLink {
 
   @override
   Future<void> writeCommand(List<int> bytes) async => commandWrites.add(bytes);
-}
-
-class _NoBluetooth extends FakeBadgeLink {
-  @override
-  Stream<List<FoundBadge>> scan() =>
-      Stream<List<FoundBadge>>.error(const BluetoothNotReadyException('Bluetooth is off. Turn it on to find your badge.'));
 }

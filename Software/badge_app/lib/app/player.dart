@@ -121,6 +121,16 @@ class PlayerSync {
     await _pump?.future;
   }
 
+  /// Sends the waiting commands now, without the gap between volumes (SRA2). Completes when none is left.
+  Future<void> flush() async {
+    while (_pump != null || (_attached && _queue.isNotEmpty)) {
+      _gap?.cancel();
+      _gap = null;
+      if (_pump == null) unawaited(_run());
+      await _pump?.future;
+    }
+  }
+
   void _send(List<int> command) {
     if (!_attached) return;
     if (command[0] == commandSetVolume && _queue.isNotEmpty && _queue.last[0] == commandSetVolume) {
