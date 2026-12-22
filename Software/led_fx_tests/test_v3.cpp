@@ -91,7 +91,7 @@ static void testProtocol() {
   CHECK(eqHex(old, sizeof(old), "02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"), "v2 form");
   gTest = "VV6";
   uint8_t p[player::STATE_LEN];
-  player::State st = { player::CAPABILITIES, player::SLEEP_OFF, 0, 0, false };
+  player::State st = { 0xFF, player::SLEEP_OFF, 0, 0, false };  // this firmware's own value: SPEC-PAIR KV7
   player::encodeState(st, p);
   CHECK(eqHex(p, sizeof(p), "01 FF 00 00 00 00 00 00 00 00"), "capability bits");
   gTest = "VV8";

@@ -69,7 +69,7 @@ static void commands() {
   Command c = { 0, 0 };
   CHECK(parse({0x01}, &c) && c.op == 1 && parse({0x02}, &c) && c.op == 2, "old commands");
   CHECK(!parse({0x01, 0}, &c) && !parse({0x20, 0}, &c) && !parse({0x24}, &c) && !parse({0x24, 1, 1}, &c), "exact length");
-  CHECK(!parse({}, &c) && !parse({0x03}, &c) && !parse({0x27}, &c) && !parseCommand(NULL, 1, &c), "unknown");
+  CHECK(!parse({}, &c) && !parse({0x03}, &c) && !parse({0x28}, &c) && !parseCommand(NULL, 1, &c), "unknown");
   CHECK(parse({0x24, 64}, &c) && c.arg == 64 && parse({0x24, 200}, &c) && c.arg == 127, "volume clamps");
   CHECK(!parse({0x25, 0}, &c) && parse({0x25, 255}, &c) && c.arg == 240, "sleep range");
 

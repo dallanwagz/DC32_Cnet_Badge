@@ -52,6 +52,17 @@ abstract interface class PhonePort {
   /// Where the phone connects to the badge for music. Android only: iOS has no public way to open that page (AC4).
   Future<void> openBluetoothSettings();
 
+  /// Whether [connectSound] can do anything for this badge. Android only (SPEC-PAIR K19).
+  Future<bool> canConnectSound(String id);
+
+  /// Asks the phone to connect to the badge for music, without its settings (SPEC-PAIR K18, K19). Android may ask the
+  /// person first. True when the phone has started on it; whether it worked, only the badge can tell. [hasKey]: the badge
+  /// holds a key for this phone's sound connection.
+  Future<bool> connectSound(String id, {required bool hasKey});
+
+  /// Ends what [connectSound] holds open.
+  Future<void> endSound();
+
   /// The app let the badge go and may be stopped (SRA1).
   Future<void> backgroundDone();
 }
@@ -91,6 +102,17 @@ class ChannelPhonePort implements PhonePort {
 
   @override
   Future<void> openBluetoothSettings() => _channel.invokeMethod<void>('openBluetoothSettings');
+
+  @override
+  Future<bool> canConnectSound(String id) async =>
+      await _channel.invokeMethod<bool>('canConnectSound', <String, Object>{'id': id}) ?? false;
+
+  @override
+  Future<bool> connectSound(String id, {required bool hasKey}) async =>
+      await _channel.invokeMethod<bool>('connectSound', <String, Object>{'id': id, 'hasKey': hasKey}) ?? false;
+
+  @override
+  Future<void> endSound() => _channel.invokeMethod<void>('endSound');
 
   @override
   Future<void> backgroundDone() async {

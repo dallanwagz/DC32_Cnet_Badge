@@ -4,6 +4,7 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+  private let soundBridge = SoundBridge()
 
   override func application(
     _ application: UIApplication,
@@ -24,6 +25,14 @@ import UIKit
       switch call.method {
       case "openAppSettings":
         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+        result(nil)
+      case "connectSound":
+        guard let self, let id = (call.arguments as? [String: Any])?["id"] as? String, let uuid = UUID(uuidString: id) else {
+          return result(false)
+        }
+        self.soundBridge.connect(id: uuid) { result($0) }
+      case "endSound":
+        self?.soundBridge.end()
         result(nil)
       case "backgroundDone":
         self?.endBackgroundTime()

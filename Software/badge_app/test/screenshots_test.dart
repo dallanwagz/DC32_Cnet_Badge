@@ -115,6 +115,25 @@ void main() {
     });
   }
 
+  testWidgets('one-step sound', (tester) async {
+    final l = link(now: status(a2dp: false, playing: false, idleAnim: 5))
+      ..audioLink = const AudioLinkState(key: AudioKey.stored);
+    await pumpApp(tester, l, store: MemoryStore(), phone: FakePhone(isAndroid: false));
+    await settle(tester, 1000);
+    await tapKey(tester, 'pair-button');
+    await settle(tester, 4000);
+    await _shot(tester, '01m-sound-trying');
+    await settle(tester, 9000);
+    await _shot(tester, '01n-sound-failed');
+    await tapKey(tester, 'skip-sound-button');
+    await _shot(tester, '02i-live-sound-offer');
+    await tapKey(tester, 'connect-sound-button');
+    await settle(tester, 4000);
+    await _shot(tester, '02j-live-sound-trying');
+    await settle(tester, 9000);
+    await _shot(tester, '02k-live-sound-failed');
+  });
+
   testWidgets('sleep timer', (tester) async {
     await pumpApp(tester, link());
     await tapKey(tester, 'tab-device');

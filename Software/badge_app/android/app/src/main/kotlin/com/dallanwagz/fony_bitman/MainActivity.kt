@@ -19,6 +19,7 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private var asking: MethodChannel.Result? = null
     private var askedAt = 0L
+    private val sound = SoundConnector(this)
 
     /** Android 12 split Bluetooth from location. */
     private val legacy = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
@@ -52,6 +53,13 @@ class MainActivity : FlutterActivity() {
                     if (!open(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))) open(Intent(Settings.ACTION_SETTINGS))
                     result.success(null)
                 }
+                "canConnectSound" -> result.success(sound.canConnect(call.argument<String>("id")!!))
+                "connectSound" ->
+                    sound.connect(call.argument<String>("id")!!, call.argument<Boolean>("hasKey")!!) { result.success(it) }
+                "endSound" -> {
+                    sound.end()
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -59,6 +67,7 @@ class MainActivity : FlutterActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         answer()
+        sound.end()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -82,6 +91,12 @@ class MainActivity : FlutterActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_CODE) answer()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == SoundConnector.REQUEST_CODE) sound.answered(resultCode)
     }
 
     /** Reports what is granted now, however the question ended. */

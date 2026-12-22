@@ -132,6 +132,35 @@ void smallScreenTests(Size size) {
       });
     }
 
+    for (final android in const <bool>[true, false]) {
+      testWidgets('One-step sound: trying, failed, offered, ${android ? 'Android' : 'iPhone'}, $on', (tester) async {
+        final link = FakeBadgeLink(badges: const <FoundBadge>[badgeA], status: status(a2dp: false, playing: false))
+          ..audioLink = const AudioLinkState(key: AudioKey.stored);
+        await pumpApp(tester, link,
+            store: MemoryStore(), phone: FakePhone(isAndroid: android), size: size, textScale: scale);
+        await settle(tester, 1000);
+        await tapKey(tester, 'pair-button');
+        expect(find.text('Connecting sound…'), findsOneWidget);
+        await _lookThrough(tester, 'step, trying');
+        if (android) {
+          await settle(tester, 6000);
+          await _lookThrough(tester, 'step, offered');
+          await tapKey(tester, 'connect-sound-button');
+        }
+        await settle(tester, 13000);
+        expect(find.byKey(const Key('sound-call-button')), findsOneWidget);
+        await _lookThrough(tester, 'step, failed');
+        await tapKey(tester, 'skip-sound-button');
+        await _lookThrough(tester, 'Live, offered');
+        expect(find.byKey(const Key('connect-sound-button')).hitTestable(), findsOneWidget);
+        await tapKey(tester, 'connect-sound-button');
+        await _lookThrough(tester, 'Live, trying');
+        await settle(tester, 13000);
+        await _lookThrough(tester, 'Live, failed');
+        expect(find.byKey(const Key('sound-call-button')).hitTestable(), findsOneWidget);
+      });
+    }
+
     testWidgets('Update, running and done, $on', (tester) async {
       final link = HalfwayLink()..infoBuild = 6;
       await pumpApp(tester, link, bundle: firmware(size: 40000), size: size, textScale: scale);
