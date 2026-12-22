@@ -280,6 +280,8 @@ void connectionStateChanged(esp_a2d_connection_state_t state, void *) {
 	if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
 		avrcPlayStatus = -1;
 		playersvc::sourceDisconnected();  // SPEC-PLAYER N12
+	} else if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+		playersvc::sourceConnected();
 	}
 	bandsGeneration++;
 }

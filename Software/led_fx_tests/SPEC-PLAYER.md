@@ -154,3 +154,12 @@ ceiling, not a target.
 - NA12 (N4) Apps build commands with shared encoders that clamp before narrowing to a byte, and the fake badge records
   the whole payload.
 - NA13 (N20) If the MTU cannot be raised, NOW_PLAYING still works through reads, and LED_FRAME stays silent.
+
+Code review findings (2026-12-22, GPT-6):
+
+- NA14 (NA2) The stack can accept a notification and report its failure later (ESP_GATTS_CONF_EVT). A PLAYER or
+  NOW_PLAYING value that failed this way becomes pending again. LED frames are not: the next one replaces them.
+- NA15 (NA5) Attributes that arrive within 1000 ms after the source disconnected, with no new source connected, are
+  dropped, so they cannot be shown for the next source. Later ones are kept, because a new source's metadata channel can
+  come up before its audio does.
+- NA16 (N17) A timer restarted within its first second leaves the PLAYER bytes unchanged; it still notifies.

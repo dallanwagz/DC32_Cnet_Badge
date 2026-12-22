@@ -15,7 +15,8 @@ void begin(BLEService *service);
 // From the Bluetooth tasks
 void queueCommand(const uint8_t *data, size_t len);     // a COMMAND write (N4, N8)
 void metadata(uint8_t id, const uint8_t *text);         // set_avrc_metadata_callback (N11)
-void sourceDisconnected();                              // N12
+void sourceDisconnected();                              // N12, NA15
+void sourceConnected();
 
 // From loop() only
 bool nextCommand(uint32_t nowMs, player::Command *out); // N9

@@ -15,6 +15,7 @@ const char *NOW_PLAYING_UUID = "3be38369-8c57-4f88-8836-1d8f82cade6e";
 const char *LED_FRAME_UUID = "3be3836a-8c57-4f88-8836-1d8f82cade6e";
 const uint32_t SEND_RETRY_MS = 100;         // NA2
 const uint32_t SLEEP_NOTIFY_MS = 60000;     // N17
+const uint32_t STRAGGLER_MS = 1000;         // NA15
 const uint16_t MIN_MTU = 23;
 
 enum { SUB_PLAYER = 1, SUB_NOW = 2, SUB_FRAME = 4 };
@@ -34,6 +35,8 @@ Link links[player::MAX_LINKS] = {};             // guarded by mux
 esp_gatt_if_t gattsIf = ESP_GATT_IF_NONE;       // guarded by mux
 player::CommandQueue commands;                  // guarded by mux
 player::MetadataCollector collector;            // guarded by mux
+bool sourceGone = false;                        // guarded by mux; the last source left and none came since
+uint32_t sourceGoneAt = 0;                      // guarded by mux
 uint8_t playerValue[player::STATE_LEN] = {};    // guarded by mux; read callbacks copy it
 uint8_t nowValue[player::NOW_MAX_LEN] = {};     // guarded by mux; zero padded (NA3)
 size_t nowLen = 0;                              // written by loop() only
@@ -81,6 +84,16 @@ void gattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatt
     portENTER_CRITICAL(&mux);
     Link *l = findLink(param->congest.conn_id);
     if (l != NULL) l->congested = param->congest.congested;
+    portEXIT_CRITICAL(&mux);
+  } else if (event == ESP_GATTS_CONF_EVT) {
+    // A notification can still fail after the send call accepted it: queue the value again (NA14).
+    // "Congested" means it was taken, and the next one must wait.
+    if (param->conf.status == ESP_GATT_OK || param->conf.status == ESP_GATT_CONGESTED) return;
+    uint8_t bit = param->conf.handle == playerChar->getHandle() ? SUB_PLAYER
+                : param->conf.handle == nowChar->getHandle() ? SUB_NOW : 0;
+    portENTER_CRITICAL(&mux);
+    Link *l = findLink(param->conf.conn_id);
+    if (l != NULL) l->pending |= l->subs & bit;
     portEXIT_CRITICAL(&mux);
   } else if (event == ESP_GATTS_WRITE_EVT && !param->write.is_prep && param->write.len == 2) {
     // An encrypted CCCD only gets here from an encrypted link: the stack checks its permission first
@@ -166,7 +179,7 @@ void updatePlayer(uint32_t now) {
   player::State s = { player::CAPABILITIES, (uint8_t)timer.state(), timer.secondsLeft(now), timer.minutesSet() };
   uint8_t next[player::STATE_LEN];
   player::encodeState(s, next);
-  if (first || memcmp(next, value, sizeof(next)) != 0) {
+  if (first || timer.starts() != lastStarts || memcmp(next, value, sizeof(next)) != 0) {
     // N17: the countdown alone is worth a notification only once a minute
     bool notify = first || next[5] != value[5] || next[8] != value[8];
     memcpy(value, next, sizeof(next));
@@ -259,13 +272,23 @@ bool nextCommand(uint32_t nowMs, player::Command *out) {
 
 void metadata(uint8_t id, const uint8_t *text) {
   portENTER_CRITICAL(&mux);
-  collector.attribute(id, (const char *)text, millis());
+  uint32_t now = millis();
+  bool straggler = sourceGone && (uint32_t)(now - sourceGoneAt) < STRAGGLER_MS;
+  if (!straggler) collector.attribute(id, (const char *)text, now);
   portEXIT_CRITICAL(&mux);
 }
 
 void sourceDisconnected() {
   portENTER_CRITICAL(&mux);
   collector.clear();
+  sourceGone = true;
+  sourceGoneAt = millis();
+  portEXIT_CRITICAL(&mux);
+}
+
+void sourceConnected() {
+  portENTER_CRITICAL(&mux);
+  sourceGone = false;
   portEXIT_CRITICAL(&mux);
 }
 
