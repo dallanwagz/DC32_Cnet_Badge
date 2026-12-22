@@ -21,6 +21,7 @@ const uint32_t BEAT_GAP_MS = 150;
 const uint32_t BEAT_AVG_MS = 1000;
 const int COMET_SPEED_PX_PER_S = 20;
 const int MAX_COMETS = 4;
+const uint32_t LINK_FLASH_MS = 1000;   // SPEC-IDLE D4
 
 struct Rgb { uint8_t r, g, b; };
 
@@ -42,12 +43,20 @@ struct Config {
   uint8_t cometPxPerS;     // replaces COMET_SPEED_PX_PER_S
   uint8_t beatRatioX10;    // replaces BEAT_RATIO (ratio = beatRatioX10 / 10.0f)
   uint16_t classicColorMs; // replaces CLASSIC_COLOR_MS
+  uint8_t idleAnim;        // SPEC-IDLE D2: 0..7 one animation, 8 = cycle
+  uint8_t idleSpeedX10;    // idle speed x10
+  uint8_t idleCycleMin;    // minutes per animation while cycling
+  uint8_t idleBrightness;  // extra scale for idle frames, 255 = none
 };
-// {255, 25, 600, 20, 15, 1500}
+// {255, 25, 600, 20, 15, 1500, 8, 10, 2, 255}
 Config defaultConfig();
 
 enum Mode { MODE_GRADIENT = 0, MODE_CLASSIC, MODE_RAINBOW, MODE_COMET, MODE_COUNT };
-enum Event { EVENT_VOLUME = 0, EVENT_MUTE, EVENT_MODE, EVENT_BONDED };
+enum Event { EVENT_VOLUME = 0, EVENT_MUTE, EVENT_MODE, EVENT_BONDED, EVENT_LINK_UP, EVENT_LINK_DOWN };
+// SPEC-IDLE D1: what runs while no music plays
+enum IdleAnim { IDLE_RAINBOW = 0, IDLE_THEATER, IDLE_WIPE, IDLE_LARSON, IDLE_TWINKLE, IDLE_FIRE, IDLE_BREATHE,
+                IDLE_COMETS, IDLE_COUNT };
+const int IDLE_CYCLE = IDLE_COUNT;
 
 // 0..LEVEL_MAX for a peak (R6)
 uint16_t peakToLevel(uint16_t peak);
@@ -65,23 +74,29 @@ public:
   void setConfig(const Config &c);
   Config config() const;
   void setPairing(bool open);
+  // SPEC-IDLE D3/E10: the idle animation chosen by the most recent render (0..7)
+  int idleAnim() const;
   void render(const Inputs &in, Rgb out[NUM_LEDS]);
 private:
   struct CometState { float pos; Rgb color; bool alive; };
+  struct Twinkle { bool active; uint64_t start; Rgb color; };
+  struct IdleComet { bool alive; uint64_t born; Rgb color; };
 
   bool overlayActive(uint32_t nowMs) const;
 
   void updateLevel(uint32_t dt, uint16_t peak);
   void updatePeakHold(uint32_t dt);
-  void updateScanner(uint32_t dt);
-  void updateBreathe(uint32_t dt);
+  void updateIdle(uint32_t dt);
+  void idleEventTwinkle(uint64_t at);
+  void idleEventFire();
+  void idleEventComets(uint64_t at);
   void updateClassic(uint32_t dt);
   void updateRainbow(uint32_t dt);
   void updateComet(uint32_t dt, uint16_t bassPeak);
   void updatePairing(uint32_t dt);
 
-  void drawScanner(Rgb out[NUM_LEDS]) const;
-  void drawBreathe(Rgb out[NUM_LEDS]) const;
+  void drawIdle(int anim, Rgb out[NUM_LEDS]) const;
+  void drawLink(Rgb out[NUM_LEDS]) const;
   void drawMuted(Rgb out[NUM_LEDS]) const;
   void drawOverlay(const Inputs &in, Rgb out[NUM_LEDS]) const;
   void drawBonded(Rgb out[NUM_LEDS]) const;
@@ -93,6 +108,7 @@ private:
   void drawComet(Rgb out[NUM_LEDS]) const;
 
   uint8_t nextRandomByte();
+  uint8_t nextIdleByte();
 
   Mode mode_;
   Config cfg_;
@@ -101,8 +117,21 @@ private:
   uint32_t rng_;
   uint32_t lastNow_;
   bool hasLast_;
-  uint32_t scanPhase_;
-  uint32_t breathePhase_;
+  // SPEC-IDLE: idle clocks, state and the separate idle RNG (E1, E2)
+  uint32_t idleRng_;
+  uint64_t idleMs_;
+  uint32_t idleRem_;
+  uint64_t cycleMs_;
+  int shownIdle_;
+  Twinkle twinkles_[NUM_LEDS];
+  uint8_t heat_[NUM_LEDS];
+  IdleComet idleComets_[MAX_COMETS];
+  // SPEC-IDLE D4/E11: the link flash, raised by the renderer itself
+  bool hasConnected_;
+  bool lastConnected_;
+  bool hasLink_;
+  Event linkEvent_;
+  uint32_t linkStart_;
   int level_;
   int peakK_;
   int peakHoldK_;

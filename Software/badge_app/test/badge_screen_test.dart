@@ -66,6 +66,52 @@ void main() {
     expect(link.storedSettings.mode, 2);
   });
 
+  // SPEC-IDLE K1: the idle animation cards and sliders
+  testWidgets('tapping the Fire idle card writes idleAnim 5 in a 20-byte value', (tester) async {
+    final link = FakeBadgeLink();
+    addTearDown(link.close);
+    await _pumpBadge(tester, link);
+
+    final card = find.byKey(const Key('idle-mode-card-5'));
+    await tester.dragUntilVisible(card, find.byType(ListView).first, const Offset(0, -200));
+    await tester.ensureVisible(card);
+    await tester.pumpAndSettle();
+    await tester.tap(card);
+    await _settle(tester);
+
+    final written = link.settingsWrites.last;
+    expect(written.length, 20);
+    expect(written[16], 5);
+    expect(link.storedSettings.idleAnim, 5);
+  });
+
+  testWidgets('Cycle all writes idleAnim 8 and enables minutes per animation', (tester) async {
+    final link = FakeBadgeLink();
+    addTearDown(link.close);
+    await _pumpBadge(tester, link);
+
+    // Pick a fixed animation first: the minutes slider is disabled.
+    final fire = find.byKey(const Key('idle-mode-card-5'));
+    await tester.dragUntilVisible(fire, find.byType(ListView).first, const Offset(0, -200));
+    await tester.ensureVisible(fire);
+    await tester.pumpAndSettle();
+    await tester.tap(fire);
+    await _settle(tester);
+    final minutes = find.byKey(const Key('idle-cycle-min-slider'));
+    await tester.dragUntilVisible(minutes, find.byType(ListView).first, const Offset(0, -200));
+    expect(tester.widget<Slider>(minutes).onChanged, isNull);
+
+    final cycle = find.byKey(const Key('idle-mode-card-cycle'));
+    await tester.dragUntilVisible(cycle, find.byType(ListView).first, const Offset(0, 200));
+    await tester.ensureVisible(cycle);
+    await tester.pumpAndSettle();
+    await tester.tap(cycle);
+    await _settle(tester);
+    expect(link.settingsWrites.last[16], 8);
+    await tester.dragUntilVisible(minutes, find.byType(ListView).first, const Offset(0, -200));
+    expect(tester.widget<Slider>(minutes).onChanged, isNotNull);
+  });
+
   testWidgets('dragging brightness to the far left writes the clamp floor', (
     tester,
   ) async {
@@ -159,6 +205,8 @@ void main() {
         volume: 63,
         pairingSecondsLeft: 30,
         modes: modeCount,
+  idleAnimations: 8,
+  idleAnim: 0,
       ),
     );
     await tester.pump();

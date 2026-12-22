@@ -165,15 +165,13 @@ static void testPairingPicture() {
   r.render(in, out);
   CHECK(allSame(out, (Rgb){0, 0, 65}), "phase 750 -> k = 65 again");
 
-  // Closed again: back to the scanner when disconnected.
+  // Closed again: back to IDLE when disconnected (SPEC-IDLE D5). Idle time 750, RAINBOW:
+  // pixel i = wheel((750 / 16 + i * 32) & 255)
   r.setPairing(false);
   in.nowMs = 750u;
   r.render(in, out);
-  // phase = 750 -> x = 0.75 -> pos = 5.25 -> head = 5
-  CHECK(sameRgb(out[5], (Rgb){0, 0, 120}), "pairing closed: scanner head at 5");
-  CHECK(sameRgb(out[4], (Rgb){0, 0, 20}) && sameRgb(out[6], (Rgb){0, 0, 20}),
-        "scanner neighbours at 4 and 6");
-  CHECK(isOff(out[0]) && isOff(out[7]), "scanner rest off");
+  CHECK(sameRgb(out[0], wheel(46)), "pairing closed: idle rainbow pixel 0");
+  CHECK(sameRgb(out[7], wheel((uint8_t)((46 + 7 * 32) & 255))), "idle rainbow pixel 7");
 }
 
 // B6: CLASSIC picks at most one colour per render, timer %= period.
@@ -255,8 +253,11 @@ static void testOverlayClearedWhileDisconnected() {
   // Now nowMs wraps back to just after overlayStart_: the overlay must not return.
   in.connected = true;
   in.nowMs = 1100u;
+  r.render(in, out);   // SPEC-IDLE D4: reconnecting starts a link flash until 2100
+  // At 2150 the flash is over; a wrongly revived overlay (started at 1000) would still be active.
+  in.nowMs = 2150u;
   r.render(in, out);
-  CHECK(isOff(out[0]) && isOff(out[1]), "expired overlay does not reappear after wrap");
+  CHECK(!(out[0].r == 120 && out[0].g == 0 && out[0].b == 120), "expired overlay does not reappear after wrap");
 }
 
 // C5: wrap invariance and determinism with setConfig and setPairing.
@@ -517,8 +518,9 @@ static void testPairingStartsClosed() {
   in.nowMs = 0u;
   Rgb out[NUM_LEDS];
   r.render(in, out);
-  CHECK(sameRgb(out[0], (Rgb){0, 0, 120}), "new Renderer: scanner head at 0, not pairing");
-  CHECK(isOff(out[3]), "scanner: pixel 3 off");
+  // SPEC-IDLE D5: a new Renderer shows IDLE (rainbow at idle time 0), not PAIRING
+  CHECK(sameRgb(out[0], wheel(0)), "new Renderer: idle rainbow, not pairing");
+  CHECK(sameRgb(out[3], wheel(96)), "idle rainbow pixel 3");
 }
 
 int main() {

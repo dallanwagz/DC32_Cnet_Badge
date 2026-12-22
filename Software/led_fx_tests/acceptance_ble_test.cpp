@@ -139,12 +139,14 @@ void test_defaults_and_equal() {
   endTest();
 }
 
-// P7 V1: "V1 encode(defaults) = 01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03"
+// P7 V1, amended by SPEC-IDLE Q4 W1: encode(defaults) is now the 20-byte v2 value
+// "02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF"
 void test_p7_v1_encode_defaults() {
   beginTest("p7_v1_encode_defaults");
   const uint8_t expected[badge::SETTINGS_LEN] = {
-    0x01, 0x00, 0xFF, 0x19, 0x3C, 0x14, 0x0F, 0x0F,
-    0x0A, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x03
+    0x02, 0x00, 0xFF, 0x19, 0x3C, 0x14, 0x0F, 0x0F,
+    0x0A, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x03,
+    0x08, 0x0A, 0x02, 0xFF
   };
   uint8_t out[badge::SETTINGS_LEN];
   memset(out, 0xAA, sizeof(out));
@@ -156,13 +158,15 @@ void test_p7_v1_encode_defaults() {
 // P7 V2: "V2 decode(01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF) = OK, and encoding the result gives 01 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14"
 void test_p7_v2_decode_clamp_and_reencode() {
   beginTest("p7_v2_decode_clamp_and_reencode");
-  const uint8_t raw[badge::SETTINGS_LEN] = {
+  // SPEC-IDLE Q1/E12: the 16-byte v1 input still decodes; it re-encodes as v2 with the idle defaults.
+  const uint8_t raw[badge::SETTINGS_LEN_V1] = {
     0x01, 0x07, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0xFF, 0x00, 0xFF, 0x05, 0x78, 0x79, 0x04, 0xFF
   };
   const uint8_t expected[badge::SETTINGS_LEN] = {
-    0x01, 0x00, 0x08, 0x64, 0xC8, 0x3C, 0x28, 0x64,
-    0x20, 0x05, 0x78, 0x05, 0x78, 0x78, 0x05, 0x14
+    0x02, 0x00, 0x08, 0x64, 0xC8, 0x3C, 0x28, 0x64,
+    0x20, 0x05, 0x78, 0x05, 0x78, 0x78, 0x05, 0x14,
+    0x08, 0x0A, 0x02, 0xFF
   };
   badge::Settings s = badge::defaults();
   CHECK(badge::decodeSettings(raw, sizeof(raw), &s) == badge::DECODE_OK);
@@ -404,7 +408,7 @@ void test_p4_clamp_touch_hysteresis() {
 // P7 V6: "V6 decode(V1) = defaults; decode(encode(s)) = s for every s whose fields are within limits."
 void test_p7_v6_decode_v1_and_random_roundtrip() {
   beginTest("p7_v6_decode_v1_and_random_roundtrip");
-  const uint8_t v1[badge::SETTINGS_LEN] = {
+  const uint8_t v1[badge::SETTINGS_LEN_V1] = {  // SPEC-IDLE Q1: v1 input, 16 bytes
     0x01, 0x00, 0xFF, 0x19, 0x3C, 0x14, 0x0F, 0x0F,
     0x0A, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x03
   };
@@ -427,6 +431,10 @@ void test_p7_v6_decode_v1_and_random_roundtrip() {
       s.touchThreshold[p] = randRange(rng, 5, 120);
     }
     s.touchHysteresis = randRange(rng, 1, 20);
+    s.idleAnim = randRange(rng, 0, 8);          // SPEC-IDLE Q1
+    s.idleSpeedX10 = randRange(rng, 2, 40);
+    s.idleCycleMin = randRange(rng, 1, 60);
+    s.idleBrightness = randRange(rng, 8, 255);
 
     uint8_t buf[badge::SETTINGS_LEN];
     badge::encodeSettings(s, buf);
@@ -461,8 +469,9 @@ void test_p7_v4_encode_pads_and_endianness() {
 // P7 V5 / P3: "V5 encodeStatus(mode 2, connected 1, playing 0, muted 1, volume 127, secondsLeft 60) = 01 02 01 00 01 7F 3C 04"
 void test_p7_v5_encode_status_vector() {
   beginTest("p7_v5_encode_status_vector");
-  badge::Status st = {2, true, false, true, 127, 60};
-  const uint8_t exp[badge::STATUS_LEN] = {0x01, 0x02, 0x01, 0x00, 0x01, 0x7F, 0x3C, 0x04};
+  // SPEC-IDLE Q2/W5: version 2 and two idle bytes
+  badge::Status st = {2, true, false, true, 127, 60, 5};
+  const uint8_t exp[badge::STATUS_LEN] = {0x02, 0x02, 0x01, 0x00, 0x01, 0x7F, 0x3C, 0x04, 0x08, 0x05};
   uint8_t out[badge::STATUS_LEN];
   badge::encodeStatus(st, out);
   CHECK(memcmp(out, exp, badge::STATUS_LEN) == 0);
@@ -472,8 +481,8 @@ void test_p7_v5_encode_status_vector() {
 // S3: "encodeStatus follows P3 and reproduces V5; booleans encode as 0/1, volume above 127 encodes as 127, secondsLeft above 60 as 60, mode above 3 as 0."
 void test_s3_encode_status_edge_clamping() {
   beginTest("s3_encode_status_edge_clamping");
-  badge::Status st = {4, false, true, false, 200, 99};
-  const uint8_t exp1[badge::STATUS_LEN] = {0x01, 0x00, 0x00, 0x01, 0x00, 0x7F, 0x3C, 0x04};
+  badge::Status st = {4, false, true, false, 200, 99, 0};
+  const uint8_t exp1[badge::STATUS_LEN] = {0x02, 0x00, 0x00, 0x01, 0x00, 0x7F, 0x3C, 0x04, 0x08, 0x00};
   uint8_t out[badge::STATUS_LEN];
   badge::encodeStatus(st, out);
   CHECK(memcmp(out, exp1, badge::STATUS_LEN) == 0);
@@ -484,14 +493,16 @@ void test_s3_encode_status_edge_clamping() {
   st.muted = true;
   st.volume = 128;
   st.pairingSecondsLeft = 61;
-  const uint8_t exp2[badge::STATUS_LEN] = {0x01, 0x00, 0x01, 0x01, 0x01, 0x7F, 0x3C, 0x04};
+  st.idleAnim = 200;  // SPEC-IDLE Q2: above 7 encodes as 0
+  const uint8_t exp2[badge::STATUS_LEN] = {0x02, 0x00, 0x01, 0x01, 0x01, 0x7F, 0x3C, 0x04, 0x08, 0x00};
   badge::encodeStatus(st, out);
   CHECK(memcmp(out, exp2, badge::STATUS_LEN) == 0);
 
   st.mode = 3;
   st.volume = 0;
   st.pairingSecondsLeft = 0;
-  const uint8_t exp3[badge::STATUS_LEN] = {0x01, 0x03, 0x01, 0x01, 0x01, 0x00, 0x00, 0x04};
+  st.idleAnim = 7;
+  const uint8_t exp3[badge::STATUS_LEN] = {0x02, 0x03, 0x01, 0x01, 0x01, 0x00, 0x00, 0x04, 0x08, 0x07};
   badge::encodeStatus(st, out);
   CHECK(memcmp(out, exp3, badge::STATUS_LEN) == 0);
   endTest();
@@ -634,23 +645,34 @@ void test_c1_default_config_and_roundtrip() {
   endTest();
 }
 
+// SPEC-IDLE E8: the idle BREATHE frame at idle time t (speed 1.0)
+static ledfx::Rgb idleBreatheAt(uint32_t t) {
+  uint32_t p = t % 3000u, d = p < 3000u - p ? p : 3000u - p;
+  uint32_t k = 16u + (239u * d + 750u) / 1500u;
+  ledfx::Rgb w = ledfx::wheel((uint8_t)((t / 64u) & 255u));
+  return ledfx::Rgb{(uint8_t)(w.r * k / 255u), (uint8_t)(w.g * k / 255u), (uint8_t)(w.b * k / 255u)};
+}
+
 // C1: "setConfig takes effect from the next render; it does not reset any animation state."
+// (Amended for SPEC-IDLE: the paused picture is now the idle animation, so continuity is shown with idle BREATHE.)
 void test_c1_set_config_preserves_state() {
   beginTest("c1_set_config_preserves_state");
   ledfx::Renderer r(1);
   ledfx::Rgb out[ledfx::NUM_LEDS];
-  // Advance BREATHE phase to 1000 ms (k = 30)
+  ledfx::Config c0 = ledfx::defaultConfig();
+  c0.idleAnim = ledfx::IDLE_BREATHE;
+  r.setConfig(c0);
   r.render(makeIn(0, 0, 0, true, false, false, 64), out);
   r.render(makeIn(1000, 0, 0, true, false, false, 64), out);
-  CHECK(allPixelsEq(out, ledfx::Rgb{0, 30, 30}));
+  CHECK(allPixelsEq(out, idleBreatheAt(1000)));
 
-  ledfx::Config cfg = ledfx::defaultConfig();
+  ledfx::Config cfg = c0;
   cfg.fallPxPerS = 10;
   cfg.classicColorMs = 300;
   r.setConfig(cfg);
-  // Next render at 2000 ms: phase continues to 2000 (k = 60)
-  r.render(makeIn(2000, 0, 0, true, false, false, 64), out);
-  CHECK(allPixelsEq(out, ledfx::Rgb{0, 60, 60}));
+  // Next render at 1900 ms (dt 900): the idle clock continues to 1900
+  r.render(makeIn(1900, 0, 0, true, false, false, 64), out);
+  CHECK(allPixelsEq(out, idleBreatheAt(1900)));
 
   // Also check L is preserved across setConfig in GRADIENT
   cfg.peakHoldMs = 2000;
@@ -1029,10 +1051,11 @@ void test_c3_c4_event_bonded_disconnected() {
   r.render(makeIn(1000 + ledfx::OVERLAY_MS - 1, 0, 0, false, false, false, 0), out);
   CHECK(allPixelsEq(out, green));
 
-  // Expired at OVERLAY_MS: falls through to SCANNER (head = 0 -> (0,0,120) or phase-dependent blue)
+  // Expired at OVERLAY_MS: falls through to IDLE (SPEC-IDLE D5; default cycle starts with RAINBOW).
+  // dt was 0, then 1199 clamped to 1000 (R5), then 1: idle time 1001 -> pixel 0 = wheel(1001 / 16 = 62)
   r.render(makeIn(1000 + ledfx::OVERLAY_MS, 0, 0, false, false, false, 0), out);
   CHECK(!allPixelsEq(out, green));
-  CHECK(out[0].g == 0 && out[0].r == 0);
+  CHECK(rgbEq(out[0], ledfx::wheel(62)));
   endTest();
 }
 
@@ -1092,8 +1115,8 @@ void test_c4_pairing_precedence_and_restore() {
   ledfx::Rgb out[ledfx::NUM_LEDS];
 
   r.setPairing(true);
-  // Pairing beats SCANNER (disconnected)
-  r.render(makeIn(0, 0, 0, false, false, false, 0), out);
+  // Pairing beats IDLE (SPEC-IDLE D5; connected from the first render, so no link flash)
+  r.render(makeIn(0, 0, 0, true, false, false, 0), out);
   CHECK(allPixelsEq(out, ledfx::Rgb{0, 0, 10}));
 
   // Pairing beats overlays (EVENT_VOLUME / EVENT_MODE)
@@ -1120,10 +1143,11 @@ void test_c4_pairing_precedence_and_restore() {
   CHECK(rgbEq(out[0], ledfx::Rgb{40, 0, 0}));
   CHECK(rgbEq(out[1], ledfx::Rgb{0, 0, 0}));
 
-  // Disconnected with pairing closed -> SCANNER (at phase 500, x=0.5, pos=3.5, head=4)
+  // Disconnecting with pairing closed -> LINK_DOWN flash (SPEC-IDLE D4/D5), then IDLE after 1000 ms
   r.render(makeIn(1500, 0, 0, false, false, false, 0), out);
-  CHECK(rgbEq(out[4], ledfx::Rgb{0, 0, 120}));
-  CHECK(rgbEq(out[0], ledfx::Rgb{0, 0, 0}));
+  CHECK(allPixelsEq(out, ledfx::Rgb{0, 0, 120}));
+  r.render(makeIn(2500, 0, 0, false, false, false, 0), out);
+  CHECK(rgbEq(out[0], ledfx::wheel((uint8_t)(2500 / 16))));
   endTest();
 }
 

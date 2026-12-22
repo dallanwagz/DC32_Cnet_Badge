@@ -56,8 +56,9 @@ static void testV1encodeDefaults() {
   beginTest("V1_encodeDefaults");
   uint8_t out[badge::SETTINGS_LEN];
   badge::encodeSettings(badge::defaults(), out);
-  CHECK(hexEq(out, sizeof(out), "0100FF193C140F0F0A14141414141403"),
-        "encode(defaults) != V1");
+  // SPEC-IDLE Q4 W1: v2 supersedes V1 as the encoding of the defaults
+  CHECK(hexEq(out, sizeof(out), "0200FF193C140F0F0A14141414141403080A02FF"),
+        "encode(defaults) != W1");
 }
 
 static void testDefaultsFields() {
@@ -75,6 +76,8 @@ static void testDefaultsFields() {
     CHECK(d.touchThreshold[i] == 20, "touchThreshold default 20");
   }
   CHECK(d.touchHysteresis == 3, "touchHysteresis default 3");
+  CHECK(d.idleAnim == 8 && d.idleSpeedX10 == 10 && d.idleCycleMin == 2 && d.idleBrightness == 255,
+        "idle defaults 8/10/2/255 (SPEC-IDLE Q1)");
   CHECK(badge::equal(d, badge::defaults()), "equal(defaults, defaults)");
 }
 
@@ -88,13 +91,13 @@ static void testV2decodeClamp() {
   CHECK(r == badge::DECODE_OK, "V2 decode OK");
   uint8_t out[badge::SETTINGS_LEN];
   badge::encodeSettings(s, out);
-  CHECK(hexEq(out, sizeof(out), "01000864C83C28642005780578780514"),
-        "encode(decode(V2)) != expected");
+  CHECK(hexEq(out, sizeof(out), "02000864C83C28642005780578780514080A02FF"),
+        "encode(decode(V2)) != expected (v2, idle defaults)");
 }
 
 static void testV3LengthAndVersion() {
   beginTest("V3_errors");
-  uint8_t buf[17];
+  uint8_t buf[badge::SETTINGS_LEN + 1];
   size_t n = parseHex("0100FF193C140F0F0A141414141414", buf, sizeof(buf));
   CHECK(n == 15, "shorter vector is 15 bytes");
   badge::Settings s = badge::defaults();
@@ -102,12 +105,15 @@ static void testV3LengthAndVersion() {
   CHECK(badge::equal(s, badge::defaults()), "out unchanged on BAD_LENGTH");
 
   badge::encodeSettings(badge::defaults(), buf);
-  buf[16] = 0x00;
+  buf[badge::SETTINGS_LEN] = 0x00;
   CHECK(badge::decodeSettings(buf, 17, &s) == badge::DECODE_BAD_LENGTH, "17 bytes -> BAD_LENGTH");
+  CHECK(badge::decodeSettings(buf, 21, &s) == badge::DECODE_BAD_LENGTH, "21 bytes -> BAD_LENGTH");
 
   badge::encodeSettings(badge::defaults(), buf);
   buf[0] = 0x02;
-  CHECK(badge::decodeSettings(buf, 16, &s) == badge::DECODE_BAD_VERSION, "version 2 -> BAD_VERSION");
+  CHECK(badge::decodeSettings(buf, 16, &s) == badge::DECODE_BAD_VERSION, "16 bytes with version 2 -> BAD_VERSION");
+  buf[0] = 0x01;
+  CHECK(badge::decodeSettings(buf, 20, &s) == badge::DECODE_BAD_VERSION, "20 bytes with version 1 -> BAD_VERSION");
   CHECK(badge::equal(s, badge::defaults()), "out unchanged on BAD_VERSION");
 
   CHECK(badge::decodeSettings(buf, 0, &s) == badge::DECODE_BAD_LENGTH, "0 bytes -> BAD_LENGTH");
@@ -130,9 +136,10 @@ static void testV5encodeStatus() {
   st.muted = true;
   st.volume = 127;
   st.pairingSecondsLeft = 60;
+  st.idleAnim = 5;
   uint8_t out[badge::STATUS_LEN];
   badge::encodeStatus(st, out);
-  CHECK(hexEq(out, sizeof(out), "01020100017F3C04"), "encodeStatus != V5");
+  CHECK(hexEq(out, sizeof(out), "02020100017F3C040805"), "encodeStatus != W5 (SPEC-IDLE Q4)");
 }
 
 static void testV6roundTrip() {
@@ -157,12 +164,16 @@ static void testV6roundTrip() {
   t.volStep = 32;
   for (int i = 0; i < badge::NUM_PADS; ++i) t.touchThreshold[i] = (uint8_t)(5 + i * 20);
   t.touchHysteresis = 20;
-  uint8_t enc[16], dec[16];
+  t.idleAnim = 5;
+  t.idleSpeedX10 = 33;
+  t.idleCycleMin = 60;
+  t.idleBrightness = 8;
+  uint8_t enc[badge::SETTINGS_LEN], dec[badge::SETTINGS_LEN];
   badge::encodeSettings(t, enc);
   badge::Settings back;
-  CHECK(badge::decodeSettings(enc, 16, &back) == badge::DECODE_OK, "decode(encode(t)) OK");
+  CHECK(badge::decodeSettings(enc, badge::SETTINGS_LEN, &back) == badge::DECODE_OK, "decode(encode(t)) OK");
   badge::encodeSettings(back, dec);
-  CHECK(memcmp(enc, dec, 16) == 0, "decode(encode(t)) == t");
+  CHECK(memcmp(enc, dec, badge::SETTINGS_LEN) == 0, "decode(encode(t)) == t");
   CHECK(badge::equal(t, back), "round trip equal");
 }
 
@@ -188,7 +199,7 @@ static void testS4toRendererConfig() {
 static void testClampLimits() {
   beginTest("clamp_limits");
   // all-zero payload: every field clamps up to its minimum, mode stays 0.
-  uint8_t lo[16];
+  uint8_t lo[badge::SETTINGS_LEN];
   memset(lo, 0, sizeof(lo));
   lo[0] = badge::PROTO_VERSION;
   badge::Settings s;
@@ -203,9 +214,10 @@ static void testClampLimits() {
   CHECK(s.volStep == 1, "volStep min 1");
   for (int i = 0; i < badge::NUM_PADS; ++i) CHECK(s.touchThreshold[i] == 5, "threshold min 5");
   CHECK(s.touchHysteresis == 1, "hysteresis min 1");
+  CHECK(s.idleAnim == 0 && s.idleSpeedX10 == 2 && s.idleCycleMin == 1 && s.idleBrightness == 8, "idle minima");
 
   // all-0xFF payload: clamps down to the maxima; mode > 3 becomes 0.
-  uint8_t hi[16];
+  uint8_t hi[badge::SETTINGS_LEN];
   memset(hi, 0xFF, sizeof(hi));
   hi[0] = badge::PROTO_VERSION;
   CHECK(badge::decodeSettings(hi, sizeof(hi), &s) == badge::DECODE_OK, "decode all-FF OK");
@@ -219,17 +231,18 @@ static void testClampLimits() {
   CHECK(s.volStep == 32, "volStep max 32");
   for (int i = 0; i < badge::NUM_PADS; ++i) CHECK(s.touchThreshold[i] == 120, "threshold max 120");
   CHECK(s.touchHysteresis == 20, "hysteresis max 20");
+  CHECK(s.idleAnim == 8 && s.idleSpeedX10 == 40 && s.idleCycleMin == 60 && s.idleBrightness == 255, "idle maxima");
 
   // exact boundaries are kept unchanged (mode 3 is valid).
   badge::Settings b = badge::defaults();
   b.mode = 3;
-  uint8_t enc[16], dec[16];
+  uint8_t enc[badge::SETTINGS_LEN], dec[badge::SETTINGS_LEN];
   badge::encodeSettings(b, enc);
   CHECK(enc[1] == 3, "mode 3 encodes as 3");
   badge::Settings back;
   badge::decodeSettings(enc, sizeof(enc), &back);
   badge::encodeSettings(back, dec);
-  CHECK(memcmp(enc, dec, 16) == 0, "mode 3 round trip");
+  CHECK(memcmp(enc, dec, badge::SETTINGS_LEN) == 0, "mode 3 round trip");
 }
 
 static void testB1encodeClamps() {
@@ -279,11 +292,11 @@ static void testB2nullPointers() {
   CHECK(badge::decodeSettings(NULL, 16, &s) == badge::DECODE_BAD_LENGTH, "NULL, len 16 -> BAD_LENGTH");
   CHECK(badge::equal(s, badge::defaults()), "out untouched");
 
-  uint8_t good[16];
+  uint8_t good[badge::SETTINGS_LEN];
   badge::encodeSettings(badge::defaults(), good);
-  CHECK(badge::decodeSettings(good, 16, NULL) == badge::DECODE_OK, "out NULL valid -> OK");
+  CHECK(badge::decodeSettings(good, badge::SETTINGS_LEN, NULL) == badge::DECODE_OK, "out NULL valid -> OK");
   good[0] = 0x05;
-  CHECK(badge::decodeSettings(good, 16, NULL) == badge::DECODE_BAD_VERSION,
+  CHECK(badge::decodeSettings(good, badge::SETTINGS_LEN, NULL) == badge::DECODE_BAD_VERSION,
         "out NULL bad version -> BAD_VERSION");
   CHECK(badge::decodeSettings(good, 15, NULL) == badge::DECODE_BAD_LENGTH,
         "out NULL bad length -> BAD_LENGTH");
@@ -311,9 +324,12 @@ static void testS3statusEdges() {
   st.muted = false;
   st.volume = 200;
   st.pairingSecondsLeft = 200;
+  st.idleAnim = 9;
   uint8_t out[badge::STATUS_LEN];
   badge::encodeStatus(st, out);
-  CHECK(out[0] == 1, "version");
+  CHECK(out[0] == 2, "version");
+  CHECK(out[8] == 8, "idle animation count");
+  CHECK(out[9] == 0, "idle animation 9 -> 0");
   CHECK(out[1] == 0, "mode 9 -> 0");
   CHECK(out[2] == 0, "connected false -> 0");
   CHECK(out[3] == 1, "playing true -> 1");

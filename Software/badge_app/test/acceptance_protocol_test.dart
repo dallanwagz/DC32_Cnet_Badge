@@ -1,4 +1,6 @@
 // Director-written acceptance test: the P7 vectors of SPEC-BLE.md, byte for byte.
+// SPEC-IDLE Q4 supersedes the P7 encodings (protocol v2): V1/V2 stay valid decode inputs, their re-encodings
+// are now the 20-byte v2 value (byte 0 = 02, idle defaults 08 0A 02 FF appended), and STATUS is 10 bytes (W5).
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fony_bitman/protocol.dart';
 
@@ -15,12 +17,13 @@ void main() {
     expect(commandForgetAllPhones, 2);
   });
   test('V1 encode(defaults)', () {
-    expect(BadgeSettings.defaults().encode().toList(), hex('01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03'));
+    expect(BadgeSettings.defaults().encode().toList(),
+        hex('02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF')); // W1
   });
   test('V2 decode clamps, re-encode', () {
     final r = BadgeSettings.decode(hex('01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF'));
     expect(r.isOk, isTrue);
-    expect(r.settings!.encode().toList(), hex('01 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14'));
+    expect(r.settings!.encode().toList(), hex('02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF'));
   });
   test('V3 errors', () {
     final v1 = hex('01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03');
@@ -36,9 +39,9 @@ void main() {
     expect(PadReadings.decode(hex('3D 00')), isNull);
   });
   test('V5 status decode', () {
-    final s = BadgeStatus.decode(hex('01 02 01 00 01 7F 3C 04'))!;
-    expect([s.mode, s.a2dpConnected, s.playing, s.muted, s.volume, s.pairingSecondsLeft, s.modes],
-        [2, true, false, true, 127, 60, 4]);
+    final s = BadgeStatus.decode(hex('02 02 01 00 01 7F 3C 04 08 05'))!; // W5
+    expect([s.mode, s.a2dpConnected, s.playing, s.muted, s.volume, s.pairingSecondsLeft, s.modes, s.idleAnimations,
+        s.idleAnim], [2, true, false, true, 127, 60, 4, 8, 5]);
     expect(BadgeStatus.decode(hex('01 02 01')), isNull);
   });
   test('V6 decode(V1) == defaults and round trip', () {

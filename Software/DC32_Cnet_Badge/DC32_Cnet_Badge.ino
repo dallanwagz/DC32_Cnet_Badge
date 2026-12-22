@@ -170,6 +170,7 @@ bool bleAuthSuccess = false;          // guarded by bleMux
 esp_bd_addr_t bleAuthAddr = {};       // guarded by bleMux
 bool bleSettingsPending = false;      // guarded by bleMux
 uint8_t bleSettingsBuf[badge::SETTINGS_LEN] = {};  // guarded by bleMux
+size_t bleSettingsLen = 0;            // 16 (v1) or 20 (v2) bytes (SPEC-IDLE E12); guarded by bleMux
 bool bleCommandPending = false;       // guarded by bleMux
 uint8_t bleCommand = 0;               // guarded by bleMux
 
@@ -269,10 +270,12 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 class BadgeSettingsCallbacks : public BLECharacteristicCallbacks {
 	void onWrite(BLECharacteristic *chr) {
 		std::string value = chr->getValue();
-		// Wrong length writes are dropped (P4: BAD_LENGTH)
-		if (value.size() != (size_t)badge::SETTINGS_LEN) return;
+		// Only v1 (16) and v2 (20) byte writes are queued; the real length goes to the decoder (SPEC-IDLE E12)
+		size_t n = value.size();
+		if (n != (size_t)badge::SETTINGS_LEN && n != (size_t)badge::SETTINGS_LEN_V1) return;
 		portENTER_CRITICAL(&bleMux);
-		memcpy(bleSettingsBuf, value.data(), badge::SETTINGS_LEN);
+		memcpy(bleSettingsBuf, value.data(), n);
+		bleSettingsLen = n;
 		bleSettingsPending = true;
 		portEXIT_CRITICAL(&bleMux);
 	}
@@ -353,11 +356,13 @@ void applySettings() {
 // Boot: load the blob, or start from defaults (with the old "mode" key as the
 // migration fallback for badges that never saw a settings write)
 void loadSettings() {
+	// A stored v1 (16-byte) value still loads, with the idle defaults; it is saved as v2 next time (SPEC-IDLE E12)
 	uint8_t buf[badge::SETTINGS_LEN];
 	badge::Settings loaded;
-	if (prefs.getBytesLength("settings") == (size_t)badge::SETTINGS_LEN &&
-			prefs.getBytes("settings", buf, badge::SETTINGS_LEN) == (size_t)badge::SETTINGS_LEN &&
-			badge::decodeSettings(buf, badge::SETTINGS_LEN, &loaded) == badge::DECODE_OK) {
+	size_t n = prefs.getBytesLength("settings");
+	if ((n == (size_t)badge::SETTINGS_LEN || n == (size_t)badge::SETTINGS_LEN_V1) &&
+			prefs.getBytes("settings", buf, n) == n &&
+			badge::decodeSettings(buf, n, &loaded) == badge::DECODE_OK) {
 		settings = loaded;
 		return;
 	}
@@ -458,13 +463,22 @@ void onButtonRelease(ButtonId id) {
 	}
 }
 
-// Holding Play opens the pairing window; holding Fwd/Rwd changes the LED mode.
-// Both run once per hold.
+// Holding Play opens the pairing window; holding Fwd/Rwd changes the LED mode,
+// or the idle animation while no music plays (SPEC-IDLE J1/E12). Both run once per hold.
 void onButtonHold(ButtonId id, uint32_t now) {
 	if (id == BTN_PLAY) {
 		pairingGate.open(now);
 		pairingOpen = true;
 		renderer.setPairing(true);
+		return;
+	}
+	if ((id == BTN_FWD || id == BTN_RWD) && (!a2dp_sink.is_connected() || !isPlaying())) {
+		// 0..7 one animation, 8 = cycle all; no EVENT_MODE overlay, the new animation is the feedback
+		const int count = ledfx::IDLE_CYCLE + 1;
+		int step = id == BTN_FWD ? 1 : count - 1;
+		settings.idleAnim = (uint8_t)((settings.idleAnim + step) % count);
+		applySettings();
+		markSettingsChanged(now);
 		return;
 	}
 	if (id == BTN_FWD) renderer.nextMode(now);
@@ -705,15 +719,17 @@ void bleLoop(uint32_t now) {
 	// SETTINGS write from the app (P4, I15)
 	bool settingsPending;
 	uint8_t settingsBuf[badge::SETTINGS_LEN];
+	size_t settingsLen;
 	portENTER_CRITICAL(&bleMux);
 	settingsPending = bleSettingsPending;
 	bleSettingsPending = false;
+	settingsLen = bleSettingsLen;
 	memcpy(settingsBuf, bleSettingsBuf, badge::SETTINGS_LEN);
 	portEXIT_CRITICAL(&bleMux);
 
 	if (settingsPending) {
 		badge::Settings decoded;
-		if (badge::decodeSettings(settingsBuf, badge::SETTINGS_LEN, &decoded) == badge::DECODE_OK) {
+		if (badge::decodeSettings(settingsBuf, settingsLen, &decoded) == badge::DECODE_OK) {
 			settings = decoded;
 			applySettings();
 			markSettingsChanged(now);
@@ -783,6 +799,7 @@ void bleLoop(uint32_t now) {
 	st.muted = muted;
 	st.volume = (uint8_t)currentVolume();
 	st.pairingSecondsLeft = pairingGate.secondsLeft(now);
+	st.idleAnim = (uint8_t)renderer.idleAnim();   // SPEC-IDLE Q2
 	uint8_t statusBuf[badge::STATUS_LEN];
 	badge::encodeStatus(st, statusBuf);
 	// The SETTINGS value can also change from a pad (mode), so refresh it here

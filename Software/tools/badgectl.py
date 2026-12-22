@@ -8,6 +8,8 @@
     badgectl.py status                       what the badge is doing
     badgectl.py get                          every setting
     badgectl.py mode rainbow                 gradient | classic | rainbow | comets (or 0-3)
+    badgectl.py idle twinkle                 what runs with no music: rainbow | theater | wipe | scanner |
+                                             twinkle | fire | breathe | comets | cycle (or 0-8)
     badgectl.py set brightness=96 fall=30    change settings (names below), then shows them
     badgectl.py pads                         live touch readings, for tuning thresholds (Ctrl-C stops)
     badgectl.py reset | forget               defaults / unpair every phone (asks first; --yes skips)
@@ -17,9 +19,12 @@
 Settings for `set`: mode, brightness (8-255), fall (bar fall speed, px/s 5-100), peak-hold (ms 0-2000),
 comet (px/s 5-60), beat (beat ratio 1.1-4.0), classic (colour period, s 0.3-10), vol-step (1-32),
 hysteresis (1-20), threshold (all pads, 5-120), or one pad: play, rwd, fwd, vdn, vup, mute (5-120).
+Idle (no music): idle (as above), idle-speed (0.2-4.0, x normal speed), idle-minutes (1-60, per animation
+while cycling), idle-brightness (8-255).
 
 The first time, pair: hold Play on the badge for 3 s (the lights pulse blue), then run any command
-that reads settings; macOS pairs on its own. The protocol is SPEC-BLE.md part P in Software/led_fx_tests.
+that reads settings; macOS pairs on its own. The protocol is SPEC-BLE.md part P, amended to v2 by
+SPEC-IDLE.md part Q, in Software/led_fx_tests.
 """
 import argparse
 import asyncio
@@ -33,12 +38,15 @@ PADS = "3be38363-8c57-4f88-8836-1d8f82cade6e"
 COMMAND = "3be38364-8c57-4f88-8836-1d8f82cade6e"
 MODES = ["gradient", "classic", "rainbow", "comets"]
 PAD_NAMES = ["play", "rwd", "fwd", "vdn", "vup", "mute"]
+IDLE_ANIMS = ["rainbow", "theater", "wipe", "scanner", "twinkle", "fire", "breathe", "comets", "cycle"]
+PROTO_VERSION, PROTO_VERSION_V1, SETTINGS_LEN, SETTINGS_LEN_V1, STATUS_LEN = 2, 1, 20, 16, 10
 
-# byte: (name, min, max, default) -- SPEC-BLE.md P4
-FIELDS = [("version", 1, 1, 1), ("mode", 0, 3, 0), ("brightness", 8, 255, 255), ("fallPxPerS", 5, 100, 25),
+# byte: (name, min, max, default) -- SPEC-BLE.md P4 + SPEC-IDLE.md Q1
+FIELDS = [("version", 2, 2, 2), ("mode", 0, 3, 0), ("brightness", 8, 255, 255), ("fallPxPerS", 5, 100, 25),
           ("peakHold10ms", 0, 200, 60), ("cometPxPerS", 5, 60, 20), ("beatRatioX10", 11, 40, 15),
           ("classicColor100ms", 3, 100, 15), ("volStep", 1, 32, 10)] + \
-         [(f"touch_{p}", 5, 120, 20) for p in PAD_NAMES] + [("touchHysteresis", 1, 20, 3)]
+         [(f"touch_{p}", 5, 120, 20) for p in PAD_NAMES] + [("touchHysteresis", 1, 20, 3)] + \
+         [("idleAnim", 0, 8, 8), ("idleSpeedX10", 2, 40, 10), ("idleCycleMin", 1, 60, 2), ("idleBrightness", 8, 255, 255)]
 
 
 def clamp_field(i, v):
@@ -53,25 +61,31 @@ def defaults():
 
 
 def encode(values):
+    """Always the 20-byte v2 value (SPEC-IDLE Q1)."""
     out = [clamp_field(i, v) for i, v in enumerate(values)]
-    out[0] = 1
+    out[0] = PROTO_VERSION
     return bytes(out)
 
 
 def decode(data):
-    """-> (status, values): status 'ok' | 'badLength' | 'badVersion'."""
-    if data is None or len(data) != 16:
+    """-> (status, values): status 'ok' | 'badLength' | 'badVersion'. A 16-byte v1 value decodes with the idle
+    defaults (SPEC-IDLE Q1)."""
+    if data is None or len(data) not in (SETTINGS_LEN, SETTINGS_LEN_V1):
         return "badLength", None
-    if data[0] != 1:
+    v1 = len(data) == SETTINGS_LEN_V1
+    if data[0] != (PROTO_VERSION_V1 if v1 else PROTO_VERSION):
         return "badVersion", None
-    return "ok", [clamp_field(i, v) for i, v in enumerate(data)]
+    values = [clamp_field(i, v) for i, v in enumerate(data)] if not v1 else \
+        [clamp_field(i, v) for i, v in enumerate(data)] + defaults()[SETTINGS_LEN_V1:]
+    values[0] = PROTO_VERSION
+    return "ok", values
 
 
 def decode_status(data):
-    if len(data) != 8:
+    if len(data) != STATUS_LEN:
         return None
     return dict(version=data[0], mode=data[1], connected=bool(data[2]), playing=bool(data[3]), muted=bool(data[4]),
-                volume=data[5], pairing_seconds_left=data[6], modes=data[7])
+                volume=data[5], pairing_seconds_left=data[6], modes=data[7], idle_anims=data[8], idle=data[9])
 
 
 def decode_pads(data):
@@ -92,10 +106,14 @@ def show_settings(v):
     print(f"vol-step    {v[8]}")
     print("thresholds  " + "  ".join(f"{p}={v[9 + i]}" for i, p in enumerate(PAD_NAMES)))
     print(f"hysteresis  {v[15]}")
+    print(f"idle        {v[16]} ({IDLE_ANIMS[v[16]]})")
+    print(f"idle-speed  {v[17] / 10:.1f}x")
+    print(f"idle-minutes {v[18]}")
+    print(f"idle-brightness {v[19]}")
 
 
 def apply_assignment(v, key, val):
-    """Set one `key=value` from the command line into the 16-value list (before clamping)."""
+    """Set one `key=value` from the command line into the 20-value list (before clamping)."""
     key = key.lower().replace("_", "-")
     if key == "mode":
         v[1] = MODES.index(val.lower()) if val.lower() in MODES else int(val)
@@ -120,6 +138,14 @@ def apply_assignment(v, key, val):
             v[9 + i] = int(val)
     elif key in PAD_NAMES:
         v[9 + PAD_NAMES.index(key)] = int(val)
+    elif key == "idle":
+        v[16] = IDLE_ANIMS.index(val.lower()) if val.lower() in IDLE_ANIMS else int(val)
+    elif key == "idle-speed":
+        v[17] = round(float(val) * 10)
+    elif key == "idle-minutes":
+        v[18] = int(val)
+    elif key == "idle-brightness":
+        v[19] = int(val)
     else:
         raise SystemExit(f"unknown setting '{key}' (see --help)")
 
@@ -133,18 +159,23 @@ def selftest():
         print(("PASS " if cond else "FAIL ") + name)
         ok &= bool(cond)
 
-    check("V1", encode(defaults()) == h("01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03"))
-    st, v = decode(h("01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF"))
-    check("V2", st == "ok" and encode(v) == h("01 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14"))
+    # SPEC-IDLE Q4 (protocol v2); the P7 v1 vectors remain valid decode inputs.
+    w1 = h("02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF")
     v1 = h("01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03")
-    check("V3", decode(v1[:15])[0] == "badLength" and decode(v1 + b"\0")[0] == "badLength"
-          and decode(b"")[0] == "badLength" and decode(b"\x02" + v1[1:])[0] == "badVersion")
+    check("W1", encode(defaults()) == w1)
+    check("W2", decode(v1) == ("ok", defaults()) and decode(w1) == ("ok", defaults()))
+    st, v = decode(h("02 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00"))
+    check("W3", st == "ok" and encode(v) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"))
+    check("W4", decode(w1[:19])[0] == "badLength" and decode(w1 + b"\0")[0] == "badLength"
+          and decode(b"\x01" + w1[1:])[0] == "badVersion" and decode(b"\x02" + v1[1:])[0] == "badVersion"
+          and decode(b"")[0] == "badLength")
+    s = decode_status(h("02 02 01 00 01 7F 3C 04 08 05"))
+    check("W5", (s["mode"], s["connected"], s["playing"], s["muted"], s["volume"], s["pairing_seconds_left"],
+                 s["modes"], s["idle_anims"], s["idle"]) == (2, True, False, True, 127, 60, 4, 8, 5))
+    st, v = decode(h("01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF"))
+    check("V2 as v1 input", st == "ok" and encode(v) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF"))
     check("V4", decode_pads(h("3D 00 4B 00 39 00 E8 03 FF FF 00 00 21")) ==
           ([61, 75, 57, 1000, 65535, 0], [True, False, False, False, False, True]))
-    s = decode_status(h("01 02 01 00 01 7F 3C 04"))
-    check("V5", (s["mode"], s["connected"], s["playing"], s["muted"], s["volume"], s["pairing_seconds_left"],
-                 s["modes"]) == (2, True, False, True, 127, 60, 4))
-    check("V6", decode(v1) == ("ok", defaults()))
     return 0 if ok else 1
 
 
@@ -239,11 +270,13 @@ async def run(args):
             print(f"mode {s['mode']} ({MODES[s['mode']]}), audio {'connected' if s['connected'] else 'waiting'}"
                   f"{', playing' if s['playing'] else ''}{', muted' if s['muted'] else ''}, volume {s['volume']}")
             print(f"pairing window: {str(s['pairing_seconds_left']) + ' s left' if s['pairing_seconds_left'] else 'closed'}")
+            if not (s["connected"] and s["playing"]):
+                print(f"idle animation: {IDLE_ANIMS[s['idle']] if s['idle'] < 8 else '?'}")
         elif args.cmd == "get":
             show_settings(await read_settings(client))
-        elif args.cmd in ("set", "mode"):
+        elif args.cmd in ("set", "mode", "idle"):
             v = await read_settings(client)
-            pairs = [("mode", args.values[0])] if args.cmd == "mode" else [a.split("=", 1) for a in args.values]
+            pairs = [(args.cmd, args.values[0])] if args.cmd in ("mode", "idle") else [a.split("=", 1) for a in args.values]
             for kv in pairs:
                 if len(kv) != 2:
                     raise SystemExit(f"expected name=value, got '{kv[0]}'")
@@ -285,7 +318,7 @@ async def run(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["status", "get", "set", "mode", "pads", "reset", "forget", "scan", "selftest"])
+    p.add_argument("cmd", choices=["status", "get", "set", "mode", "idle", "pads", "reset", "forget", "scan", "selftest"])
     p.add_argument("values", nargs="*", help="for set: name=value ...; for mode: a mode name or number")
     p.add_argument("--name", help="badge name or address, when several are in range")
     p.add_argument("--timeout", type=float, default=10.0, help="most seconds to look for the badge (default 10)")
@@ -295,6 +328,8 @@ def main():
         return selftest()
     if args.cmd == "mode" and len(args.values) != 1:
         p.error("mode takes one value, e.g. `mode rainbow`")
+    if args.cmd == "idle" and len(args.values) != 1:
+        p.error("idle takes one value, e.g. `idle twinkle` or `idle cycle`")
     if args.cmd == "set" and not args.values:
         p.error("set needs name=value pairs, e.g. `set brightness=96`")
     try:

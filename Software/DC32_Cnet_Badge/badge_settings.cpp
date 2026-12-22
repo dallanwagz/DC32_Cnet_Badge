@@ -8,7 +8,7 @@ namespace {
 // One limits table for every byte of the SETTINGS characteristic (index = byte offset).
 struct FieldLimit { uint8_t min, max, def; };
 
-// byte 0 is the version, fixed at PROTO_VERSION.
+// byte 0 is the version, fixed at PROTO_VERSION. Bytes 16..19 are v2 (SPEC-IDLE Q1).
 const FieldLimit kLimits[SETTINGS_LEN] = {
   { 1,   1,   1 },  // 0  version
   { 0,   3,   0 },  // 1  mode
@@ -26,9 +26,14 @@ const FieldLimit kLimits[SETTINGS_LEN] = {
   { 5,   120, 20 },   // 13 touchThreshold[4] (VUp)
   { 5,   120, 20 },   // 14 touchThreshold[5] (Mute)
   { 1,   20, 3 },     // 15 touchHysteresis
+  { 0,   8,  8 },     // 16 idleAnim (8 = cycle)
+  { 2,   40, 10 },    // 17 idleSpeedX10
+  { 1,   60, 2 },     // 18 idleCycleMin
+  { 8,   255, 255 },  // 19 idleBrightness
 };
 
 // P4: every field is clamped to its limits, except mode, which becomes 0 when > 3.
+// (idleAnim above 8 clamps to 8, which is its max, so the general rule covers it.)
 uint8_t clampField(int index, uint8_t v) {
   const FieldLimit &l = kLimits[index];
   if (index == 1) {
@@ -61,6 +66,10 @@ Settings defaults() {
     s.touchThreshold[i] = kLimits[9 + i].def;
   }
   s.touchHysteresis = kLimits[15].def;
+  s.idleAnim = kLimits[16].def;
+  s.idleSpeedX10 = kLimits[17].def;
+  s.idleCycleMin = kLimits[18].def;
+  s.idleBrightness = kLimits[19].def;
   return s;
 }
 
@@ -77,16 +86,21 @@ bool equal(const Settings &a, const Settings &b) {
     if (a.touchThreshold[i] != b.touchThreshold[i]) return false;
   }
   if (a.touchHysteresis != b.touchHysteresis) return false;
+  if (a.idleAnim != b.idleAnim) return false;
+  if (a.idleSpeedX10 != b.idleSpeedX10) return false;
+  if (a.idleCycleMin != b.idleCycleMin) return false;
+  if (a.idleBrightness != b.idleBrightness) return false;
   return true;
 }
 
 DecodeResult decodeSettings(const uint8_t *data, size_t len, Settings *out) {
   if (data == NULL) return DECODE_BAD_LENGTH;
-  if (len != (size_t)SETTINGS_LEN) return DECODE_BAD_LENGTH;
-  if (data[0] != PROTO_VERSION) return DECODE_BAD_VERSION;
+  bool v1 = len == (size_t)SETTINGS_LEN_V1;
+  if (!v1 && len != (size_t)SETTINGS_LEN) return DECODE_BAD_LENGTH;
+  if (data[0] != (v1 ? PROTO_VERSION_V1 : PROTO_VERSION)) return DECODE_BAD_VERSION;
   if (out == NULL) return DECODE_OK;
 
-  Settings s;
+  Settings s = defaults();   // a v1 value keeps the idle defaults
   s.mode = clampField(1, data[1]);
   s.brightness = clampField(2, data[2]);
   s.fallPxPerS = clampField(3, data[3]);
@@ -99,6 +113,12 @@ DecodeResult decodeSettings(const uint8_t *data, size_t len, Settings *out) {
     s.touchThreshold[i] = clampField(9 + i, data[9 + i]);
   }
   s.touchHysteresis = clampField(15, data[15]);
+  if (!v1) {
+    s.idleAnim = clampField(16, data[16]);
+    s.idleSpeedX10 = clampField(17, data[17]);
+    s.idleCycleMin = clampField(18, data[18]);
+    s.idleBrightness = clampField(19, data[19]);
+  }
   *out = s;
   return DECODE_OK;
 }
@@ -117,6 +137,10 @@ void encodeSettings(const Settings &s, uint8_t out[SETTINGS_LEN]) {
     out[9 + i] = clampField(9 + i, s.touchThreshold[i]);
   }
   out[15] = clampField(15, s.touchHysteresis);
+  out[16] = clampField(16, s.idleAnim);
+  out[17] = clampField(17, s.idleSpeedX10);
+  out[18] = clampField(18, s.idleCycleMin);
+  out[19] = clampField(19, s.idleBrightness);
 }
 
 void encodePads(const uint16_t raw[NUM_PADS], uint8_t pressedMask, uint8_t out[PADS_LEN]) {
@@ -135,6 +159,8 @@ void encodeStatus(const Status &st, uint8_t out[STATUS_LEN]) {
   out[5] = st.volume > 127 ? 127 : st.volume;
   out[6] = st.pairingSecondsLeft > 60 ? 60 : st.pairingSecondsLeft;
   out[7] = (uint8_t)ledfx::MODE_COUNT;
+  out[8] = (uint8_t)ledfx::IDLE_COUNT;
+  out[9] = st.idleAnim >= (uint8_t)ledfx::IDLE_COUNT ? 0 : st.idleAnim;
 }
 
 ledfx::Config toRendererConfig(const Settings &s) {
@@ -145,6 +171,10 @@ ledfx::Config toRendererConfig(const Settings &s) {
   c.cometPxPerS = s.cometPxPerS;
   c.beatRatioX10 = s.beatRatioX10;
   c.classicColorMs = (uint16_t)((uint32_t)s.classicColor100ms * 100u);
+  c.idleAnim = s.idleAnim;
+  c.idleSpeedX10 = s.idleSpeedX10;
+  c.idleCycleMin = s.idleCycleMin;
+  c.idleBrightness = s.idleBrightness;
   return c;
 }
 

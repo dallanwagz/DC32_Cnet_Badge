@@ -335,7 +335,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
 /// into the streams.
 class FakeBadgeLink implements BadgeLink {
   /// Settings blob currently stored "in the badge", always a valid SETTINGS
-  /// value (16 bytes).
+  /// value (20 bytes).
   Uint8List _blob;
 
   /// When true, [readSettings], [writeSettings] and [sendCommand] throw
@@ -388,6 +388,8 @@ class FakeBadgeLink implements BadgeLink {
               volume: 0,
               pairingSecondsLeft: 0,
               modes: modeCount,
+              idleAnimations: 8,
+              idleAnim: 0,
             );
 
   /// The settings currently stored in the fake badge.

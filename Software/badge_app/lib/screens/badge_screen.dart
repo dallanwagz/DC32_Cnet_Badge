@@ -320,6 +320,14 @@ class _BadgeScreenState extends State<BadgeScreen>
             icon: Icons.volume_up,
             label: 'Volume ${status?.volume ?? 0}',
           ),
+          if (status == null || !status.a2dpConnected || !status.playing)
+            _HeaderChip(
+              icon: Icons.pause_circle_filled,
+              // STATUS[9] is the animation showing now, 0..7, also while cycling (SPEC-IDLE Q2)
+              label: status != null && status.idleAnim < idleAnimationNames.length
+                  ? 'Idle: ${idleAnimationNames[status.idleAnim]}'
+                  : 'Idle',
+            ),
         ],
       ),
     );
@@ -338,6 +346,8 @@ class _BadgeScreenState extends State<BadgeScreen>
     required String valueText,
     required Key sliderKey,
     required void Function(BadgeSettings s, int v) apply,
+    bool enabled = true,
+    void Function(int v)? onChangedEnd,
   }) {
     return _LabelledSlider(
       label: label,
@@ -345,11 +355,18 @@ class _BadgeScreenState extends State<BadgeScreen>
       limits: limits,
       valueText: valueText,
       sliderKey: sliderKey,
-      onChanged: (v) {
-        _updateSettings((s) => apply(s, v));
-        _scheduleWrite();
-      },
-      onEnd: (_) => _writeNow(),
+      onChanged: enabled
+          ? (v) {
+              _updateSettings((s) => apply(s, v));
+              _scheduleWrite();
+            }
+          : null,
+      onEnd: enabled
+          ? (v) {
+              if (onChangedEnd != null) onChangedEnd(v);
+              _writeNow();
+            }
+          : null,
     );
   }
 
@@ -421,6 +438,57 @@ class _BadgeScreenState extends State<BadgeScreen>
               '${(settings.classicColor100ms / 10).toStringAsFixed(1)} s',
           sliderKey: const Key('classic-period-slider'),
           apply: (s, v) => s.classicColor100ms = v,
+        ),
+        const SizedBox(height: 24),
+        const Text(
+          'When no music is playing',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 16),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: <Widget>[
+            for (var i = 0; i < idleAnimationNames.length; i++)
+              _ModeCard(
+                key: Key('idle-mode-card-$i'),
+                name: idleAnimationNames[i],
+                selected: settings.idleAnim == i,
+                onTap: () => _applyAndWrite((s) => s.idleAnim = i),
+              ),
+            _ModeCard(
+              key: const Key('idle-mode-card-cycle'),
+              name: 'Cycle all',
+              selected: settings.idleAnim == idleCycleAll,
+              onTap: () => _applyAndWrite((s) => s.idleAnim = idleCycleAll),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        _settingsSlider(
+          label: SettingsLimits.idleSpeedX10.label,
+          value: settings.idleSpeedX10,
+          limits: SettingsLimits.idleSpeedX10,
+          valueText: '${(settings.idleSpeedX10 / 10).toStringAsFixed(1)}x',
+          sliderKey: const Key('idle-speed-slider'),
+          apply: (s, v) => s.idleSpeedX10 = v,
+        ),
+        _settingsSlider(
+          label: SettingsLimits.idleCycleMin.label,
+          value: settings.idleCycleMin,
+          limits: SettingsLimits.idleCycleMin,
+          valueText: '${settings.idleCycleMin} min',
+          sliderKey: const Key('idle-cycle-min-slider'),
+          apply: (s, v) => s.idleCycleMin = v,
+          enabled: settings.idleAnim == idleCycleAll,
+        ),
+        _settingsSlider(
+          label: SettingsLimits.idleBrightness.label,
+          value: settings.idleBrightness,
+          limits: SettingsLimits.idleBrightness,
+          valueText: '${settings.idleBrightness}',
+          sliderKey: const Key('idle-brightness-slider'),
+          apply: (s, v) => s.idleBrightness = v,
         ),
       ],
     );
@@ -620,8 +688,9 @@ class _LabelledSlider extends StatelessWidget {
   final FieldLimits limits;
   final String valueText;
   final Key sliderKey;
-  final ValueChanged<int> onChanged;
-  final ValueChanged<int> onEnd;
+  /// Null disables the slider (for example minutes per animation unless Cycle all is chosen).
+  final ValueChanged<int>? onChanged;
+  final ValueChanged<int>? onEnd;
 
   @override
   Widget build(BuildContext context) {
@@ -640,8 +709,8 @@ class _LabelledSlider extends StatelessWidget {
             limits.min.toDouble(),
             limits.max.toDouble(),
           ),
-          onChanged: (v) => onChanged(v.round()),
-          onChangeEnd: (v) => onEnd(v.round()),
+          onChanged: onChanged == null ? null : (v) => onChanged!(v.round()),
+          onChangeEnd: onEnd == null ? null : (v) => onEnd!(v.round()),
         ),
       ],
     );

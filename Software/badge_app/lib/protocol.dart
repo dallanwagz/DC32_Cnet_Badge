@@ -32,7 +32,8 @@ const String badgeAdvertisedName = 'FONY BITMAN';
 // ---------------------------------------------------------------------------
 
 /// Protocol version byte.
-const int protoVersion = 1;
+const int protoVersion = 2;
+const int protoVersionV1 = 1;
 
 /// Command: reset settings to defaults (applied and saved).
 const int commandResetSettings = 0x01;
@@ -44,16 +45,32 @@ const int commandForgetAllPhones = 0x02;
 const int modeCount = 4;
 
 /// Size of a SETTINGS value in bytes.
-const int settingsLength = 16;
+const int settingsLength = 20;
+const int settingsLengthV1 = 16;
 
 /// Size of a STATUS value in bytes.
-const int statusLength = 8;
+const int statusLength = 10;
 
 /// Size of a PADS value in bytes.
 const int padsLength = 13;
 
 /// Number of pads, in pad order: Play, Rwd, Fwd, VDn, VUp, Mute.
 const int padCount = 6;
+
+/// Names of idle animations (P-IDLE).
+const List<String> idleAnimationNames = [
+  'Rainbow',
+  'Theater chase',
+  'Color wipe',
+  'Scanner',
+  'Twinkle',
+  'Fire',
+  'Breathe',
+  'Comets',
+];
+
+/// Value for "Cycle all" idle animation.
+const int idleCycleAll = 8;
 
 // ---------------------------------------------------------------------------
 // P4: limits table
@@ -100,6 +117,14 @@ class SettingsLimits {
       FieldLimits(5, 120, 20, 'Touch threshold');
   static const FieldLimits touchHysteresis =
       FieldLimits(1, 20, 3, 'Touch hysteresis');
+  static const FieldLimits idleAnim =
+      FieldLimits(0, 8, 8, 'Idle animation');
+  static const FieldLimits idleSpeedX10 =
+      FieldLimits(2, 40, 10, 'Idle speed');
+  static const FieldLimits idleCycleMin =
+      FieldLimits(1, 60, 2, 'Minutes per animation');
+  static const FieldLimits idleBrightness =
+      FieldLimits(8, 255, 255, 'Idle brightness');
 
   /// Every settings field, keyed by the P4 field name.
   static const Map<String, FieldLimits> all = <String, FieldLimits>{
@@ -113,6 +138,10 @@ class SettingsLimits {
     'volStep': volStep,
     'touchThreshold': touchThreshold,
     'touchHysteresis': touchHysteresis,
+    'idleAnim': idleAnim,
+    'idleSpeedX10': idleSpeedX10,
+    'idleCycleMin': idleCycleMin,
+    'idleBrightness': idleBrightness,
   };
 }
 
@@ -125,10 +154,10 @@ enum DecodeStatus {
   /// The bytes were valid.
   ok,
 
-  /// The byte count was not 16.
+  /// The byte count was not 16 or 20.
   badLength,
 
-  /// Byte 0 was not [protoVersion].
+  /// Byte 0 was not [protoVersion] or [protoVersionV1].
   badVersion,
 }
 
@@ -148,7 +177,7 @@ class DecodeResult {
   bool get isOk => status == DecodeStatus.ok;
 }
 
-/// The 16-byte SETTINGS value of the badge (P4).
+/// The 20-byte SETTINGS value of the badge (P4).
 class BadgeSettings {
   int mode;
   int brightness;
@@ -162,6 +191,10 @@ class BadgeSettings {
   /// Six thresholds, in pad order: Play, Rwd, Fwd, VDn, VUp, Mute.
   List<int> touchThreshold;
   int touchHysteresis;
+  int idleAnim;
+  int idleSpeedX10;
+  int idleCycleMin;
+  int idleBrightness;
 
   BadgeSettings({
     this.mode = 0,
@@ -174,6 +207,10 @@ class BadgeSettings {
     this.volStep = 10,
     List<int>? touchThreshold,
     this.touchHysteresis = 3,
+    this.idleAnim = 8,
+    this.idleSpeedX10 = 10,
+    this.idleCycleMin = 2,
+    this.idleBrightness = 255,
   }) : touchThreshold =
             touchThreshold ?? List<int>.filled(padCount, 20, growable: false);
 
@@ -193,9 +230,13 @@ class BadgeSettings {
         volStep: volStep,
         touchThreshold: List<int>.from(touchThreshold, growable: false),
         touchHysteresis: touchHysteresis,
+        idleAnim: idleAnim,
+        idleSpeedX10: idleSpeedX10,
+        idleCycleMin: idleCycleMin,
+        idleBrightness: idleBrightness,
       );
 
-  /// Encodes to 16 bytes with little-endian multi-byte integers (P2).
+  /// Encodes to 20 bytes with little-endian multi-byte integers (P2).
   /// Every field is clamped to its limits first; mode out of range -> 0.
   Uint8List encode() {
     final out = Uint8List(settingsLength);
@@ -215,18 +256,28 @@ class BadgeSettings {
       out[9 + i] = _clamp(value, SettingsLimits.touchThreshold);
     }
     out[15] = _clamp(touchHysteresis, SettingsLimits.touchHysteresis);
+    out[16] = _clampIdleAnim(idleAnim);
+    out[17] = _clamp(idleSpeedX10, SettingsLimits.idleSpeedX10);
+    out[18] = _clamp(idleCycleMin, SettingsLimits.idleCycleMin);
+    out[19] = _clamp(idleBrightness, SettingsLimits.idleBrightness);
     return out;
   }
 
-  /// Decodes 16 bytes per P4: length != 16 -> badLength, byte 0 != 1 ->
-  /// badVersion, otherwise every field is clamped to its limits, except mode
-  /// which becomes 0 when > 3.
+  /// Decodes 16 or 20 bytes per P4: length != 16/20 -> badLength,
+  /// byte 0 != protoVersion/protoVersionV1 -> badVersion, otherwise
+  /// every field is clamped to its limits, except mode which becomes 0 when > 3.
   static DecodeResult decode(List<int> bytes) {
-    if (bytes.length != settingsLength) {
+    if (bytes.length != settingsLength && bytes.length != settingsLengthV1) {
       return const DecodeResult.badLength();
     }
-    if (bytes[0] != protoVersion) {
-      return const DecodeResult.badVersion();
+    if (bytes.length == settingsLength) {
+      if (bytes[0] != protoVersion) {
+        return const DecodeResult.badVersion();
+      }
+    } else {
+      if (bytes[0] != protoVersionV1) {
+        return const DecodeResult.badVersion();
+      }
     }
     final thresholds = <int>[
       for (var i = 0; i < padCount; i++)
@@ -244,6 +295,18 @@ class BadgeSettings {
       volStep: _clamp(bytes[8] & 0xFF, SettingsLimits.volStep),
       touchThreshold: thresholds,
       touchHysteresis: _clamp(bytes[15] & 0xFF, SettingsLimits.touchHysteresis),
+      idleAnim: bytes.length == settingsLength
+          ? _clampIdleAnim(bytes[16] & 0xFF)
+          : SettingsLimits.idleAnim.defaultValue,
+      idleSpeedX10: bytes.length == settingsLength
+          ? _clamp(bytes[17] & 0xFF, SettingsLimits.idleSpeedX10)
+          : SettingsLimits.idleSpeedX10.defaultValue,
+      idleCycleMin: bytes.length == settingsLength
+          ? _clamp(bytes[18] & 0xFF, SettingsLimits.idleCycleMin)
+          : SettingsLimits.idleCycleMin.defaultValue,
+      idleBrightness: bytes.length == settingsLength
+          ? _clamp(bytes[19] & 0xFF, SettingsLimits.idleBrightness)
+          : SettingsLimits.idleBrightness.defaultValue,
     );
     return DecodeResult.ok(settings);
   }
@@ -258,13 +321,19 @@ class BadgeSettings {
     if (value < 0 || value > SettingsLimits.mode.max) return 0;
     return value;
   }
+
+  static int _clampIdleAnim(int value) {
+    if (value < 0) return 0;
+    if (value > SettingsLimits.idleAnim.max) return SettingsLimits.idleAnim.max;
+    return value;
+  }
 }
 
 // ---------------------------------------------------------------------------
 // P3: BadgeStatus
 // ---------------------------------------------------------------------------
 
-/// The 8-byte STATUS value of the badge (P3).
+/// The 10-byte STATUS value of the badge (P3).
 class BadgeStatus {
   final int protoVersionValue;
   final int mode;
@@ -279,6 +348,12 @@ class BadgeStatus {
   /// Number of LED modes the firmware supports.
   final int modes;
 
+  /// Number of idle animations the firmware supports (P-IDLE).
+  final int idleAnimations;
+
+  /// Current idle animation (P-IDLE).
+  final int idleAnim;
+
   const BadgeStatus({
     required this.protoVersionValue,
     required this.mode,
@@ -288,9 +363,11 @@ class BadgeStatus {
     required this.volume,
     required this.pairingSecondsLeft,
     required this.modes,
+    required this.idleAnimations,
+    required this.idleAnim,
   });
 
-  /// Decodes 8 bytes, or returns null for any other length.
+  /// Decodes 10 bytes, or returns null for any other length.
   static BadgeStatus? decode(List<int> bytes) {
     if (bytes.length != statusLength) return null;
     return BadgeStatus(
@@ -302,13 +379,16 @@ class BadgeStatus {
       volume: bytes[5] & 0xFF,
       pairingSecondsLeft: bytes[6] & 0xFF,
       modes: bytes[7] & 0xFF,
+      idleAnimations: bytes[8] & 0xFF,
+      idleAnim: bytes[9] & 0xFF,
     );
   }
 
   @override
   String toString() => 'BadgeStatus(mode: $mode, a2dp: $a2dpConnected, '
       'playing: $playing, muted: $muted, volume: $volume, '
-      'pairing: $pairingSecondsLeft, modes: $modes)';
+      'pairing: $pairingSecondsLeft, modes: $modes, '
+      'idleAnimations: $idleAnimations, idleAnim: $idleAnim)';
 }
 
 // ---------------------------------------------------------------------------

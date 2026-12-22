@@ -138,16 +138,16 @@ static void testPrecedence() {
   Renderer r(1u);
   Inputs in = baseInputs();
   Rgb out[NUM_LEDS];
-  // !connected beats everything
+  // SPEC-IDLE D5: disconnected no longer hides overlays; mute is ignored while disconnected
   in.connected = false;
   in.muted = true;
   r.notify(EVENT_MODE, 0);
   in.nowMs = 20;
   r.render(in, out);
-  bool foundHead = false;
-  for (int i = 0; i < NUM_LEDS; ++i)
-    if (out[i].r == 0 && out[i].g == 0 && out[i].b == 120) foundHead = true;
-  CHECK(foundHead, "disconnected shows scanner even with overlay and mute");
+  CHECK(out[0].r == 120 && out[0].g == 0 && out[0].b == 120, "disconnected shows the overlay");
+  in.nowMs = 1300;
+  r.render(in, out);
+  CHECK(out[0].r + out[0].g + out[0].b == 255, "then IDLE (rainbow), not MUTED, while disconnected");
 
   // overlay beats muted
   Renderer r2(1u);
@@ -167,51 +167,17 @@ static void testPrecedence() {
   r3.render(in3, out);
   CHECK(out[0].r == 40 && isOff(out[1]), "muted shown even when not playing");
 
-  // !playing -> breathe
+  // !playing -> IDLE (SPEC-IDLE D5; default cycle starts with RAINBOW at idle time 0)
   Renderer r4(1u);
   Inputs in4 = baseInputs();
   in4.playing = false;
   in4.nowMs = 0;
   r4.render(in4, out);
-  CHECK(out[0].g == out[0].b && out[0].r == 0, "not playing shows breathe");
+  Rgb w0 = wheel(0);
+  CHECK(out[0].r == w0.r && out[0].g == w0.g && out[0].b == w0.b, "not playing shows the idle rainbow");
 }
 
-static void testScanner() {
-  gTest = "R9";
-  Renderer r(1u);
-  Inputs in = baseInputs();
-  in.connected = false;
-  Rgb out[NUM_LEDS];
-  r.render(in, out);  // dt = 0, phase 0 -> head 0
-  CHECK(out[0].r == 0 && out[0].g == 0 && out[0].b == 120, "head at pixel 0");
-  CHECK(out[1].b == 20 && out[2].b == 0, "tail at pixel 1");
-  // advance to phase 500 -> x = 0.5 -> pos 3.5 -> head 4
-  int frames = 25;  // 25 * 20 ms = 500 ms
-  runFrames(r, in, frames, out, 20);
-  CHECK(out[4].b == 120, "head at pixel 4 at 500 ms");
-  CHECK(out[3].b == 20 && out[5].b == 20 && out[6].b == 0, "tails around head 4");
-  // at phase 1000 -> x = 1 -> pos 7 -> head 7
-  runFrames(r, in, 25, out, 520);
-  CHECK(out[7].b == 120 && out[6].b == 20, "head at top at 1000 ms");
-  // wrap: phase mod 2000
-  runFrames(r, in, 50, out, 1020);  // 1000 more ms -> phase 0
-  CHECK(out[0].b == 120, "phase wraps after SCAN_PERIOD_MS");
-}
-
-static void testBreathe() {
-  gTest = "R10";
-  Renderer r(1u);
-  Inputs in = baseInputs();
-  in.playing = false;
-  Rgb out[NUM_LEDS];
-  r.render(in, out);
-  CHECK(out[0].g == 0 && out[0].b == 0 && out[0].r == 0, "breathe starts dark");
-  runFrames(r, in, 100, out, 20);  // 2000 ms -> tri = 1
-  CHECK(out[0].g == 60 && out[0].b == 60 && out[0].r == 0, "peak of breathe is 60");
-  CHECK(out[7].g == 60 && out[7].b == 60, "all pixels equal");
-  runFrames(r, in, 100, out, 2020);  // 4000 ms -> back to 0
-  CHECK(out[0].g == 0 && out[0].b == 0, "phase wraps to 0 after period");
-}
+// R9 SCANNER and R10 BREATHE are retired by SPEC-IDLE (E11); see acceptance_idle_test.cpp.
 
 static void testOverlayTiming() {
   gTest = "R11";
@@ -320,11 +286,13 @@ static void testDtRules() {
   in.nowMs = 7777;
   Rgb out[NUM_LEDS];
   r.render(in, out);
-  CHECK(out[0].b == 120, "first render dt = 0 (scanner phase 0)");
-  // a 5000 ms gap clamps dt to 1000 ms: phase 0 + 1000 = 1000 -> head 7
+  Rgb a = wheel(0);
+  CHECK(out[0].r == a.r && out[0].g == a.g && out[0].b == a.b, "first render dt = 0 (idle time 0)");
+  // a 5000 ms gap clamps dt to 1000 ms: idle rainbow pixel 7 = wheel((1000 / 16 + 224) & 255)
   in.nowMs = 7777 + 5000;
   r.render(in, out);
-  CHECK(out[7].b == 120, "dt clamped to 1000 ms");
+  Rgb b = wheel((uint8_t)((1000 / 16 + 7 * 32) & 255));
+  CHECK(out[7].r == b.r && out[7].g == b.g && out[7].b == b.b, "dt clamped to 1000 ms");
 
   // level falls at 25 px/s = 6400 per second, so 1000 ms -> 6400 units
   Renderer g(1u);
@@ -472,29 +440,7 @@ static void testAmendA2() {
   CHECK(isOff(out[0]) && isOff(out[2]) && isOff(out[7]), "no other held peak pixel");
 }
 
-static void testAmendA9() {
-  gTest = "A9";
-  Renderer r(1u);
-  Inputs in = baseInputs();
-  in.playing = false;
-  in.nowMs = 0;
-  Rgb out[NUM_LEDS];
-  r.render(in, out);
-  CHECK(out[0].g == 0 && out[0].b == 0, "phase 0 -> k = 0");
-  uint32_t t = 0;
-  bool ok = true;
-  for (int i = 1; i <= 200; ++i) {
-    t += 20;
-    in.nowMs = t;
-    r.render(in, out);
-    int phase = (int)(((uint32_t)(i * 20)) % BREATHE_PERIOD_MS);
-    int d = phase <= 2000 ? phase : 4000 - phase;
-    int k = (d * 60 + 1000) / 2000;
-    if (out[0].g != (uint8_t)k || out[0].b != (uint8_t)k) ok = false;
-    if (out[7].g != out[0].g || out[7].b != out[0].b) ok = false;
-  }
-  CHECK(ok, "breathe follows the integer formula on every frame");
-}
+// A9 (integer BREATHE) is retired with R10 by SPEC-IDLE (E11).
 
 static void testAmendA11() {
   gTest = "A11";
@@ -544,8 +490,6 @@ int main() {
   testDeterminism();
   testTimeShift();
   testPrecedence();
-  testScanner();
-  testBreathe();
   testOverlayTiming();
   testOverlayContent();
   testModeChanges();
@@ -554,7 +498,6 @@ int main() {
   testPeakHold();
   testR1AndPlaceholders();
   testAmendA2();
-  testAmendA9();
   testAmendA11();
   testAmendA12();
   printf("%d passed, %d failed\n", gPassed, gFailed);

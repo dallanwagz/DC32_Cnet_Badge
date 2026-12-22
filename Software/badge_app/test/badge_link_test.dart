@@ -11,6 +11,8 @@ const BadgeStatus _sampleStatus = BadgeStatus(
   volume: 127,
   pairingSecondsLeft: 60,
   modes: modeCount,
+  idleAnimations: 8,
+  idleAnim: 0,
 );
 
 void main() {
@@ -181,6 +183,8 @@ void main() {
         volume: 40,
         pairingSecondsLeft: 0,
         modes: modeCount,
+  idleAnimations: 8,
+  idleAnim: 0,
       );
       link.pushStatus(second);
       await Future<void>.delayed(Duration.zero);

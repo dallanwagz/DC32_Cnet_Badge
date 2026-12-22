@@ -13,7 +13,11 @@ String toHex(List<int> bytes) =>
 
 const String v1Hex = '01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03';
 const String v2InHex = '01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF';
-const String v2OutHex = '01 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14';
+// SPEC-IDLE Q4 supersedes the P7 encodings: v1 values still decode, and everything encodes as 20-byte v2.
+const String v2OutHex = '02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF';
+const String w1Hex = '02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF';
+const String w3InHex = '02 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00';
+const String w3OutHex = '02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08';
 
 void main() {
   group('UUIDs and constants', () {
@@ -27,15 +31,49 @@ void main() {
     });
 
     test('version and command bytes', () {
-      expect(protoVersion, 1);
+      expect(protoVersion, 2);
+      expect(protoVersionV1, 1);
+      expect(settingsLength, 20);
+      expect(settingsLengthV1, 16);
+      expect(statusLength, 10);
       expect(commandResetSettings, 0x01);
       expect(commandForgetAllPhones, 0x02);
     });
   });
 
+  group('SPEC-IDLE Q4 vectors', () {
+    test('W2 a 16-byte v1 value decodes to defaults; W1 decodes to defaults', () {
+      for (final h in [v1Hex, w1Hex]) {
+        final r = BadgeSettings.decode(hex(h));
+        expect(r.status, DecodeStatus.ok);
+        expect(toHex(r.settings!.encode()), w1Hex);
+      }
+    });
+
+    test('W3 clamps the idle fields', () {
+      final r = BadgeSettings.decode(hex(w3InHex));
+      expect(r.status, DecodeStatus.ok);
+      expect(r.settings!.idleAnim, 8);
+      expect(r.settings!.idleSpeedX10, 2);
+      expect(r.settings!.idleCycleMin, 1);
+      expect(r.settings!.idleBrightness, 8);
+      expect(toHex(r.settings!.encode()), w3OutHex);
+    });
+
+    test('W4 lengths and versions', () {
+      final w1 = hex(w1Hex);
+      expect(BadgeSettings.decode(w1.sublist(0, 19)).status, DecodeStatus.badLength);
+      expect(BadgeSettings.decode([...w1, 0]).status, DecodeStatus.badLength);
+      final v1Twenty = [...w1]..[0] = 0x01;
+      expect(BadgeSettings.decode(v1Twenty).status, DecodeStatus.badVersion);
+      final v2Sixteen = hex(v1Hex)..[0] = 0x02;
+      expect(BadgeSettings.decode(v2Sixteen).status, DecodeStatus.badVersion);
+    });
+  });
+
   group('P7 vectors', () {
-    test('V1 encode(defaults)', () {
-      expect(toHex(BadgeSettings.defaults().encode()), v1Hex);
+    test('W1 encode(defaults) (SPEC-IDLE Q4, replaces V1)', () {
+      expect(toHex(BadgeSettings.defaults().encode()), w1Hex);
     });
 
     test('V2 decode clamps, and re-encode matches', () {
@@ -61,7 +99,7 @@ void main() {
       final seventeen = [...hex(v1Hex), 0x00];
       expect(BadgeSettings.decode(seventeen).status, DecodeStatus.badLength);
       final badVersion = hex(v1Hex);
-      badVersion[0] = 0x02;
+      badVersion[0] = 0x02; // 16 bytes with version 2 (SPEC-IDLE W4)
       expect(BadgeSettings.decode(badVersion).status, DecodeStatus.badVersion);
       expect(BadgeSettings.decode(<int>[]).status, DecodeStatus.badLength);
       expect(BadgeSettings.decode(fifteen).settings, isNull);
@@ -77,11 +115,14 @@ void main() {
       expect(pads.pressed, [true, false, false, false, false, true]);
     });
 
-    test('V5 encodeStatus (decode of the given bytes)', () {
-      const v5Hex = '01 02 01 00 01 7F 3C 04';
-      final status = BadgeStatus.decode(hex(v5Hex));
+    test('W5 status (SPEC-IDLE Q4, replaces V5)', () {
+      expect(BadgeStatus.decode(hex('01 02 01 00 01 7F 3C 04')), isNull); // 8 bytes is v1
+      const w5Hex = '02 02 01 00 01 7F 3C 04 08 05';
+      final status = BadgeStatus.decode(hex(w5Hex));
       expect(status, isNotNull);
-      expect(status!.protoVersionValue, 1);
+      expect(status!.protoVersionValue, 2);
+      expect(status.idleAnimations, 8);
+      expect(status.idleAnim, 5);
       expect(status.mode, 2);
       expect(status.a2dpConnected, isTrue);
       expect(status.playing, isFalse);
@@ -94,7 +135,7 @@ void main() {
     test('V6 decode(V1) = defaults, and round trip of many settings', () {
       final result = BadgeSettings.decode(hex(v1Hex));
       expect(result.status, DecodeStatus.ok);
-      expect(toHex(result.settings!.encode()), v1Hex);
+      expect(toHex(result.settings!.encode()), w1Hex); // v1 input -> idle defaults
 
       // Pseudo-random in-limit settings round trip exactly.
       var seed = 12345;
@@ -115,9 +156,13 @@ void main() {
           volStep: next(1, 32),
           touchThreshold: [for (var i = 0; i < 6; i++) next(5, 120)],
           touchHysteresis: next(1, 20),
+          idleAnim: next(0, 8),
+          idleSpeedX10: next(2, 40),
+          idleCycleMin: next(1, 60),
+          idleBrightness: next(8, 255),
         );
         final encoded = s.encode();
-        expect(encoded.length, 16);
+        expect(encoded.length, 20);
         final decoded = BadgeSettings.decode(encoded);
         expect(decoded.status, DecodeStatus.ok);
         final d = decoded.settings!;
@@ -229,7 +274,7 @@ void main() {
         ..touchThreshold = [0, 4, 5, 121, 1000, 120]
         ..touchHysteresis = 0;
       final b = s.encode();
-      expect(b[0], 1);
+      expect(b[0], 2); // SPEC-IDLE: always version 2
       expect(b[1], 0);
       expect(b[2], 8);
       expect(b[3], 100);
@@ -287,7 +332,7 @@ void main() {
     });
 
     test('every field has a label and is listed in all', () {
-      expect(SettingsLimits.all.length, 10);
+      expect(SettingsLimits.all.length, 14); // + 4 idle fields (SPEC-IDLE Q1)
       for (final entry in SettingsLimits.all.entries) {
         expect(entry.value.label, isNotEmpty, reason: entry.key);
         expect(entry.value.min, lessThanOrEqualTo(entry.value.max));
@@ -303,7 +348,9 @@ void main() {
       expect(BadgeStatus.decode(<int>[]), isNull);
       expect(BadgeStatus.decode(List<int>.filled(7, 0)), isNull);
       expect(BadgeStatus.decode(List<int>.filled(9, 0)), isNull);
-      expect(BadgeStatus.decode(List<int>.filled(8, 0)), isNotNull);
+      expect(BadgeStatus.decode(List<int>.filled(8, 0)), isNull); // v1 length (SPEC-IDLE Q2)
+      expect(BadgeStatus.decode(List<int>.filled(11, 0)), isNull);
+      expect(BadgeStatus.decode(List<int>.filled(10, 0)), isNotNull);
     });
 
     test('PadReadings.decode rejects wrong lengths', () {

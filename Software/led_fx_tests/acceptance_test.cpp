@@ -314,7 +314,8 @@ void test_r5_first_render_dt_zero() {
   r2.render(makeInputs(50000u, 0u, 0u, false, false, false, 0u), o2);
 
   CHECK(frameEq(o1, o2));
-  CHECK(rgbEq(o1[0], makeRgb(0u, 0u, 120u)));
+  // SPEC-IDLE D5/D8: disconnected shows IDLE; the default cycle starts with RAINBOW, idle time 0
+  CHECK(rgbEq(o1[0], ledfx::wheel(0)));
 }
 
 // R5: "dt for a render call is in.nowMs - previous render's in.nowMs (uint32 subtraction), clamped to at most 1000 ms."
@@ -330,9 +331,10 @@ void test_r5_dt_clamped_to_1000() {
   r1.render(makeInputs(1000u, 0u, 0u, false, false, false, 0u), o1);
   r2.render(makeInputs(5000u, 0u, 0u, false, false, false, 0u), o2);
   CHECK(frameEq(o1, o2));
-  CHECK(rgbEq(o1[7], makeRgb(0u, 0u, 120u)));
+  // SPEC-IDLE: idle time 1000 (both clamped), RAINBOW pixel 7 = wheel((1000 / 16 + 7 * 32) & 255)
+  CHECK(rgbEq(o1[7], ledfx::wheel((uint8_t)((1000 / 16 + 7 * 32) & 255))));
 
-  // Also verify BREATHE phase clamps dt to 1000 ms
+  // Also verify the clamp holds across a connect (both show the same link flash)
   r1.render(makeInputs(2000u, 0u, 0u, true, false, false, 0u), o1);
   r2.render(makeInputs(9000u, 0u, 0u, true, false, false, 0u), o2);
   CHECK(frameEq(o1, o2));
@@ -340,16 +342,18 @@ void test_r5_dt_clamped_to_1000() {
 
 // R5: "All animation state advances by dt on EVERY render call, whatever is displayed (R8), so hidden state never jumps when the display switches between states."
 void test_r5_hidden_state_advances() {
-  // 1) BREATHE phase advances while in SCANNER (connected=false)
+  // 1) The idle animation advances while hidden behind PAIRING (SPEC-IDLE E2; was BREATHE behind SCANNER)
   ledfx::Renderer r1(5u);
   ledfx::Renderer r2(5u);
   ledfx::Rgb o1[ledfx::NUM_LEDS];
   ledfx::Rgb o2[ledfx::NUM_LEDS];
 
+  r1.setPairing(true);
   for (uint32_t t = 0u; t < 1000u; t += 20u) {
-    r1.render(makeInputs(t, 0u, 0u, false, false, false, 0u), o1);
+    r1.render(makeInputs(t, 0u, 0u, true, false, false, 0u), o1);
     r2.render(makeInputs(t, 0u, 0u, true, false, false, 0u), o2);
   }
+  r1.setPairing(false);
   r1.render(makeInputs(1000u, 0u, 0u, true, false, false, 0u), o1);
   r2.render(makeInputs(1000u, 0u, 0u, true, false, false, 0u), o2);
   CHECK(frameEq(o1, o2));
@@ -443,7 +447,7 @@ void test_r7_wheel_intermediates_and_sum() {
 // R8
 // ============================================================================
 
-// R8: "1. !in.connected -> SCANNER (R9). Audio, mute, mode and overlays are ignored."
+// R8, replaced by SPEC-IDLE D5: while disconnected, overlays now show; mute and audio are ignored; then IDLE.
 void test_r8_precedence_disconnected() {
   ledfx::Renderer r(1u);
   r.setMode(ledfx::MODE_GRADIENT);
@@ -451,10 +455,14 @@ void test_r8_precedence_disconnected() {
   ledfx::Rgb out[ledfx::NUM_LEDS];
 
   r.render(makeInputs(0u, 32767u, 32767u, false, false, true, 127u), out);
-  CHECK(rgbEq(out[0], makeRgb(0u, 0u, 120u)));
-  CHECK(rgbEq(out[1], makeRgb(0u, 0u, 20u)));
-  for (int i = 2; i < ledfx::NUM_LEDS; ++i) {
+  CHECK(rgbEq(out[0], makeRgb(120u, 0u, 120u)));   // EVENT_MODE overlay, mode 0 -> one pixel
+  for (int i = 1; i < ledfx::NUM_LEDS; ++i) {
     CHECK(rgbEq(out[i], makeRgb(0u, 0u, 0u)));
+  }
+  // Overlay expired: IDLE (muted ignored while disconnected); idle time 1000 (clamped)
+  r.render(makeInputs(1300u, 32767u, 32767u, false, false, true, 127u), out);
+  for (int i = 0; i < ledfx::NUM_LEDS; ++i) {
+    CHECK(rgbEq(out[i], ledfx::wheel((uint8_t)((1000 / 16 + i * 32) & 255))));
   }
 }
 
@@ -487,7 +495,7 @@ void test_r8_precedence_muted() {
   }
 }
 
-// R8: "4. !in.playing -> BREATHE (R10)."
+// R8 step 4, replaced by SPEC-IDLE D5: !in.playing -> IDLE (default: the cycle, starting with RAINBOW).
 void test_r8_precedence_not_playing() {
   ledfx::Renderer r(1u);
   r.setMode(ledfx::MODE_GRADIENT);
@@ -496,11 +504,8 @@ void test_r8_precedence_not_playing() {
   r.render(makeInputs(0u, 32767u, 32767u, true, false, false, 127u), out);
   r.render(makeInputs(1000u, 32767u, 32767u, true, false, false, 127u), out);
   for (int i = 0; i < ledfx::NUM_LEDS; ++i) {
-    CHECK(out[i].r == 0u);
-    CHECK(out[i].g == out[i].b);
-    CHECK(rgbEq(out[i], out[0]));
+    CHECK(rgbEq(out[i], ledfx::wheel((uint8_t)((1000 / 16 + i * 32) & 255))));
   }
-  CHECK(out[0].g > 0u);
 }
 
 // R8: "5. Otherwise the current mode's effect (R12..R16)."
@@ -515,126 +520,9 @@ void test_r8_precedence_active_mode() {
 }
 
 // ============================================================================
-// R9
+// R9, R10: retired by SPEC-IDLE (E11). SCANNER and BREATHE are no longer shown; the idle animations that
+// replace them are tested in acceptance_idle_test.cpp.
 // ============================================================================
-
-// R9: "pos = x < 1 ? x * 7 : (2 - x) * 7; head = (int)(pos + 0.5). Pixel head = (0, 0, 120)..."
-void test_r9_scanner_motion_and_period() {
-  ledfx::Renderer r(1u);
-  ledfx::Rgb out[ledfx::NUM_LEDS];
-  ledfx::Rgb t0[ledfx::NUM_LEDS];
-  ledfx::Rgb t500[ledfx::NUM_LEDS];
-
-  bool visited0 = false;
-  bool visited7 = false;
-  for (uint32_t t = 0u; t <= ledfx::SCAN_PERIOD_MS; t += 20u) {
-    r.render(makeInputs(t, 0u, 0u, false, false, false, 0u), out);
-    if (t == 0u) memcpy(t0, out, sizeof(out));
-    if (t == 500u) memcpy(t500, out, sizeof(out));
-
-    int head = -1;
-    for (int i = 0; i < ledfx::NUM_LEDS; ++i) {
-      if (out[i].b == 120u) head = i;
-    }
-    CHECK(head >= 0 && head < ledfx::NUM_LEDS);
-    if (t < ledfx::SCAN_PERIOD_MS) {
-      if (head == 0) visited0 = true;
-      if (head == 7) visited7 = true;
-    }
-    if (t == ledfx::SCAN_PERIOD_MS) {
-      CHECK(frameEq(out, t0));
-    }
-  }
-  CHECK(visited0);
-  CHECK(visited7);
-
-  for (uint32_t t = ledfx::SCAN_PERIOD_MS + 20u; t <= 2500u; t += 20u) {
-    r.render(makeInputs(t, 0u, 0u, false, false, false, 0u), out);
-  }
-  CHECK(frameEq(out, t500));
-}
-
-// R9: "Pixel head = (0, 0, 120); pixels at head - 1 and head + 1 (if in range) = (0, 0, 20); all others (0, 0, 0)."
-void test_r9_scanner_blue_only_and_halo() {
-  ledfx::Renderer r(1u);
-  ledfx::Rgb out[ledfx::NUM_LEDS];
-
-  for (uint32_t t = 0u; t < ledfx::SCAN_PERIOD_MS; t += 20u) {
-    r.render(makeInputs(t, 32767u, 32767u, false, true, true, 127u), out);
-    int headCount = 0;
-    int head = -1;
-    for (int i = 0; i < ledfx::NUM_LEDS; ++i) {
-      CHECK(out[i].r == 0u);
-      CHECK(out[i].g == 0u);
-      if (out[i].b == 120u) {
-        ++headCount;
-        head = i;
-      }
-    }
-    CHECK(headCount == 1);
-    for (int i = 0; i < ledfx::NUM_LEDS; ++i) {
-      if (i == head) {
-        CHECK(out[i].b == 120u);
-      } else if (i == head - 1 || i == head + 1) {
-        CHECK(out[i].b == 20u);
-      } else {
-        CHECK(out[i].b == 0u);
-      }
-    }
-  }
-}
-
-// ============================================================================
-// R10
-// ============================================================================
-
-// R10: "tri = 1 - |2 * phase / BREATHE_PERIOD_MS - 1|; k = (int)(60 * tri + 0.5); every pixel = (0, k, k)."
-void test_r10_breathe_equal_cyan_and_range() {
-  ledfx::Renderer r(1u);
-  ledfx::Rgb out[ledfx::NUM_LEDS];
-
-  int minK = 255;
-  int maxK = -1;
-  for (uint32_t t = 0u; t < ledfx::BREATHE_PERIOD_MS; t += 20u) {
-    r.render(makeInputs(t, 32767u, 32767u, true, false, false, 127u), out);
-    for (int i = 0; i < ledfx::NUM_LEDS; ++i) {
-      CHECK(out[i].r == 0u);
-      CHECK(out[i].g == out[i].b);
-      CHECK(rgbEq(out[i], out[0]));
-    }
-    int k = (int)out[0].g;
-    if (k < minK) minK = k;
-    if (k > maxK) maxK = k;
-  }
-  CHECK(maxK >= 58);
-  CHECK(minK <= 2);
-}
-
-// R10: "a phase accumulator advances by dt modulo BREATHE_PERIOD_MS (starts at 0)."
-void test_r10_breathe_period_and_monotonicity() {
-  ledfx::Renderer r(1u);
-  ledfx::Rgb out[ledfx::NUM_LEDS];
-  ledfx::Rgb t0[ledfx::NUM_LEDS];
-
-  int prevK = 0;
-  for (uint32_t t = 0u; t <= ledfx::BREATHE_PERIOD_MS; t += 20u) {
-    r.render(makeInputs(t, 0u, 0u, true, false, false, 0u), out);
-    if (t == 0u) memcpy(t0, out, sizeof(out));
-    int k = (int)out[0].g;
-    if (t > 0u && t <= ledfx::BREATHE_PERIOD_MS / 2u) {
-      CHECK(k >= prevK);
-    } else if (t > ledfx::BREATHE_PERIOD_MS / 2u) {
-      CHECK(k <= prevK);
-    }
-    if (t == ledfx::BREATHE_PERIOD_MS / 2u) {
-      CHECK(k == 60);
-    }
-    if (t == ledfx::BREATHE_PERIOD_MS) {
-      CHECK(frameEq(out, t0));
-    }
-    prevK = k;
-  }
-}
 
 // ============================================================================
 // R11
@@ -1249,10 +1137,6 @@ int main() {
   RUN_TEST(test_r8_precedence_muted);
   RUN_TEST(test_r8_precedence_not_playing);
   RUN_TEST(test_r8_precedence_active_mode);
-  RUN_TEST(test_r9_scanner_motion_and_period);
-  RUN_TEST(test_r9_scanner_blue_only_and_halo);
-  RUN_TEST(test_r10_breathe_equal_cyan_and_range);
-  RUN_TEST(test_r10_breathe_period_and_monotonicity);
   RUN_TEST(test_r11_no_overlay_before_first_event);
   RUN_TEST(test_r11_volume_127_and_0);
   RUN_TEST(test_r11_volume_partial_and_live_update);
