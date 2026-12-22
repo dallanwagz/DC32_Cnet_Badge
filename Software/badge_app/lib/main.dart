@@ -4,6 +4,10 @@ import 'badge_link.dart';
 import 'screens/scan_screen.dart';
 
 void main() {
+  // FlutterReactiveBle talks to the platform as soon as it is created, which
+  // needs the binding: without this, main() throws before the first frame and
+  // the app stays blank (and never asks for Bluetooth).
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(FonyBitmanApp(link: ReactiveBleBadgeLink()));
 }
 
