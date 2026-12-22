@@ -18,6 +18,8 @@ inline Rgb scaleRgb(Rgb c, int f) {
   return o;
 }
 
+inline int32_t maxInt(int32_t a, int32_t b) { return a > b ? a : b; }
+
 // C1: zero is treated as 1 in these four fields, so nothing stalls or
 // divides by zero.
 inline int32_t effFall(const Config &c) {
@@ -116,6 +118,10 @@ Rgb wheel(uint8_t pos) {
   return c;
 }
 
+bool modeUsesBands(int mode) {
+  return mode == MODE_SPECTRUM || mode == MODE_PULSE || mode == MODE_MIRROR;
+}
+
 Renderer::Renderer(uint32_t seed)
     : mode_(MODE_GRADIENT),
       cfg_(defaultConfig()),
@@ -146,7 +152,11 @@ Renderer::Renderer(uint32_t seed)
       hueBase_(0.0f),
       beatAvg_(0.0f),
       hasBeat_(false),
-      sinceBeatMs_(0) {
+      sinceBeatMs_(0),
+      beatNow_(false),
+      pulse_(0),
+      hueStep_(0),
+      driftMs_(0) {
   classicColor_.r = 0;
   classicColor_.g = 0;
   classicColor_.b = 0;
@@ -163,6 +173,7 @@ Renderer::Renderer(uint32_t seed)
     twinkles_[i].start = 0;
     twinkles_[i].color = classicColor_;
     heat_[i] = 64;   // E7
+    bandLevel_[i] = 0;
   }
 }
 
@@ -360,6 +371,7 @@ void Renderer::updateComet(uint32_t dt, uint16_t bassPeak) {
   bool beat = (bassPeak >= BEAT_MIN) &&
               ((float)bassPeak > beatAvg_ * effBeatRatio(cfg_)) &&
               (!hasBeat_ || sinceBeatMs_ >= BEAT_GAP_MS);
+  beatNow_ = beat;
 
   float a = (float)dt / (float)BEAT_AVG_MS;
   if (a > 1.0f) a = 1.0f;
@@ -389,6 +401,28 @@ void Renderer::updateComet(uint32_t dt, uint16_t bassPeak) {
     comets_[slot].pos = 0.0f;
     comets_[slot].color = wheel(nextRandomByte());
   }
+}
+
+// M2: each band rises at once and falls like the level (R12).
+void Renderer::updateBands(uint32_t dt, const uint8_t bands[NUM_LEDS]) {
+  int32_t fall = effFall(cfg_) * 256 * (int32_t)dt / 1000;
+  for (int i = 0; i < NUM_LEDS; ++i) {
+    int32_t t = (int32_t)bands[i] * LEVEL_MAX / 255;
+    int32_t nl = (int32_t)bandLevel_[i] - fall;
+    bandLevel_[i] = (int)(nl < t ? t : nl);
+  }
+}
+
+// M4 (after updateComet, which finds the beat) and the drift of M6.
+void Renderer::updatePulse(uint32_t dt) {
+  if (beatNow_) {
+    pulse_ = LEVEL_MAX;
+    hueStep_ = (uint8_t)(hueStep_ + 43);
+  } else {
+    int32_t p = (int32_t)pulse_ - (int32_t)LEVEL_MAX * (int32_t)dt / (int32_t)PULSE_MS;
+    pulse_ = p < 0 ? 0 : (int)p;
+  }
+  driftMs_ = (driftMs_ + dt) % 12800u;
 }
 
 // SPEC-IDLE D8 with E3..E9: t = idleMs.
@@ -607,6 +641,50 @@ void Renderer::drawComet(Rgb out[NUM_LEDS]) const {
   }
 }
 
+// M3
+void Renderer::drawSpectrum(Rgb out[NUM_LEDS]) const {
+  for (int i = 0; i < NUM_LEDS; ++i) {
+    int32_t f = bandLevel_[i] / 8;
+    int32_t w = f > 192 ? f - 192 : 0;
+    Rgb c = wheel((uint8_t)(24 * i));
+    c.r = (uint8_t)(((int32_t)c.r * (128 - w) + 85 * w) / 128);
+    c.g = (uint8_t)(((int32_t)c.g * (128 - w) + 85 * w) / 128);
+    c.b = (uint8_t)(((int32_t)c.b * (128 - w) + 85 * w) / 128);
+    out[i] = scaleRgb(c, (int)(f * f / 256));
+  }
+}
+
+// M5
+void Renderer::drawPulse(Rgb out[NUM_LEDS]) const {
+  int32_t e = maxInt(pulse_, maxInt(bandLevel_[0], bandLevel_[1]) / 2);
+  int32_t treble = maxInt(bandLevel_[5], maxInt(bandLevel_[6], bandLevel_[7]));
+  int32_t k = 12 + 244 * (e * e / LEVEL_MAX) / LEVEL_MAX;
+  Rgb c = scaleRgb(wheel((uint8_t)((hueStep_ + treble * 32 / LEVEL_MAX) & 255)), (int)k);
+  for (int i = 0; i < NUM_LEDS; ++i) out[i] = c;
+}
+
+// M6
+void Renderer::drawMirror(Rgb out[NUM_LEDS]) const {
+  int32_t h = maxInt(bandLevel_[0], maxInt(bandLevel_[1], bandLevel_[2])) / 2;
+  int32_t tint = maxInt(bandLevel_[3], bandLevel_[4]) * 40 / LEVEL_MAX;
+  int32_t s = maxInt(bandLevel_[6], bandLevel_[7]);
+  int32_t drift = (int32_t)(driftMs_ / 50u);
+  for (int j = 0; j < NUM_LEDS / 2; ++j) {
+    int32_t cover = h - 256 * j;
+    if (cover > 256) cover = 256;
+    Rgb c;
+    if (cover > 0) {
+      c = scaleRgb(wheel((uint8_t)((drift + j * 20 + tint) & 255)), (int)cover);
+    } else {
+      c.r = (uint8_t)(32 * s / LEVEL_MAX);
+      c.g = (uint8_t)(32 * s / LEVEL_MAX);
+      c.b = (uint8_t)(48 * s / LEVEL_MAX);
+    }
+    out[NUM_LEDS / 2 - 1 - j] = c;
+    out[NUM_LEDS / 2 + j] = c;
+  }
+}
+
 void Renderer::render(const Inputs &in, Rgb out[NUM_LEDS]) {
   uint32_t dt;
   if (!hasLast_) {
@@ -633,6 +711,8 @@ void Renderer::render(const Inputs &in, Rgb out[NUM_LEDS]) {
   updateClassic(dt);
   updateRainbow(dt);
   updateComet(dt, in.bassPeak);
+  updateBands(dt, in.bands);
+  updatePulse(dt);
   updatePairing(dt);
   updateIdle(dt);
 
@@ -678,7 +758,10 @@ void Renderer::render(const Inputs &in, Rgb out[NUM_LEDS]) {
         case MODE_GRADIENT: drawGradient(out); break;
         case MODE_CLASSIC: drawClassic(out); break;
         case MODE_RAINBOW: drawRainbow(out); break;
-        default: drawComet(out); break;
+        case MODE_COMET: drawComet(out); break;
+        case MODE_SPECTRUM: drawSpectrum(out); break;
+        case MODE_PULSE: drawPulse(out); break;
+        default: drawMirror(out); break;
       }
   }
   applyBrightness(out);

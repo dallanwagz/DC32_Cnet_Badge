@@ -21,6 +21,7 @@ const uint32_t BEAT_GAP_MS = 150;
 const uint32_t BEAT_AVG_MS = 1000;
 const int COMET_SPEED_PX_PER_S = 20;
 const int MAX_COMETS = 4;
+const uint32_t PULSE_MS = 350;         // SPEC M4
 const uint32_t LINK_FLASH_MS = 1000;   // SPEC-IDLE D4
 
 struct Rgb { uint8_t r, g, b; };
@@ -33,6 +34,7 @@ struct Inputs {
   bool playing;
   bool muted;
   uint8_t volume;
+  uint8_t bands[NUM_LEDS] = { 0, 0, 0, 0, 0, 0, 0, 0 };  // 0..255 per band, 0 = bass (SPEC M1)
 };
 
 // C1: runtime-tunable parameters. 255/25/600/20/15/1500 are the defaults.
@@ -51,7 +53,8 @@ struct Config {
 // {255, 25, 600, 20, 15, 1500, 8, 10, 2, 255}
 Config defaultConfig();
 
-enum Mode { MODE_GRADIENT = 0, MODE_CLASSIC, MODE_RAINBOW, MODE_COMET, MODE_COUNT };
+enum Mode { MODE_GRADIENT = 0, MODE_CLASSIC, MODE_RAINBOW, MODE_COMET,
+            MODE_SPECTRUM, MODE_PULSE, MODE_MIRROR, MODE_COUNT };
 enum Event { EVENT_VOLUME = 0, EVENT_MUTE, EVENT_MODE, EVENT_BONDED, EVENT_LINK_UP, EVENT_LINK_DOWN };
 // SPEC-IDLE D1: what runs while no music plays
 enum IdleAnim { IDLE_RAINBOW = 0, IDLE_THEATER, IDLE_WIPE, IDLE_LARSON, IDLE_TWINKLE, IDLE_FIRE, IDLE_BREATHE,
@@ -62,6 +65,8 @@ const int IDLE_CYCLE = IDLE_COUNT;
 uint16_t peakToLevel(uint16_t peak);
 // The colour wheel of the original firmware (R7)
 Rgb wheel(uint8_t pos);
+// True for the modes that draw Inputs::bands (M1); the others need no band analysis
+bool modeUsesBands(int mode);
 
 class Renderer {
 public:
@@ -93,6 +98,8 @@ private:
   void updateClassic(uint32_t dt);
   void updateRainbow(uint32_t dt);
   void updateComet(uint32_t dt, uint16_t bassPeak);
+  void updateBands(uint32_t dt, const uint8_t bands[NUM_LEDS]);
+  void updatePulse(uint32_t dt);
   void updatePairing(uint32_t dt);
 
   void drawIdle(int anim, Rgb out[NUM_LEDS]) const;
@@ -106,6 +113,9 @@ private:
   void drawClassic(Rgb out[NUM_LEDS]) const;
   void drawRainbow(Rgb out[NUM_LEDS]) const;
   void drawComet(Rgb out[NUM_LEDS]) const;
+  void drawSpectrum(Rgb out[NUM_LEDS]) const;
+  void drawPulse(Rgb out[NUM_LEDS]) const;
+  void drawMirror(Rgb out[NUM_LEDS]) const;
 
   uint8_t nextRandomByte();
   uint8_t nextIdleByte();
@@ -148,6 +158,12 @@ private:
   float beatAvg_;
   bool hasBeat_;
   uint32_t sinceBeatMs_;
+  // SPEC M2, M4, M6
+  bool beatNow_;
+  int bandLevel_[NUM_LEDS];
+  int pulse_;
+  uint8_t hueStep_;
+  uint32_t driftMs_;
 };
 
 }  // namespace ledfx

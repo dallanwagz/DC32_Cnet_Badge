@@ -238,19 +238,19 @@ void test_p7_v3_decode_errors_and_unchanged() {
   endTest();
 }
 
-// P4: "mode 0..3 LED mode (out of range -> 0)"
+// P4 as amended in SPEC.md: "mode 0..6 (out of range -> 0)"
 void test_p4_clamp_mode() {
   beginTest("p4_clamp_mode");
   uint8_t buf[badge::SETTINGS_LEN];
   badge::encodeSettings(badge::defaults(), buf);
   badge::Settings s;
 
-  for (uint8_t m = 0; m <= 3; ++m) {
+  for (uint8_t m = 0; m <= 6; ++m) {
     buf[1] = m;
     CHECK(badge::decodeSettings(buf, sizeof(buf), &s) == badge::DECODE_OK);
     CHECK(s.mode == m);
   }
-  buf[1] = 4;
+  buf[1] = 7;
   CHECK(badge::decodeSettings(buf, sizeof(buf), &s) == badge::DECODE_OK);
   CHECK(s.mode == 0);
   buf[1] = 255;
@@ -419,7 +419,7 @@ void test_p7_v6_decode_v1_and_random_roundtrip() {
   uint32_t rng = 0xCAFEBABEu;
   for (int iter = 0; iter < 500; ++iter) {
     badge::Settings s;
-    s.mode = randRange(rng, 0, 3);
+    s.mode = randRange(rng, 0, 6);
     s.brightness = randRange(rng, 8, 255);
     s.fallPxPerS = randRange(rng, 5, 100);
     s.peakHold10ms = randRange(rng, 0, 200);
@@ -471,7 +471,7 @@ void test_p7_v5_encode_status_vector() {
   beginTest("p7_v5_encode_status_vector");
   // SPEC-IDLE Q2/W5: version 2 and two idle bytes
   badge::Status st = {2, true, false, true, 127, 60, 5};
-  const uint8_t exp[badge::STATUS_LEN] = {0x02, 0x02, 0x01, 0x00, 0x01, 0x7F, 0x3C, 0x04, 0x08, 0x05};
+  const uint8_t exp[badge::STATUS_LEN] = {0x02, 0x02, 0x01, 0x00, 0x01, 0x7F, 0x3C, 0x07, 0x08, 0x05};
   uint8_t out[badge::STATUS_LEN];
   badge::encodeStatus(st, out);
   CHECK(memcmp(out, exp, badge::STATUS_LEN) == 0);
@@ -481,8 +481,8 @@ void test_p7_v5_encode_status_vector() {
 // S3: "encodeStatus follows P3 and reproduces V5; booleans encode as 0/1, volume above 127 encodes as 127, secondsLeft above 60 as 60, mode above 3 as 0."
 void test_s3_encode_status_edge_clamping() {
   beginTest("s3_encode_status_edge_clamping");
-  badge::Status st = {4, false, true, false, 200, 99, 0};
-  const uint8_t exp1[badge::STATUS_LEN] = {0x02, 0x00, 0x00, 0x01, 0x00, 0x7F, 0x3C, 0x04, 0x08, 0x00};
+  badge::Status st = {7, false, true, false, 200, 99, 0};
+  const uint8_t exp1[badge::STATUS_LEN] = {0x02, 0x00, 0x00, 0x01, 0x00, 0x7F, 0x3C, 0x07, 0x08, 0x00};
   uint8_t out[badge::STATUS_LEN];
   badge::encodeStatus(st, out);
   CHECK(memcmp(out, exp1, badge::STATUS_LEN) == 0);
@@ -494,15 +494,15 @@ void test_s3_encode_status_edge_clamping() {
   st.volume = 128;
   st.pairingSecondsLeft = 61;
   st.idleAnim = 200;  // SPEC-IDLE Q2: above 7 encodes as 0
-  const uint8_t exp2[badge::STATUS_LEN] = {0x02, 0x00, 0x01, 0x01, 0x01, 0x7F, 0x3C, 0x04, 0x08, 0x00};
+  const uint8_t exp2[badge::STATUS_LEN] = {0x02, 0x00, 0x01, 0x01, 0x01, 0x7F, 0x3C, 0x07, 0x08, 0x00};
   badge::encodeStatus(st, out);
   CHECK(memcmp(out, exp2, badge::STATUS_LEN) == 0);
 
-  st.mode = 3;
+  st.mode = 6;
   st.volume = 0;
   st.pairingSecondsLeft = 0;
   st.idleAnim = 7;
-  const uint8_t exp3[badge::STATUS_LEN] = {0x02, 0x03, 0x01, 0x01, 0x01, 0x00, 0x00, 0x04, 0x08, 0x07};
+  const uint8_t exp3[badge::STATUS_LEN] = {0x02, 0x06, 0x01, 0x01, 0x01, 0x00, 0x00, 0x07, 0x08, 0x07};
   badge::encodeStatus(st, out);
   CHECK(memcmp(out, exp3, badge::STATUS_LEN) == 0);
   endTest();

@@ -6,12 +6,15 @@ import '../badge_link.dart';
 import '../protocol.dart';
 import 'firmware_section.dart';
 
-/// The four LED modes of the badge, in settings order (P4 byte 1).
+/// The LED modes of the badge, in settings order (P4 byte 1).
 const List<String> ledModeNames = <String>[
   'Gradient',
   'Classic',
   'Rainbow',
   'Comets',
+  'Spectrum',
+  'Bass pulse',
+  'Mirror',
 ];
 
 /// Pad names in pad order (P4, P5).

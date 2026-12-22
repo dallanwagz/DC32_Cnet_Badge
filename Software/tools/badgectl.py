@@ -7,7 +7,8 @@
 
     badgectl.py status                       what the badge is doing
     badgectl.py get                          every setting
-    badgectl.py mode rainbow                 gradient | classic | rainbow | comets (or 0-3)
+    badgectl.py mode rainbow                 gradient | classic | rainbow | comets | spectrum |
+                                             pulse | mirror (or 0-6)
     badgectl.py idle twinkle                 what runs with no music: rainbow | theater | wipe | scanner |
                                              twinkle | fire | breathe | comets | cycle (or 0-8)
     badgectl.py set brightness=96 fall=30    change settings (names below), then shows them
@@ -49,13 +50,13 @@ OTA_ERRORS = ["none", "busy (another phone is updating)", "music is playing: sto
               "link not encrypted", "badge not ready (its current firmware is not yet confirmed)", "wrong state",
               "timed out", "not bonded", "sent too fast (queue overflow)"]
 IMAGE_STATES = ["valid", "pending confirmation", "unknown"]
-MODES = ["gradient", "classic", "rainbow", "comets"]
+MODES = ["gradient", "classic", "rainbow", "comets", "spectrum", "pulse", "mirror"]
 PAD_NAMES = ["play", "rwd", "fwd", "vdn", "vup", "mute"]
 IDLE_ANIMS = ["rainbow", "theater", "wipe", "scanner", "twinkle", "fire", "breathe", "comets", "cycle"]
 PROTO_VERSION, PROTO_VERSION_V1, SETTINGS_LEN, SETTINGS_LEN_V1, STATUS_LEN = 2, 1, 20, 16, 10
 
 # byte: (name, min, max, default) -- SPEC-BLE.md P4 + SPEC-IDLE.md Q1
-FIELDS = [("version", 2, 2, 2), ("mode", 0, 3, 0), ("brightness", 8, 255, 255), ("fallPxPerS", 5, 100, 25),
+FIELDS = [("version", 2, 2, 2), ("mode", 0, len(MODES) - 1, 0), ("brightness", 8, 255, 255), ("fallPxPerS", 5, 100, 25),
           ("peakHold10ms", 0, 200, 60), ("cometPxPerS", 5, 60, 20), ("beatRatioX10", 11, 40, 15),
           ("classicColor100ms", 3, 100, 15), ("volStep", 1, 32, 10)] + \
          [(f"touch_{p}", 5, 120, 20) for p in PAD_NAMES] + [("touchHysteresis", 1, 20, 3)] + \
@@ -65,7 +66,7 @@ FIELDS = [("version", 2, 2, 2), ("mode", 0, 3, 0), ("brightness", 8, 255, 255), 
 def clamp_field(i, v):
     name, lo, hi, _ = FIELDS[i]
     if name == "mode":
-        return v if 0 <= v <= 3 else 0
+        return v if lo <= v <= hi else 0
     return min(max(v, lo), hi)
 
 
@@ -99,6 +100,12 @@ def decode_status(data):
         return None
     return dict(version=data[0], mode=data[1], connected=bool(data[2]), playing=bool(data[3]), muted=bool(data[4]),
                 volume=data[5], pairing_seconds_left=data[6], modes=data[7], idle_anims=data[8], idle=data[9])
+
+
+def mode_supported(mode, modes):
+    """Older firmware has fewer modes (STATUS byte 7) and silently turns an unknown one into 0. Modes this tool
+    does not know either are left to the usual clamping."""
+    return mode >= len(MODES) or mode < modes
 
 
 def decode_info(data):
@@ -205,6 +212,12 @@ def selftest():
     s = decode_status(h("02 02 01 00 01 7F 3C 04 08 05"))
     check("W5", (s["mode"], s["connected"], s["playing"], s["muted"], s["volume"], s["pairing_seconds_left"],
                  s["modes"], s["idle_anims"], s["idle"]) == (2, True, False, True, 127, 60, 4, 8, 5))
+    s = decode_status(h("02 02 01 00 01 7F 3C 07 08 05"))
+    check("X1", s["mode"] == 2 and s["modes"] == len(MODES) == 7)
+    check("old firmware", mode_supported(3, 4) and not mode_supported(4, 4) and mode_supported(6, 7))
+    x2 = bytes([w1[0], 6]) + w1[2:]
+    st, v = decode(x2)
+    check("X2", st == "ok" and v[1] == 6 and encode(v) == x2 and decode(bytes([w1[0], 7]) + w1[2:])[1][1] == 0)
     st, v = decode(h("01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF"))
     check("V2 as v1 input", st == "ok" and encode(v) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF"))
     check("V4", decode_pads(h("3D 00 4B 00 39 00 E8 03 FF FF 00 00 21")) ==
@@ -436,7 +449,7 @@ async def run(args):
             show_info(decode_info(await client.read_gatt_char(INFO)))
         elif args.cmd == "status":
             s = decode_status(await client.read_gatt_char(STATUS))
-            print(f"mode {s['mode']} ({MODES[s['mode']]}), audio {'connected' if s['connected'] else 'waiting'}"
+            print(f"mode {s['mode']} ({MODES[s['mode']] if s['mode'] < len(MODES) else '?'}), audio {'connected' if s['connected'] else 'waiting'}"
                   f"{', playing' if s['playing'] else ''}{', muted' if s['muted'] else ''}, volume {s['volume']}")
             print(f"pairing window: {str(s['pairing_seconds_left']) + ' s left' if s['pairing_seconds_left'] else 'closed'}")
             if not (s["connected"] and s["playing"]):
@@ -450,6 +463,10 @@ async def run(args):
                 if len(kv) != 2:
                     raise SystemExit(f"expected name=value, got '{kv[0]}'")
                 apply_assignment(v, *kv)
+            if any(kv[0].lower() == "mode" for kv in pairs):
+                s = decode_status(await client.read_gatt_char(STATUS))
+                if s and not mode_supported(v[1], s["modes"]):
+                    raise SystemExit(f"this badge's firmware has only modes 0-{s['modes'] - 1}: update it first")
             show_settings(await write_settings(client, v))
         elif args.cmd == "pads":
             await read_settings(client)  # pairs first if needed

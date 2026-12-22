@@ -75,17 +75,20 @@ $A upload  --fqbn $FQBN --input-dir /tmp/badge-build -p /dev/cu.usbserial-XXXX S
 - **Serial console:** 921600 baud. Opening the port with DTR/RTS asserted resets the board, so open it with both
   low if you don't want a reset.
 - **Debug line, twice a second:** audio state, volume, raw pad readings, LED mode, BLE links, pairing window,
-  bond count, OTA state, image state and firmware version. Lines starting `[ble]` and `[ota]` are event logs.
+  bond count, OTA state, image state, firmware version, and the audio callback's cost since the last line
+  (`cb:<longest us>us/<largest call>B x<calls> bands:<analysis on>`). Lines starting `[ble]` and `[ota]` are event logs.
   Set `DEBUG_SERIAL 0` to silence them.
 
-### Host tests (about 480 checks, all must pass)
+### Host tests (about 820 checks, all must pass)
+
+`Software/led_fx_tests/run_host_tests.sh` builds and runs all ten suites in parallel. By hand:
 
 ```sh
 cd Software/led_fx_tests; S=../DC32_Cnet_Badge
-for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test; do
-  clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/badge_settings.cpp $S/badge_ota.cpp -o /tmp/$t && /tmp/$t | tail -1
+for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes; do
+  clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 74 app tests
+cd ../badge_app && flutter analyze && flutter test        # 75 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -128,7 +131,8 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 | File | Role | Host-tested |
 |---|---|---|
 | `DC32_Cnet_Badge.ino` | Sketch: setup/loop, pads, audio callbacks, BLE GATT server, settings persistence, LEDs out | no (hardware) |
-| `led_fx.h/.cpp` | LED renderer: music modes (gradient, classic, rainbow, comets), 8 idle animations, overlays, pairing and link pictures. Pure C++ | yes |
+| `led_fx.h/.cpp` | LED renderer: music modes (gradient, classic, rainbow, comets, spectrum, bass pulse, mirror), 8 idle animations, overlays, pairing and link pictures. Pure C++ | yes |
+| `audio_bands.h/.cpp` | 8-band spectrum of the decoded audio, fixed point (`SPEC.md` F1..F12, Y1..Y10). Runs in the A2DP callback only while a band mode is showing. Pure C++ | yes |
 | `badge_settings.h/.cpp` | Settings blob encode/decode (protocol v2, v1 accepted), STATUS/PADS encoders, pairing gate. Pure C++ | yes |
 | `badge_ota.h/.cpp` | OTA transfer state machine and SHA-256. Pure C++ behind an `OtaFlash` interface | yes |
 | `ota_service.h/.cpp` | ESP-IDF glue: OTA characteristics, OTA task, health check and rollback, LED progress | no (hardware) |
@@ -137,7 +141,7 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 **Threads and the rules between them:**
 
 - **`loop()` (core 1):** pads, LED frames at 50 fps, settings saves, BLE bookkeeping, the health check.
-- **Bluetooth task (Bluedroid):** A2DP data callback (peak/bass levels into atomics) and the GATT callbacks.
+- **Bluetooth task (Bluedroid):** A2DP data callback (peak, bass and band levels, handed over under a portMUX) and the GATT callbacks.
   **Callbacks never touch the renderer, Preferences, NeoPixels or the A2DP sink.** They copy into portMUX- or
   atomic-guarded variables that `loop()` picks up (rule I14).
 - **OTA task:** owns every flash call during an update, fed by a bounded queue from the GATT callbacks (G2).
