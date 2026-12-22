@@ -120,6 +120,41 @@ abstract class BadgeLink {
 
   /// Drops the link.
   Future<void> disconnect();
+
+  /// The connected device's id, or null.
+  String? get deviceId;
+
+  /// Reads INFO (SPEC-OTA T1). Throws [OtaUnavailableException] when the badge (or this phone's cached view of
+  /// it) has no OTA characteristics (G10).
+  Future<BadgeInfo> readInfo();
+
+  /// Reads the OTA status (T4).
+  Future<OtaStatus> readOtaStatus();
+
+  /// OTA status notifications (T4/G3).
+  Stream<OtaStatus> otaStatusUpdates();
+
+  /// Writes an OTA_CONTROL command (T2), with response.
+  Future<void> otaControl(List<int> bytes);
+
+  /// Writes an OTA_DATA chunk (T3), without response (G2).
+  Future<void> otaData(List<int> bytes);
+
+  /// Asks for a large ATT MTU and returns the one in use (G9).
+  Future<int> negotiateMtu();
+}
+
+/// The badge offers no firmware update characteristics, or this phone still has the badge's old Bluetooth
+/// service list cached (SPEC-OTA G10).
+class OtaUnavailableException implements Exception {
+  const OtaUnavailableException();
+
+  static const String help = 'This phone does not see the badge\'s firmware update service. In iPhone '
+      'Settings > Bluetooth, tap the (i) next to FONY BITMAN and choose Forget This Device. Then hold Play on the '
+      'badge for 3 seconds and connect again.';
+
+  @override
+  String toString() => help;
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +176,9 @@ class ReactiveBleBadgeLink implements BadgeLink {
   static final Uuid _settingsUuid = Uuid.parse(settingsCharacteristicUuid);
   static final Uuid _padsUuid = Uuid.parse(padsCharacteristicUuid);
   static final Uuid _commandUuid = Uuid.parse(commandCharacteristicUuid);
+  static final Uuid _infoUuid = Uuid.parse(infoCharacteristicUuid);
+  static final Uuid _otaControlUuid = Uuid.parse(otaControlCharacteristicUuid);
+  static final Uuid _otaDataUuid = Uuid.parse(otaDataCharacteristicUuid);
 
   String? _deviceId;
   StreamSubscription<ConnectionStateUpdate>? _connectionSub;
@@ -165,6 +203,60 @@ class ReactiveBleBadgeLink implements BadgeLink {
   QualifiedCharacteristic get _padsChar => _characteristic(_padsUuid, _id);
   QualifiedCharacteristic get _commandChar =>
       _characteristic(_commandUuid, _id);
+  QualifiedCharacteristic get _infoChar => _characteristic(_infoUuid, _id);
+  QualifiedCharacteristic get _otaControlChar => _characteristic(_otaControlUuid, _id);
+  QualifiedCharacteristic get _otaDataChar => _characteristic(_otaDataUuid, _id);
+
+  @override
+  String? get deviceId => _deviceId;
+
+  @override
+  Future<BadgeInfo> readInfo() async {
+    final List<int> bytes;
+    try {
+      bytes = await _ble.readCharacteristic(_infoChar);
+    } catch (error) {
+      final text = error.toString().toLowerCase();
+      if (text.contains('not found') || text.contains('unknown') || text.contains('characteristic')) {
+        throw const OtaUnavailableException();
+      }
+      rethrow;
+    }
+    final info = BadgeInfo.decode(bytes);
+    if (info == null) throw BadgeLinkException('Bad INFO length ${bytes.length}');
+    return info;
+  }
+
+  @override
+  Future<OtaStatus> readOtaStatus() => _guard(() async {
+        final bytes = await _ble.readCharacteristic(_otaControlChar);
+        final status = OtaStatus.decode(bytes);
+        if (status == null) throw BadgeLinkException('Bad OTA status length ${bytes.length}');
+        return status;
+      });
+
+  @override
+  Stream<OtaStatus> otaStatusUpdates() =>
+      _ble.subscribeToCharacteristic(_otaControlChar).map(OtaStatus.decode).where((s) => s != null).cast<OtaStatus>();
+
+  @override
+  Future<void> otaControl(List<int> bytes) => _guard(() async {
+        await _ble.writeCharacteristicWithResponse(_otaControlChar, value: bytes);
+      });
+
+  @override
+  Future<void> otaData(List<int> bytes) => _guard(() async {
+        await _ble.writeCharacteristicWithoutResponse(_otaDataChar, value: bytes);
+      });
+
+  @override
+  Future<int> negotiateMtu() async {
+    try {
+      return await _ble.requestMtu(deviceId: _id, mtu: 517);
+    } catch (_) {
+      return 23;
+    }
+  }
 
   @override
   Stream<List<FoundBadge>> scan() async* {
@@ -210,11 +302,15 @@ class ReactiveBleBadgeLink implements BadgeLink {
         .connectToDevice(
           id: id,
           servicesWithCharacteristicsToDiscover: <Uuid, List<Uuid>>{
+            // Every characteristic the app uses must be listed, or iOS never discovers it (SPEC-OTA T1)
             _serviceUuid: <Uuid>[
               _statusUuid,
               _settingsUuid,
               _padsUuid,
               _commandUuid,
+              _infoUuid,
+              _otaControlUuid,
+              _otaDataUuid,
             ],
           },
           connectionTimeout: const Duration(seconds: 15),
@@ -409,6 +505,13 @@ class FakeBadgeLink implements BadgeLink {
   Future<void> connect(String id) async {
     connectedId = id;
     connectCount++;
+    if (_restartPending) {
+      // The fake badge "restarted" into the new image, which waits for CONFIRM (SPEC-OTA G8)
+      _restartPending = false;
+      infoBuild = _otaNewBuild;
+      infoImageState = 1;
+      otaStatus = const OtaStatus(otaStateIdle, 0, 0);
+    }
   }
 
   @override
@@ -467,7 +570,126 @@ class FakeBadgeLink implements BadgeLink {
   }
 
   /// Closes the stream controllers; call at the end of a test.
+  // --- OTA simulation (SPEC-OTA) -------------------------------------------------------------------------------
+
+  /// Build and version the fake badge runs; image state 0 valid, 1 pending confirmation.
+  int infoBuild = 1;
+  String infoVersion = '1-test';
+  int infoImageState = 0;
+
+  /// The image the fake badge expects (null: accept anything of the announced size).
+  List<int>? otaExpectedImage;
+
+  /// Report music playing: BEGIN is refused with E_PLAYING (G6).
+  bool otaPlaying = false;
+
+  /// Drop this chunk index on the floor (to test offset errors).
+  int? otaDropChunk;
+
+  /// Simulate a dropped link: OTA status reads never complete.
+  bool otaHangReads = false;
+
+  /// Every OTA_CONTROL write, in order.
+  final List<List<int>> otaControlWrites = <List<int>>[];
+
+  OtaStatus otaStatus = const OtaStatus(otaStateIdle, 0, 0);
+  final List<int> _otaBuffer = <int>[];
+  int _otaSize = 0;
+  int _otaNewBuild = 0;
+  int _otaChunks = 0;
+  bool _restartPending = false;
+  final StreamController<OtaStatus> _otaController = StreamController<OtaStatus>.broadcast();
+
+  void _setOta(int state, int error, int received) {
+    otaStatus = OtaStatus(state, error, received);
+    _otaController.add(otaStatus);
+  }
+
+  @override
+  String? get deviceId => connectedId;
+
+  @override
+  Future<BadgeInfo> readInfo() async =>
+      BadgeInfo(build: infoBuild, slot: 0, imageState: infoImageState, otaState: otaStatus.state, version: infoVersion);
+
+  @override
+  Future<OtaStatus> readOtaStatus() => otaHangReads ? Completer<OtaStatus>().future : Future.value(otaStatus);
+
+  @override
+  Stream<OtaStatus> otaStatusUpdates() => _otaController.stream;
+
+  @override
+  Future<void> otaControl(List<int> bytes) async {
+    otaControlWrites.add(List<int>.from(bytes));
+    final cmd = bytes.isEmpty ? 0 : bytes[0];
+    if (cmd == otaCommandConfirm) {
+      if (infoImageState == 1) infoImageState = 0;
+      return;
+    }
+    if (cmd == otaCommandAbort) {
+      _setOta(otaStateIdle, 0, 0);
+      return;
+    }
+    if (cmd == otaCommandBegin && bytes.length == 41) {
+      if (otaPlaying) {
+        _setOta(otaStateError, otaErrorPlaying, 0);
+        return;
+      }
+      _otaSize = bytes[1] | bytes[2] << 8 | bytes[3] << 16 | bytes[4] << 24;
+      _otaNewBuild = bytes[37] | bytes[38] << 8 | bytes[39] << 16 | bytes[40] << 24;
+      _otaBuffer.clear();
+      _otaChunks = 0;
+      _setOta(otaStatePreparing, 0, 0);
+      scheduleMicrotask(() => _setOta(otaStateReceiving, 0, 0));
+      return;
+    }
+    if (cmd == otaCommandEnd) {
+      if (otaStatus.state != otaStateReceiving || _otaBuffer.length != _otaSize) {
+        _setOta(otaStateError, 3, _otaBuffer.length);
+        return;
+      }
+      final expected = otaExpectedImage;
+      if (expected != null && !_sameBytes(expected, _otaBuffer)) {
+        _setOta(otaStateError, 7, _otaBuffer.length);
+        return;
+      }
+      _setOta(otaStateDone, 0, _otaBuffer.length);
+      _restartPending = true;
+    }
+  }
+
+  @override
+  Future<void> otaData(List<int> bytes) async {
+    if (otaStatus.state != otaStateReceiving) return;
+    final index = _otaChunks++;
+    if (index == otaDropChunk) return;
+    final offset = bytes[0] | bytes[1] << 8 | bytes[2] << 16 | bytes[3] << 24;
+    if (offset != _otaBuffer.length) {
+      _setOta(otaStateError, 5, _otaBuffer.length);
+      return;
+    }
+    _otaBuffer.addAll(bytes.sublist(4));
+    final received = _otaBuffer.length;
+    if (_otaChunks % 4 == 0 || received == _otaSize) {
+      _setOta(otaStateReceiving, 0, received);
+    } else {
+      otaStatus = OtaStatus(otaStateReceiving, 0, received);
+    }
+  }
+
+  @override
+  Future<int> negotiateMtu() async => 185;
+
+  static bool _sameBytes(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
   Future<void> close() async {
+    await _otaController.close();
     await _statusController.close();
     await _padsController.close();
   }

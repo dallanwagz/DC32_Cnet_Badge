@@ -24,6 +24,9 @@ ESP32-A2DP 1.7.x (see Software/Notes.txt and Docs/programming.md).
 #include "BluetoothA2DPSink.h"
 #include "led_fx.h"
 #include "badge_settings.h"
+#include "ota_service.h"
+#include "fw_version.h"
+#include "esp_gap_ble_api.h"
 
 
 // ---------------------------------------------------------------------------
@@ -255,6 +258,7 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 		portENTER_CRITICAL(&bleMux);
 		bleConnectPending = true;
 		bleConnectConnId = param->connect.conn_id;
+		otasvc::linkUp(param->connect.conn_id);
 		memcpy(bleConnectAddr, param->connect.remote_bda, ESP_BD_ADDR_LEN);
 		portEXIT_CRITICAL(&bleMux);
 	}
@@ -263,6 +267,7 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 		portENTER_CRITICAL(&bleMux);
 		bleDisconnectPending = true;
 		bleDisconnectConnId = param->disconnect.conn_id;
+		otasvc::linkDown(param->disconnect.conn_id);
 		portEXIT_CRITICAL(&bleMux);
 	}
 };
@@ -374,6 +379,11 @@ void loadSettings() {
 }
 
 void saveSettings() {
+	// No flash writes of our own while an update owns the flash (SPEC-OTA G6): retry later
+	if (otasvc::active()) {
+		settingsDirty = true;
+		return;
+	}
 	uint8_t buf[badge::SETTINGS_LEN];
 	badge::encodeSettings(settings, buf);
 	prefs.putBytes("settings", buf, badge::SETTINGS_LEN);
@@ -454,6 +464,7 @@ void onButtonRelease(ButtonId id) {
 	if (!a2dp_sink.is_connected()) return;
 	switch (id) {
 		case BTN_PLAY:
+			if (otasvc::active() && !isPlaying()) break;  // no music during an update (SPEC-OTA G6)
 			if (isPlaying()) a2dp_sink.pause();
 			else a2dp_sink.play();
 			break;
@@ -535,6 +546,20 @@ const char *BLE_PADS_UUID     = "3be38363-8c57-4f88-8836-1d8f82cade6e";
 const char *BLE_COMMAND_UUID  = "3be38364-8c57-4f88-8836-1d8f82cade6e";
 const uint32_t BLE_ADV_INTERVAL = 800;  // 0.625 ms units, 500 ms
 
+// GAP events (Bluetooth task): only the advertising-start result is used
+void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
+	if (event == ESP_GAP_BLE_ADV_START_COMPLETE_EVT) {
+		otasvc::advertisingStarted(param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS, millis());
+		Serial.printf("[ble] advertising start: status %d\n", (int)param->adv_start_cmpl.status);
+	} else if (event == ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT) {
+		Serial.printf("[ble] advertising stop: status %d\n", (int)param->adv_stop_cmpl.status);
+	} else if (event == ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT) {
+		Serial.printf("[ble] adv data set: status %d\n", (int)param->adv_data_cmpl.status);
+	} else if (event == ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT) {
+		Serial.printf("[ble] scan response set: status %d\n", (int)param->scan_rsp_data_cmpl.status);
+	}
+}
+
 // Advertising is configured once in startBle(); this only starts it again
 // (I10)
 void advertiseBle() {
@@ -554,13 +579,15 @@ void buildPads(uint8_t out[badge::PADS_LEN]) {
 
 void startBle() {
 	BLEDevice::init(BT_DEVICE_NAME);
+	BLEDevice::setMTU(517);                       // bigger OTA chunks when the phone agrees (SPEC-OTA G9)
+	BLEDevice::setCustomGapHandler(bleGapEvent);  // advertising-start results for the health check (G8)
 	// No setEncryptionLevel(ESP_BLE_SEC_ENCRYPT) here: it makes the badge send a Security Request on every connect, and then Bluedroid raises no ESP_GAP_BLE_SEC_REQ_EVT, so onSecurityRequest() (the pairing gate) is never asked; without it pairing only starts when a phone touches an encrypted characteristic, which raises the event the gate answers.
 	BLEDevice::setSecurityCallbacks(new BadgeSecurityCallbacks());
 
 	bleServer = BLEDevice::createServer();
 	bleServer->setCallbacks(new BadgeServerCallbacks());
 
-	BLEService *service = bleServer->createService(BLEUUID(BLE_SERVICE_UUID), 20);
+	BLEService *service = bleServer->createService(BLEUUID(BLE_SERVICE_UUID), 32);
 
 	// STATUS: plain read and notify (P3)
 	bleStatusChar = service->createCharacteristic(BLE_STATUS_UUID,
@@ -589,6 +616,9 @@ void startBle() {
 		BLECharacteristic::PROPERTY_WRITE);
 	bleCommandChar->setAccessPermissions(ESP_GATT_PERM_WRITE_ENCRYPTED);
 	bleCommandChar->setCallbacks(new BadgeCommandCallbacks());
+
+	// INFO, OTA_CONTROL and OTA_DATA, and the OTA task (SPEC-OTA T1)
+	otasvc::begin(service);
 
 	service->start();
 
@@ -758,7 +788,7 @@ void bleLoop(uint32_t now) {
 			bleSettingsChar->setValue(out, badge::SETTINGS_LEN);
 			markSettingsChanged(now);
 			saveSettings();
-		} else if (command == badge::CMD_FORGET_BONDS) {
+		} else if (command == badge::CMD_FORGET_BONDS && !otasvc::active()) {  // refused during an update (G6)
 			forgetBleBonds();
 			for (int i = 0; i < MAX_BLE_LINKS; i++) {
 				if (bleLinks[i].used) dropBleLink(i);
@@ -844,6 +874,14 @@ void updateLeds(uint32_t now) {
 
 	ledfx::Rgb frame[ledfx::NUM_LEDS];
 	renderer.render(in, frame);
+	// An update's progress picture replaces everything (SPEC-OTA U3); C2 brightness still applies
+	if (otasvc::picture(now, frame)) {
+		for (int i = 0; i < ledfx::NUM_LEDS; i++) {
+			frame[i].r = (uint8_t)((uint32_t)frame[i].r * settings.brightness / 255);
+			frame[i].g = (uint8_t)((uint32_t)frame[i].g * settings.brightness / 255);
+			frame[i].b = (uint8_t)((uint32_t)frame[i].b * settings.brightness / 255);
+		}
+	}
 
 	// The sticks are wired in parallel, so pixel i goes to the far end first
 	bool changed = false;
@@ -909,10 +947,10 @@ void debug(uint32_t now) {
 		Serial.printf("%s:%u%s ", buttons[id].name, buttons[id].raw,
 			buttons[id].pressed ? "*" : "");
 	}
-	Serial.printf("| led:%d ble:%d pair:%d bonds:%d\n", (int)renderer.mode(),
+	Serial.printf("| led:%d ble:%d pair:%d bonds:%d ota:%d img:%d fw:%s\n", (int)renderer.mode(),
 		bleServer != nullptr ? bleServer->getConnectedCount() : 0,
 		(int)pairingGate.secondsLeft(now),
-		(int)esp_ble_get_bond_device_num());
+		(int)esp_ble_get_bond_device_num(), (int)otasvc::otaState(), (int)otasvc::imageState(), FW_VERSION);
 #endif
 }
 
@@ -979,6 +1017,8 @@ void loop() {
 	}
 
 	bleLoop(now);
+	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
+	otasvc::healthLoop(now);
 
 	cassetteSAOPlay(now);
 	debug(now);

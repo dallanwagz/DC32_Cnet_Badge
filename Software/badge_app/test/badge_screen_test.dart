@@ -27,6 +27,7 @@ Future<void> _pumpBadge(
                   builder: (_) => BadgeScreen(
                     link: link,
                     settings: settings ?? _defaults(),
+                    firmwareLoader: () async => null, // asset loading never completes in widget tests
                   ),
                 ),
               ),

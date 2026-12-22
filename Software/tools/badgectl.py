@@ -14,6 +14,9 @@
     badgectl.py pads                         live touch readings, for tuning thresholds (Ctrl-C stops)
     badgectl.py reset | forget               defaults / unpair every phone (asks first; --yes skips)
     badgectl.py scan                         list badges in range
+    badgectl.py info                         firmware version and update state
+    badgectl.py ota FILE.bin                 install firmware over BLE (stop music first; a FILE.json manifest next
+                                             to it, from bundle_firmware.sh, gives the expected build)
     badgectl.py selftest                     check the protocol code against the spec's vectors (no badge)
 
 Settings for `set`: mode, brightness (8-255), fall (bar fall speed, px/s 5-100), peak-hold (ms 0-2000),
@@ -36,6 +39,16 @@ STATUS = "3be38361-8c57-4f88-8836-1d8f82cade6e"
 SETTINGS = "3be38362-8c57-4f88-8836-1d8f82cade6e"
 PADS = "3be38363-8c57-4f88-8836-1d8f82cade6e"
 COMMAND = "3be38364-8c57-4f88-8836-1d8f82cade6e"
+INFO = "3be38365-8c57-4f88-8836-1d8f82cade6e"         # SPEC-OTA T1
+OTA_CONTROL = "3be38366-8c57-4f88-8836-1d8f82cade6e"
+OTA_DATA = "3be38367-8c57-4f88-8836-1d8f82cade6e"
+OTA_SLOT_SIZE = 0x1E0000
+OTA_STATES = ["idle", "receiving", "verifying", "done", "error", "preparing"]
+OTA_ERRORS = ["none", "busy (another phone is updating)", "music is playing: stop it first", "bad size",
+              "bad command", "chunk out of order", "flash write failed", "hash mismatch", "image rejected",
+              "link not encrypted", "badge not ready (its current firmware is not yet confirmed)", "wrong state",
+              "timed out", "not bonded", "sent too fast (queue overflow)"]
+IMAGE_STATES = ["valid", "pending confirmation", "unknown"]
 MODES = ["gradient", "classic", "rainbow", "comets"]
 PAD_NAMES = ["play", "rwd", "fwd", "vdn", "vup", "mute"]
 IDLE_ANIMS = ["rainbow", "theater", "wipe", "scanner", "twinkle", "fire", "breathe", "comets", "cycle"]
@@ -86,6 +99,26 @@ def decode_status(data):
         return None
     return dict(version=data[0], mode=data[1], connected=bool(data[2]), playing=bool(data[3]), muted=bool(data[4]),
                 volume=data[5], pairing_seconds_left=data[6], modes=data[7], idle_anims=data[8], idle=data[9])
+
+
+def decode_info(data):
+    """SPEC-OTA T1: 40 bytes."""
+    if len(data) != 40:
+        return None
+    return dict(version=data[0], build=struct.unpack("<I", bytes(data[1:5]))[0], slot=data[5], image=data[6],
+                ota=data[7], fw=bytes(data[8:40]).split(b"\0")[0].decode("ascii", "replace"))
+
+
+def decode_ota_status(data):
+    """SPEC-OTA T4: [state, error, received u32]."""
+    if len(data) != 6:
+        return None
+    return data[0], data[1], struct.unpack("<I", bytes(data[2:6]))[0]
+
+
+def show_info(i):
+    print(f"firmware {i['fw']} (build {i['build']}), running from app{i['slot']}, "
+          f"image {IMAGE_STATES[min(i['image'], 2)]}, update {OTA_STATES[i['ota']] if i['ota'] < 6 else i['ota']}")
 
 
 def decode_pads(data):
@@ -254,6 +287,138 @@ async def write_settings(client, v):
     return await read_settings(client)
 
 
+async def run_ota(args):
+    """SPEC-OTA T2/T3, G2..G9: install a firmware image, wait for the badge to restart, confirm it."""
+    import hashlib, json, os, time
+    image = open(args.values[0], "rb").read()
+    if not 0 < len(image) <= OTA_SLOT_SIZE:
+        raise SystemExit(f"{args.values[0]} is {len(image)} bytes; the badge takes 1..{OTA_SLOT_SIZE}")
+    digest = hashlib.sha256(image).digest()
+    manifest_path = os.path.splitext(args.values[0])[0] + ".json"
+    build = 0
+    if os.path.exists(manifest_path):
+        m = json.load(open(manifest_path))
+        if m.get("sha256") != digest.hex() or m.get("size") != len(image):
+            raise SystemExit(f"{manifest_path} does not describe {args.values[0]} (size or SHA-256 differ)")
+        build = int(m["build"])
+    client = await connect(args)
+    try:
+        await read_settings(client)            # pairs and encrypts first if needed
+        before = decode_info(await client.read_gatt_char(INFO))
+        show_info(before)
+        status = {"s": (0, 0, 0)}
+
+        def on_status(_, data):
+            d = decode_ota_status(data)
+            if d:
+                status["s"] = d
+
+        async def fresh():
+            d = decode_ota_status(await client.read_gatt_char(OTA_CONTROL))
+            if d:
+                status["s"] = d
+            return status["s"]
+
+        def fail(where):
+            st, err, got = status["s"]
+            raise SystemExit(f"Update failed while {where}: {OTA_ERRORS[err] if err < len(OTA_ERRORS) else err} "
+                             f"(state {OTA_STATES[st] if st < 6 else st}, {got} bytes accepted)")
+
+        await client.start_notify(OTA_CONTROL, on_status)
+        begin = bytes([0x10]) + struct.pack("<I", len(image)) + digest + struct.pack("<I", build)
+        await client.write_gatt_char(OTA_CONTROL, begin, response=True)
+        print(f"Erasing the inactive slot for {len(image)} bytes...")
+        t0 = time.time()
+        while True:
+            st = (await fresh())[0]
+            if st == 1:
+                break
+            if st == 4 or time.time() - t0 > 60:
+                fail("preparing")
+            await asyncio.sleep(0.3)
+        mtu = getattr(client, "mtu_size", 23) or 23
+        chunk = max(1, min(508, mtu - 7))
+        print(f"Sending in {chunk}-byte chunks (MTU {mtu})")
+        sent, t0, last_print, last_ack, last_ack_t = 0, time.time(), 0.0, 0, time.time()
+        window = 8 * chunk
+        while sent < len(image):
+            st, err, acked = status["s"]
+            if st == 4:
+                fail("sending")
+            if acked != last_ack:
+                last_ack, last_ack_t = acked, time.time()
+            if sent - acked >= window:
+                if time.time() - last_ack_t > 3:
+                    st, err, acked = await fresh()
+                    if st == 4:
+                        fail("sending")
+                    last_ack_t = time.time()
+                await asyncio.sleep(0.005)
+                continue
+            n = min(chunk, len(image) - sent)
+            await client.write_gatt_char(OTA_DATA, struct.pack("<I", sent) + image[sent:sent + n], response=False)
+            sent += n
+            if time.time() - last_print > 1:
+                rate = acked / max(time.time() - t0, 0.001)
+                left = (len(image) - acked) / rate if rate > 0 else 0
+                print(f"  {acked * 100 // len(image):3d}%  {rate / 1024:5.1f} KiB/s  about {left:4.0f} s left", flush=True)
+                last_print = time.time()
+        t1 = time.time()
+        while (await fresh())[2] < len(image):
+            if status["s"][0] == 4 or time.time() - t1 > 20:
+                fail("finishing the transfer")
+            await asyncio.sleep(0.2)
+        print(f"Sent {len(image)} bytes in {time.time() - t0:.0f} s; verifying...")
+        await client.write_gatt_char(OTA_CONTROL, bytes([0x11]), response=True)
+        t1 = time.time()
+        while True:
+            st = (await fresh())[0]
+            if st == 3:
+                break
+            if st == 4 or time.time() - t1 > 60:
+                fail("verifying")
+            await asyncio.sleep(0.3)
+        print("Verified and committed; the badge is restarting.")
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    # G8: reconnect, check the new firmware, then confirm it so it is kept
+    await asyncio.sleep(6)
+    t0 = time.time()
+    while True:
+        try:
+            client = await connect(args)
+            break
+        except SystemExit:
+            if time.time() - t0 > 120:
+                raise SystemExit("The badge did not come back within 2 minutes. If it stays away, it rolls back "
+                                 "to the previous firmware by itself within 10 minutes.")
+            await asyncio.sleep(3)
+    try:
+        await read_settings(client)
+        info = decode_info(await client.read_gatt_char(INFO))
+        show_info(info)
+        if build and info["build"] != build:
+            raise SystemExit(f"The badge runs build {info['build']}, not {build}: it has rolled back.")
+        await client.write_gatt_char(OTA_CONTROL, bytes([0x13]), response=True)
+        print("Confirmed; waiting for the badge to accept the new firmware (up to about 40 s)...")
+        t0 = time.time()
+        while time.time() - t0 < 90:
+            info = decode_info(await client.read_gatt_char(INFO))
+            if info["image"] == 0:
+                show_info(info)
+                print("Update complete.")
+                return 0
+            await asyncio.sleep(2)
+        show_info(info)
+        raise SystemExit("The badge did not report the new firmware as valid in time.")
+    finally:
+        if client.is_connected:
+            await client.disconnect()
+
+
 async def run(args):
     if args.cmd == "scan":
         badges = await find_badge(args.timeout, args.name)
@@ -263,9 +428,13 @@ async def run(args):
             print("No badge found.")
         return 0
 
+    if args.cmd == "ota":
+        return await run_ota(args)
     client = await connect(args)
     try:
-        if args.cmd == "status":
+        if args.cmd == "info":
+            show_info(decode_info(await client.read_gatt_char(INFO)))
+        elif args.cmd == "status":
             s = decode_status(await client.read_gatt_char(STATUS))
             print(f"mode {s['mode']} ({MODES[s['mode']]}), audio {'connected' if s['connected'] else 'waiting'}"
                   f"{', playing' if s['playing'] else ''}{', muted' if s['muted'] else ''}, volume {s['volume']}")
@@ -318,7 +487,8 @@ async def run(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["status", "get", "set", "mode", "idle", "pads", "reset", "forget", "scan", "selftest"])
+    p.add_argument("cmd", choices=["status", "get", "set", "mode", "idle", "pads", "reset", "forget", "scan", "selftest",
+                                   "info", "ota"])
     p.add_argument("values", nargs="*", help="for set: name=value ...; for mode: a mode name or number")
     p.add_argument("--name", help="badge name or address, when several are in range")
     p.add_argument("--timeout", type=float, default=10.0, help="most seconds to look for the badge (default 10)")
@@ -328,6 +498,8 @@ def main():
         return selftest()
     if args.cmd == "mode" and len(args.values) != 1:
         p.error("mode takes one value, e.g. `mode rainbow`")
+    if args.cmd == "ota" and len(args.values) != 1:
+        p.error("ota takes one firmware file, e.g. `ota badge.bin`")
     if args.cmd == "idle" and len(args.values) != 1:
         p.error("idle takes one value, e.g. `idle twinkle` or `idle cycle`")
     if args.cmd == "set" and not args.values:

@@ -430,3 +430,165 @@ class PadReadings {
   @override
   String toString() => 'PadReadings(raw: $raw, pressed: $pressed, mask: $mask)';
 }
+
+// ---------------------------------------------------------------------------
+// SPEC-OTA: firmware updates over BLE
+// ---------------------------------------------------------------------------
+
+/// INFO characteristic (T1): firmware build and version, image and update state. No encryption needed.
+const String infoCharacteristicUuid = '3be38365-8c57-4f88-8836-1d8f82cade6e';
+
+/// OTA_CONTROL characteristic (T2, T4): commands in, status out (read and notify).
+const String otaControlCharacteristicUuid = '3be38366-8c57-4f88-8836-1d8f82cade6e';
+
+/// OTA_DATA characteristic (T3): offset + chunk, write without response (G2).
+const String otaDataCharacteristicUuid = '3be38367-8c57-4f88-8836-1d8f82cade6e';
+
+/// The app slot size (F1): images must not be larger.
+const int otaSlotSize = 0x1E0000;
+
+/// Largest DATA payload (T3/G9).
+const int otaMaxPayload = 508;
+
+/// At most this many chunks may be sent ahead of the badge's acknowledgement (G2).
+const int otaWindowChunks = 8;
+
+const int otaCommandBegin = 0x10;
+const int otaCommandEnd = 0x11;
+const int otaCommandAbort = 0x12;
+const int otaCommandConfirm = 0x13;
+
+/// OTA states (T4/G3).
+const int otaStateIdle = 0;
+const int otaStateReceiving = 1;
+const int otaStateVerifying = 2;
+const int otaStateDone = 3;
+const int otaStateError = 4;
+const int otaStatePreparing = 5;
+
+/// Error code 2: music must be stopped before an update (G6).
+const int otaErrorPlaying = 2;
+
+/// What each OTA error code means, for the UI (T4/G3).
+const List<String> otaErrorMessages = <String>[
+  'no error',
+  'another phone is updating the badge',
+  'stop the music on the badge first',
+  'the firmware file has the wrong size',
+  'the badge did not understand a command',
+  'a chunk arrived out of order',
+  'writing to the badge\'s flash failed',
+  'the firmware did not arrive intact (checksum mismatch)',
+  'the badge rejected the firmware image',
+  'the Bluetooth link is not encrypted',
+  'the badge\'s current firmware is not confirmed yet; wait a minute and retry',
+  'the update was in the wrong state',
+  'the update timed out',
+  'this phone is not paired with the badge',
+  'data was sent too fast',
+];
+
+String otaErrorMessage(int code) =>
+    code >= 0 && code < otaErrorMessages.length ? otaErrorMessages[code] : 'error $code';
+
+/// INFO (T1), 40 bytes.
+class BadgeInfo {
+  final int build;
+  final int slot;
+
+  /// 0 valid, 1 pending confirmation, 2 unknown (G12).
+  final int imageState;
+  final int otaState;
+  final String version;
+
+  const BadgeInfo({
+    required this.build,
+    required this.slot,
+    required this.imageState,
+    required this.otaState,
+    required this.version,
+  });
+
+  /// Decodes 40 bytes, or returns null for any other length.
+  static BadgeInfo? decode(List<int> bytes) {
+    if (bytes.length != 40) return null;
+    final name = <int>[];
+    for (var i = 8; i < 40 && bytes[i] != 0; i++) {
+      name.add(bytes[i] & 0xFF);
+    }
+    return BadgeInfo(
+      build: (bytes[1] & 0xFF) | (bytes[2] & 0xFF) << 8 | (bytes[3] & 0xFF) << 16 | (bytes[4] & 0xFF) << 24,
+      slot: bytes[5] & 0xFF,
+      imageState: bytes[6] & 0xFF,
+      otaState: bytes[7] & 0xFF,
+      version: String.fromCharCodes(name),
+    );
+  }
+}
+
+/// OTA status (T4), 6 bytes: state, error, bytes received.
+class OtaStatus {
+  final int state;
+  final int error;
+  final int received;
+
+  const OtaStatus(this.state, this.error, this.received);
+
+  static OtaStatus? decode(List<int> bytes) {
+    if (bytes.length != 6) return null;
+    return OtaStatus(
+      bytes[0] & 0xFF,
+      bytes[1] & 0xFF,
+      (bytes[2] & 0xFF) | (bytes[3] & 0xFF) << 8 | (bytes[4] & 0xFF) << 16 | (bytes[5] & 0xFF) << 24,
+    );
+  }
+
+  @override
+  String toString() => 'OtaStatus(state: $state, error: $error, received: $received)';
+}
+
+void _putU32(Uint8List out, int at, int v) {
+  out[at] = v & 0xFF;
+  out[at + 1] = (v >> 8) & 0xFF;
+  out[at + 2] = (v >> 16) & 0xFF;
+  out[at + 3] = (v >> 24) & 0xFF;
+}
+
+/// BEGIN (T2): 0x10, size, SHA-256, build.
+Uint8List otaBeginPacket(int size, List<int> sha256, int build) {
+  final out = Uint8List(41);
+  out[0] = otaCommandBegin;
+  _putU32(out, 1, size);
+  out.setRange(5, 37, sha256);
+  _putU32(out, 37, build);
+  return out;
+}
+
+/// DATA (T3): offset, payload.
+Uint8List otaDataPacket(int offset, List<int> payload) {
+  final out = Uint8List(4 + payload.length);
+  _putU32(out, 0, offset);
+  out.setRange(4, out.length, payload);
+  return out;
+}
+
+/// The bundled firmware's manifest (V1): `{build, version, size, sha256}`.
+class FirmwareManifest {
+  final int build;
+  final String version;
+  final int size;
+  final String sha256;
+
+  const FirmwareManifest({required this.build, required this.version, required this.size, required this.sha256});
+
+  factory FirmwareManifest.fromJson(Map<String, dynamic> j) => FirmwareManifest(
+        build: j['build'] as int,
+        version: j['version'] as String,
+        size: j['size'] as int,
+        sha256: j['sha256'] as String,
+      );
+
+  List<int> get sha256Bytes => <int>[
+        for (var i = 0; i < 64; i += 2) int.parse(sha256.substring(i, i + 2), radix: 16),
+      ];
+}

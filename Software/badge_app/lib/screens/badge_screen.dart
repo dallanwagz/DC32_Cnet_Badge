@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../badge_link.dart';
 import '../protocol.dart';
+import 'firmware_section.dart';
 
 /// The four LED modes of the badge, in settings order (P4 byte 1).
 const List<String> ledModeNames = <String>[
@@ -26,9 +27,21 @@ const List<String> padNames = <String>[
 /// The badge screen: header from STATUS plus the Lights, Pads and Settings
 /// tabs (A4).
 class BadgeScreen extends StatefulWidget {
-  const BadgeScreen({super.key, required this.link, required this.settings});
+  const BadgeScreen({
+    super.key,
+    required this.link,
+    required this.settings,
+    this.firmwareLoader = loadBundledFirmware,
+    this.otaSleep,
+  });
 
   final BadgeLink link;
+
+  /// Where the bundled firmware comes from (tests inject one).
+  final BundledFirmwareLoader firmwareLoader;
+
+  /// Tests inject a no-wait sleep for the update's pauses.
+  final Future<void> Function(Duration)? otaSleep;
 
   /// SETTINGS value read before this screen was opened.
   final BadgeSettings settings;
@@ -565,6 +578,8 @@ class _BadgeScreenState extends State<BadgeScreen>
           onPressed: _forgetAllPhones,
           child: const Text('Forget all phones'),
         ),
+        const SizedBox(height: 24),
+        FirmwareSection(link: widget.link, loader: widget.firmwareLoader, sleep: widget.otaSleep),
       ],
     );
   }

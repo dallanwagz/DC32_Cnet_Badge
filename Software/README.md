@@ -9,6 +9,19 @@ minutes each). Hold Fwd or Rwd for about a second to step through them; while mu
 changes the music mode. Speed, minutes per animation and brightness are settings (app or `badgectl`).
 Connecting or disconnecting audio shows a one-second cyan or blue flash. Spec: `led_fx_tests/SPEC-IDLE.md`.
 
+## Updating the firmware from the phone (OTA)
+
+The app carries the matching badge firmware and installs it over Bluetooth: Settings tab, Badge firmware,
+Update badge firmware (stop music first; about 2 minutes). The badge writes the new image to its spare slot,
+checks it (SHA-256, ESP-IDF image check, read-back), restarts into it, and keeps it only after the app
+reconnects and confirms; otherwise it returns to the previous firmware within 10 minutes. From a Mac:
+`./badgectl.py ota ../badge_app/assets/firmware/badge.bin`. Spec: `led_fx_tests/SPEC-OTA.md`.
+
+To make a release: `tools/bundle_firmware.sh` (bumps FW_BUILD in `fw_version.h`, builds with the pinned
+toolchain and the `min_spiffs` partition scheme, and writes `badge_app/assets/firmware/badge.bin` and
+`badge.json`), then build the app. The partition scheme has two 1.9 MB app slots; a badge still on the old
+layout needs one USB flash with `PartitionScheme=min_spiffs` first (settings and pairings are kept).
+
 ## Changing settings over Bluetooth
 
 The firmware offers a BLE service for the LED mode, brightness, animation speeds, volume step and
@@ -33,3 +46,4 @@ Do the same for `test_t2`, `test_c` and `acceptance_test`. For `test_s`, `accept
 `acceptance_idle_test`, link both
 `../DC32_Cnet_Badge/badge_settings.cpp` and `../DC32_Cnet_Badge/led_fx.cpp`. The `acceptance_*` files test
 the rules in `SPEC.md` and `SPEC-BLE.md` and were written separately from the code.
+`acceptance_ota_test` builds with `../DC32_Cnet_Badge/badge_ota.cpp` alone.
