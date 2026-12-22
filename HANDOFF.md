@@ -88,7 +88,7 @@ cd Software/led_fx_tests; S=../DC32_Cnet_Badge
 for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes; do
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 75 app tests
+cd ../badge_app && flutter analyze && flutter test        # 76 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -132,7 +132,7 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 |---|---|---|
 | `DC32_Cnet_Badge.ino` | Sketch: setup/loop, pads, audio callbacks, BLE GATT server, settings persistence, LEDs out | no (hardware) |
 | `led_fx.h/.cpp` | LED renderer: music modes (gradient, classic, rainbow, comets, spectrum, bass pulse, mirror), 8 idle animations, overlays, pairing and link pictures. Pure C++ | yes |
-| `audio_bands.h/.cpp` | 8-band spectrum of the decoded audio, fixed point (`SPEC.md` F1..F12, Y1..Y10). Runs in the A2DP callback only while a band mode is showing. Pure C++ | yes |
+| `audio_bands.h/.cpp` | 8-band spectrum of the decoded audio, fixed point (`SPEC.md` F1..F12, Y1..Y12). Runs in the A2DP callback only while a band mode is showing. Pure C++ | yes |
 | `badge_settings.h/.cpp` | Settings blob encode/decode (protocol v2, v1 accepted), STATUS/PADS encoders, pairing gate. Pure C++ | yes |
 | `badge_ota.h/.cpp` | OTA transfer state machine and SHA-256. Pure C++ behind an `OtaFlash` interface | yes |
 | `ota_service.h/.cpp` | ESP-IDF glue: OTA characteristics, OTA task, health check and rollback, LED progress | no (hardware) |

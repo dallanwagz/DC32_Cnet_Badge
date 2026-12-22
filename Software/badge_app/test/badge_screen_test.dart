@@ -67,6 +67,36 @@ void main() {
     expect(link.storedSettings.mode, 2);
   });
 
+  // SPEC.md Y12: older firmware turns a mode it does not have into Gradient
+  testWidgets('only the modes the badge reports can be chosen', (tester) async {
+    BadgeStatus withModes(int modes) => BadgeStatus(
+          protoVersionValue: protoVersion,
+          mode: 0,
+          a2dpConnected: false,
+          playing: false,
+          muted: false,
+          volume: 0,
+          pairingSecondsLeft: 0,
+          modes: modes,
+          idleAnimations: 8,
+          idleAnim: 0,
+        );
+    final link = FakeBadgeLink(status: withModes(4));
+    addTearDown(link.close);
+    await _pumpBadge(tester, link);
+    expect(find.byKey(const Key('mode-card-3')), findsOneWidget);
+    expect(find.byKey(const Key('mode-card-4')), findsNothing);
+    expect(find.text('Spectrum'), findsNothing);
+
+    // A badge with more modes than this app knows shows the ones it has names for
+    link.pushStatus(withModes(9));
+    await _settle(tester);
+    expect(find.byKey(const Key('mode-card-7')), findsNothing);
+    await tester.tap(find.byKey(const Key('mode-card-6')));
+    await _settle(tester);
+    expect(link.settingsWrites.last[1], 6);
+  });
+
   // SPEC-IDLE K1: the idle animation cards and sliders
   testWidgets('tapping the Fire idle card writes idleAnim 5 in a 20-byte value', (tester) async {
     final link = FakeBadgeLink();

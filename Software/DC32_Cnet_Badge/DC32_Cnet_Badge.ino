@@ -138,12 +138,14 @@ uint16_t audioPeak = 0;      // guarded by audioPeakMux
 uint16_t audioBassPeak = 0;  // guarded by audioPeakMux, low-passed peak
 uint8_t audioBands[bands::NUM_BANDS] = {};  // guarded by audioPeakMux, band levels (SPEC F8)
 bool audioBandsFresh = false;               // guarded by audioPeakMux
-uint32_t audioBandsSession = 0;             // guarded by audioPeakMux, which session they belong to
+uint32_t audioBandsTag = 0;                 // guarded by audioPeakMux, the bandsGeneration they belong to
 uint32_t audioCbMaxUs = 0;     // guarded by audioPeakMux, callback cost since the last debug line (I22)
 uint32_t audioCbMaxBytes = 0;  // guarded by audioPeakMux
 uint32_t audioCbCount = 0;     // guarded by audioPeakMux
-// Written by loop(): 0 = no band analysis, else a number that changes each time it is switched on (Y3)
-std::atomic<uint32_t> bandsSession(0);
+std::atomic<bool> bandsWanted(false);  // written by loop(): a band mode is showing music (I20)
+// Goes up whenever the audio before and after must not mix: analysis switched on (loop()), or the stream or
+// connection changed state (Bluetooth callbacks). The analyser then starts afresh (Y11).
+std::atomic<uint32_t> bandsGeneration(0);
 bands::Analyzer bandAnalyzer;  // only the Bluetooth task touches it
 std::atomic<int> avrcPlayStatus(-1);  // esp_avrc_playback_stat_t, -1 = phone hasn't said
 // Until the phone or a pad sets a volume, the library reports 0 but plays at
@@ -238,31 +240,25 @@ void audioLevelReader(const uint8_t *data, uint32_t len) {
 	if (peak > 32767) peak = 32767;
 	if (bassPeak > 32767) bassPeak = 32767;
 
-	// The spectrum, only while a mode shows it (I20). A new session or sample rate starts it afresh.
-	static uint32_t seenSession = 0;
-	static uint32_t seenRate = 0;
+	// The spectrum, only while a mode shows it (I20). A new generation or sample rate starts it afresh (Y11).
 	uint8_t levels[bands::NUM_BANDS];
 	int ticks = 0;
-	const uint32_t session = bandsSession;
-	if (session != 0) {
-		const uint32_t rate = a2dp_sink.sample_rate();
-		if (session != seenSession || rate != seenRate) {
-			bandAnalyzer.reset(rate);
-			seenSession = session;
-			seenRate = rate;
-		}
+	uint32_t generation = 0;
+	if (bandsWanted) {
+		generation = bandsGeneration;  // read after bandsWanted: loop() raises it first
+		bandAnalyzer.sync(generation, a2dp_sink.sample_rate());
 		ticks = bandAnalyzer.process(samples, count / 2, levels);
 	}
 	const uint32_t tookUs = micros() - startedAt;
 
 	portENTER_CRITICAL(&audioPeakMux);
 	if (ticks > 0) {
-		const bool merge = audioBandsFresh && audioBandsSession == session;
+		const bool merge = audioBandsFresh && audioBandsTag == generation;
 		for (int i = 0; i < bands::NUM_BANDS; i++) {
 			if (!merge || levels[i] > audioBands[i]) audioBands[i] = levels[i];
 		}
 		audioBandsFresh = true;
-		audioBandsSession = session;
+		audioBandsTag = generation;
 	}
 	if (tookUs > audioCbMaxUs) audioCbMaxUs = tookUs;
 	if (len > audioCbMaxBytes) audioCbMaxBytes = len;
@@ -285,6 +281,13 @@ void connectionStateChanged(esp_a2d_connection_state_t state, void *) {
 	if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
 		avrcPlayStatus = -1;
 	}
+	bandsGeneration++;
+}
+
+// The stream started, stopped or was suspended. The phone may keep reporting "playing" throughout, and it can all
+// happen between two LED frames, so loop() cannot be the one to notice (Y11).
+void audioStateChanged(esp_a2d_audio_state_t, void *) {
+	bandsGeneration++;
 }
 
 
@@ -907,7 +910,7 @@ void updateLeds(uint32_t now) {
 	audioPeak = 0;
 	audioBassPeak = 0;
 	bool bandsFresh = audioBandsFresh;
-	uint32_t bandsFrom = audioBandsSession;
+	uint32_t bandsTag = audioBandsTag;
 	audioBandsFresh = false;
 	memcpy(newBands, audioBands, sizeof(newBands));
 	portEXIT_CRITICAL(&audioPeakMux);
@@ -921,20 +924,14 @@ void updateLeds(uint32_t now) {
 	in.muted = muted;
 	in.volume = (uint8_t)currentVolume();
 
-	// Switch the band analysis on and off with what is shown (I20, Y3)
+	// Switch the band analysis on and off with what is shown (I20, Y11)
 	static bands::Hold bandHold;
-	static uint32_t lastSession = 0;
 	const bool wantBands = ledfx::modeUsesBands(renderer.mode()) && in.connected && in.playing && !in.muted;
-	uint32_t session = bandsSession;
-	if (wantBands != (session != 0)) {
-		if (wantBands) {
-			if (++lastSession == 0) lastSession = 1;
-			bandHold.clear();
-		}
-		session = wantBands ? lastSession : 0;
-		bandsSession = session;
+	if (wantBands != bandsWanted) {
+		if (wantBands) bandsGeneration++;  // before bandsWanted, so the callback sees both
+		bandsWanted = wantBands;
 	}
-	bandHold.update(bandsFresh && session != 0 && bandsFrom == session, newBands, now, in.bands);
+	bandHold.update(bandsFresh && wantBands, bandsTag, bandsGeneration, newBands, now, in.bands);
 
 	ledfx::Rgb frame[ledfx::NUM_LEDS];
 	renderer.render(in, frame);
@@ -1021,7 +1018,7 @@ void debug(uint32_t now) {
 		bleServer != nullptr ? bleServer->getConnectedCount() : 0,
 		(int)pairingGate.secondsLeft(now),
 		(int)esp_ble_get_bond_device_num(), (int)otasvc::otaState(), (int)otasvc::imageState(), FW_VERSION,
-		(unsigned)cbUs, (unsigned)cbBytes, (unsigned)cbCount, bandsSession.load() != 0 ? 1 : 0);
+		(unsigned)cbUs, (unsigned)cbBytes, (unsigned)cbCount, bandsWanted.load() ? 1 : 0);
 #endif
 }
 
@@ -1065,6 +1062,7 @@ void setup() {
 	a2dp_sink.set_stream_reader(audioLevelReader, true);
 	a2dp_sink.set_avrc_rn_playstatus_callback(playStatusChanged);
 	a2dp_sink.set_on_connection_state_changed(connectionStateChanged);
+	a2dp_sink.set_on_audio_state_changed(audioStateChanged);
 	a2dp_sink.set_on_volumechange(remoteVolumeChanged);
 	a2dp_sink.start(BT_DEVICE_NAME);
 

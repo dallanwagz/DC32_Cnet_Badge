@@ -41,7 +41,7 @@ inline int bitReverse7(int v) {
 
 }  // namespace
 
-Analyzer::Analyzer() {
+Analyzer::Analyzer() : synced_(false), generation_(0) {
   for (int i = 0; i <= 64; ++i) {
     int16_t s = kQuarterSine[i];
     sin_[i] = s;
@@ -77,6 +77,15 @@ void Analyzer::reset(uint32_t sampleRate) {
   lowNew_ = 0;
   ref_ = REF_MIN;
   refAcc_ = 0;
+}
+
+bool Analyzer::sync(uint32_t generation, uint32_t sampleRate) {
+  if (sampleRate == 0) sampleRate = 44100u;
+  if (synced_ && generation == generation_ && sampleRate == rate_) return false;
+  synced_ = true;
+  generation_ = generation;
+  reset(sampleRate);
+  return true;
 }
 
 uint32_t Analyzer::sampleRate() const { return rate_; }
@@ -200,16 +209,15 @@ int Analyzer::process(const int16_t *stereo, uint32_t frames, uint8_t out[NUM_BA
   return ticks;
 }
 
-Hold::Hold() { clear(); }
+Hold::Hold() : valid_(false), generation_(0), at_(0) { memset(last_, 0, sizeof(last_)); }
 
-void Hold::clear() {
-  valid_ = false;
-  at_ = 0;
-  memset(last_, 0, sizeof(last_));
-}
-
-void Hold::update(bool fresh, const uint8_t in[NUM_BANDS], uint32_t nowMs, uint8_t out[NUM_BANDS]) {
-  if (fresh) {
+void Hold::update(bool fresh, uint32_t tag, uint32_t generation, const uint8_t in[NUM_BANDS], uint32_t nowMs,
+                  uint8_t out[NUM_BANDS]) {
+  if (generation != generation_) {
+    generation_ = generation;
+    valid_ = false;
+  }
+  if (fresh && tag == generation) {
     valid_ = true;
     at_ = nowMs;
     memcpy(last_, in, NUM_BANDS);

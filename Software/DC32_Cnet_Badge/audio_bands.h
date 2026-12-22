@@ -1,5 +1,5 @@
 #pragma once
-// Eight-band spectrum analysis of the decoded audio (SPEC.md, rules F1..F12, Y1..Y5).
+// Eight-band spectrum analysis of the decoded audio (SPEC.md, rules F1..F12, Y1..Y12).
 // Pure C++11: no Arduino, no allocation, no float. Runs in the A2DP data callback.
 #include <stdint.h>
 
@@ -12,6 +12,9 @@ class Analyzer {
 public:
   Analyzer();                          // same as reset(44100)
   void reset(uint32_t sampleRate);     // forget all audio and levels; 0 means 44100
+  // Call before process(): resets if the generation or the rate differs from the last sync (Y11). Returns whether
+  // it did.
+  bool sync(uint32_t generation, uint32_t sampleRate);
   uint32_t sampleRate() const;
   // Feeds interleaved stereo. Returns the number of ticks completed (F5). If > 0, out[i] is the highest level
   // of band i over those ticks; if 0, out is not written.
@@ -30,6 +33,8 @@ private:
   void highBlock();
   void tick(uint8_t level[NUM_BANDS]);
 
+  bool synced_;
+  uint32_t generation_;
   uint32_t rate_;
   int decim_;                          // D (F2)
   int cicShift_;                       // 3 * log2 D (F3)
@@ -53,14 +58,17 @@ private:
   int32_t re_[M], im_[M];              // work space
 };
 
-// The loop() side: turns "a new result, sometimes" into a value for every LED frame (F10).
+// The loop() side: turns "a new result, sometimes" into a value for every LED frame (F10). `tag` is the generation
+// the result was made in and `generation` the current one: a change forgets the held value, and a result with
+// another tag is ignored (Y11).
 class Hold {
 public:
   Hold();
-  void clear();                        // back to a new Hold (Y3)
-  void update(bool fresh, const uint8_t in[NUM_BANDS], uint32_t nowMs, uint8_t out[NUM_BANDS]);
+  void update(bool fresh, uint32_t tag, uint32_t generation, const uint8_t in[NUM_BANDS], uint32_t nowMs,
+              uint8_t out[NUM_BANDS]);
 private:
   bool valid_;
+  uint32_t generation_;
   uint32_t at_;
   uint8_t last_[NUM_BANDS];
 };

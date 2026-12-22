@@ -305,20 +305,52 @@ static void testHold() {
   uint8_t out[8];
   Hold h;
   const uint32_t t0 = 0xFFFFFFF0u;
-  h.update(false, in, t0, out);
+  h.update(false, 0, 0, in, t0, out);
   CHECK(memcmp(out, zero, 8) == 0, "0 before the first result");
-  h.update(true, in, t0, out);
+  h.update(true, 0, 0, in, t0, out);
   CHECK(memcmp(out, in, 8) == 0, "fresh result");
-  h.update(false, zero, t0 + 99, out);
+  h.update(false, 0, 0, zero, t0 + 99, out);
   CHECK(memcmp(out, in, 8) == 0, "held for 99 ms, across the wrap");
-  h.update(false, zero, t0 + 100, out);
+  h.update(false, 0, 0, zero, t0 + 100, out);
   CHECK(memcmp(out, zero, 8) == 0, "stale at 100 ms");
-  h.update(false, zero, t0 + 5, out);
+  h.update(false, 0, 0, zero, t0 + 5, out);
   CHECK(memcmp(out, zero, 8) == 0, "stale stays stale");
-  h.update(true, in, 1000, out);
-  h.clear();
-  h.update(false, in, 1001, out);
-  CHECK(memcmp(out, zero, 8) == 0, "clear forgets");
+}
+
+// Y11: a stream that stops and restarts at the same rate, unseen by loop(), must start afresh
+static void testRestart() {
+  gTest = "Y11 restart";
+  Pcm loud(2 * 4096), quiet(2 * 4096);
+  addSine(loud, 83, 44100, 32000);
+  addSine(quiet, 2291, 44100, 200);      // about 44 dB quieter, another band
+  Analyzer a, fresh, kept;
+  uint8_t v[8], want[8], stale[8], out[8];
+  CHECK(a.sync(7, 44100), "the first sync resets");
+  CHECK(!a.sync(7, 44100), "same generation and rate: no reset");
+  a.process(&loud[0], 4096, v);
+  kept.sync(7, 44100);
+  kept.process(&loud[0], 4096, stale);
+
+  Hold h;
+  h.update(true, 7, 7, v, 1000, out);
+  CHECK(out[0] == 255, "the old stream is showing");
+  h.update(true, 7, 8, v, 1001, out);    // restarted; a result of the old stream was still waiting
+  for (int i = 0; i < 8; ++i) CHECK(out[i] == 0, "held and pending results of the old stream are dropped");
+
+  CHECK(a.sync(8, 44100), "a new generation resets");
+  fresh.reset(44100);
+  a.process(&quiet[0], 2048, v);
+  fresh.process(&quiet[0], 2048, want);
+  CHECK(memcmp(v, want, 8) == 0 && a.reference() == fresh.reference(), "as if the analyser were new");
+  CHECK(v[5] > 0 && v[0] == 0, "the quiet restart shows its own band");
+  kept.sync(7, 44100);
+  kept.process(&quiet[0], 2048, stale);
+  CHECK(stale[0] > 0 && stale[5] == 0, "without the new generation it would not (the bug this rule fixes)");
+  h.update(true, 8, 8, v, 1020, out);
+  CHECK(memcmp(out, v, 8) == 0, "results of the new stream are shown");
+
+  CHECK(a.sync(8, 48000) && a.sampleRate() == 48000, "a new rate resets");
+  CHECK(a.sync(8, 0) && !a.sync(8, 44100), "rate 0 is 44100");
 }
 
 int main() {
@@ -331,6 +363,7 @@ int main() {
   testExtremes();
   testReset();
   testHold();
+  testRestart();
   printf("%d passed, %d failed\n", gPass, gFail);
   return gFail ? 1 : 0;
 }

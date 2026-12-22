@@ -396,7 +396,8 @@ class _BadgeScreenState extends State<BadgeScreen>
           spacing: 12,
           runSpacing: 12,
           children: <Widget>[
-            for (var i = 0; i < ledModeNames.length; i++)
+            // Only the modes this badge has (SPEC.md Y12); every firmware has the first four
+            for (var i = 0; i < ledModeNames.length && i < (_status?.modes ?? 4); i++)
               _ModeCard(
                 key: Key('mode-card-$i'),
                 name: ledModeNames[i],

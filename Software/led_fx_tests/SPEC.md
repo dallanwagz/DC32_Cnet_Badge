@@ -381,3 +381,14 @@ public:
 
   Host comparison (`bench_bands.cpp`): this module costs about the same as a Goertzel bank with one 43 Hz wide bin per
   band, which misses most of the spectrum, and far less than one that covers every bin.
+- Y11 (replaces Y3; from the review of the pull request) loop() cannot see every restart: a same-rate suspend and restart
+  while the phone still reports "playing", or one that fits between two LED frames, would keep the old windows,
+  filter state and reference, and hide a quieter restart until the reference had fallen. So there are two atomics.
+  `bandsWanted` (I20) is written by loop() only. `bandsGeneration` is raised by loop() just before bandsWanted turns true,
+  and by the A2DP audio-state and connection-state callbacks on every change. The data callback reads bandsWanted, then
+  the generation, and calls `Analyzer::sync(generation, rate)`, which resets when either differs from the last sync.
+  Results carry their generation. `Hold::update(fresh, tag, generation, in, nowMs, out)` forgets its value when the
+  generation changes and ignores a result whose tag is not the current generation. The library delivers state changes
+  through a queue, so a reset can come slightly after the first audio of the new stream; that audio is then dropped from
+  the analysis, never from playback.
+- Y12 (app) The mode cards are the first min(STATUS[7], known names) modes, or the first four while no STATUS has been read.
