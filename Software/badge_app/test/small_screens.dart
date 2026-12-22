@@ -61,6 +61,10 @@ void smallScreenTests(Size size) {
       ('Calibration', <String>['tab-device', 'row-pads', 'calibrate-button']),
       ('Volume step', <String>['tab-device', 'row-volume-step']),
       ('Sleep timer', <String>['tab-device', 'row-sleep']),
+      ('Dim when idle, never', <String>['tab-device', 'row-dim']),
+      ('Dim when idle, chosen', <String>['tab-device', 'row-dim', 'dim-after-60']),
+      ('Palette editor, from Original', <String>['tab-studio', 'palette-own']),
+      ('Palette editor, color removed', <String>['tab-studio', 'palette-own', 'color-remove']),
       ('Paired phones', <String>['tab-device', 'row-phones']),
       ('Forget', <String>['tab-device', 'row-phones', 'forget-phones-button']),
       ('Firmware', <String>['tab-device', 'row-firmware']),
@@ -88,6 +92,29 @@ void smallScreenTests(Size size) {
       _check(tester, 'reconnecting');
       await settle(tester, 21000);
       _check(tester, 'offline');
+    });
+
+    for (final stops in <int>[1, maxPaletteStops]) {
+      testWidgets('Own palette of $stops: Studio, editor and presets, $on', (tester) async {
+        final link = _badge()
+          ..setStoredSettings(BadgeSettings(beatFlash: true)
+            ..activePalette = <int>[0x20C0FF, 0xB020FF, 0xFF6020, 0x30FF40].take(stops).toList());
+        await pumpApp(tester, link, store: _store(), size: size, textScale: scale);
+        await tapKey(tester, 'tab-studio');
+        await _lookThrough(tester, 'Studio');
+        await tapKey(tester, 'palette-edit');
+        expect(find.byKey(Key('color-${stops - 1}')), findsOneWidget);
+        await _lookThrough(tester, 'editor');
+      });
+    }
+
+    testWidgets('Live, lights resting, $on', (tester) async {
+      final link = FakeBadgeLink(badges: const <FoundBadge>[badgeA], status: status(playing: false));
+      await pumpApp(tester, link, size: size, textScale: scale);
+      link.pushPlayerState(const PlayerState(capabilities: PlayerState.allCapabilities, lightsOff: true));
+      await settle(tester);
+      expect(find.text('Lights resting'), findsOneWidget);
+      await _lookThrough(tester, 'resting');
     });
 
     testWidgets('Update, running and done, $on', (tester) async {

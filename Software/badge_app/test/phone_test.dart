@@ -262,6 +262,47 @@ void main() {
       expect(link.disconnectCount, drops + 1);
     });
 
+    testWidgets('a palette still being dragged is sent whole before the badge is let go (SRA2, SPEC-V3 A35)',
+        (tester) async {
+      final link = _badge()..setStoredSettings(BadgeSettings()..activePalette = <int>[0xFF0000, 0x00FF00]);
+      await pumpApp(tester, link);
+      await tapKey(tester, 'tab-studio');
+      await tapKey(tester, 'palette-edit');
+      final slider = find.byKey(const Key('color-hue-slider'));
+      await tester.ensureVisible(slider);
+      await tester.pump();
+      final finger = await tester.startGesture(tester.getCenter(slider));
+      for (var i = 0; i < 4; i++) {
+        await finger.moveBy(const Offset(15, 0));
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      leaveApp(tester);
+      await settle(tester, 300);
+      final sent = link.storedSettings.activePalette;
+      expect(sent, hasLength(2));
+      expect(sent.first, isNot(0xFF0000));
+      expect(sent.last, 0x00FF00);
+      await finger.up();
+      returnToApp(tester);
+      await settle(tester);
+      expect(link.storedSettings.activePalette, sent);
+    });
+
+    testWidgets('resting lights wake when the person comes back (SPEC-V3 VA11)', (tester) async {
+      final link = FakeBadgeLink(badges: const <FoundBadge>[badgeA], status: status(playing: false));
+      await pumpApp(tester, link);
+      link.pushPlayerState(const PlayerState(capabilities: PlayerState.allCapabilities, lightsOff: true));
+      await settle(tester);
+      expect(find.text('Lights resting'), findsOneWidget);
+      leaveApp(tester);
+      await settle(tester, 5000);
+      expect(link.playerState.lightsOff, isTrue);
+      returnToApp(tester);
+      await settle(tester);
+      expect(find.text('Lights resting'), findsNothing);
+      expect(find.text('Connected'), findsOneWidget);
+    });
+
     testWidgets('a badge that does not answer is let go after 2 s; coming back sooner keeps the link',
         (tester) async {
       final link = _badge();

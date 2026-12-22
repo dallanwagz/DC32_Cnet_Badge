@@ -317,3 +317,5 @@ of quota; these override SR1..SR17):
   touch. They are removed by the manifest merger. `tool/check_android_release.sh` checks the merged result.
 - SRA10 (SR4) `unknown` after a known value changes nothing (iOS reports it while Bluetooth restarts).
 - SRA11 (PA13) `scan()` no longer reports Bluetooth problems; it waits until Bluetooth is ready.
+- SRA12 (SR12, SR13; SPEC-V3 VA11, A35) Returning to the app is a new connection, so it also wakes lights that were dimmed while
+  idle. A palette being dragged when the app goes to the background is sent whole, as one value.
