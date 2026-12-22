@@ -8,7 +8,7 @@
 namespace player {
 
 // N2, N3
-const int STATE_LEN = 9;
+const int STATE_LEN = 10;
 const uint32_t CAP_TRANSPORT = 1u << 0;
 const uint32_t CAP_VOLUME = 1u << 1;
 const uint32_t CAP_NOW_PLAYING = 1u << 2;
@@ -27,6 +27,7 @@ struct State {
   uint8_t sleepState;
   uint16_t secondsLeft;
   uint8_t minutesSet;
+  bool lightsOff;       // SPEC-V3 VA12: the idle dimming has the lights off
 };
 void encodeState(const State &s, uint8_t out[STATE_LEN]);
 

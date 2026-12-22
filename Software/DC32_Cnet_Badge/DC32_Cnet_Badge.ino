@@ -795,7 +795,7 @@ void playerLoop(uint32_t now) {
 	if (playersvc::nextCommand(now, &command)) runCommand(command, now);
 
 	if (playersvc::sleepTimer().tick(now, isPlaying()) && a2dp_sink.is_connected()) a2dp_sink.pause();  // N14
-	playersvc::loop(now, a2dp_sink.is_connected());
+	playersvc::loop(now, a2dp_sink.is_connected(), renderer.dimmedOff());
 }
 
 void bleLoop(uint32_t now) {
@@ -849,15 +849,18 @@ void bleLoop(uint32_t now) {
 	portEXIT_CRITICAL(&bleMux);
 
 	if (authPending) {
+		const badge::AuthActions todo = badge::authActions(authSuccess, pairingGate.isOpen(now));
 		for (int i = 0; i < MAX_BLE_LINKS; i++) {
 			if (bleLinks[i].used &&
 					memcmp(bleLinks[i].addr, authAddr, ESP_BD_ADDR_LEN) == 0) {
-				bleLinks[i].encrypted = authSuccess;
+				bleLinks[i].encrypted = todo.encrypted;
 			}
 		}
+		// Only the dimming: a phone that reconnects by itself does not end the sleep timer (SPEC-V3 VA11)
+		if (todo.wakeLights) renderer.wake();
 		// A pairing completed while the gate was open: close the gate and
 		// show the bonded overlay
-		if (authSuccess && pairingGate.isOpen(now)) {
+		if (todo.bonded) {
 			pairingGate.close();
 			pairingOpen = false;
 			renderer.notify(ledfx::EVENT_BONDED, now);

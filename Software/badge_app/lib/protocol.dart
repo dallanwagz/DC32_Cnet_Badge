@@ -714,11 +714,15 @@ class PlayerState {
   /// The minutes the timer was set to; 0 when off.
   final int sleepMinutesSet;
 
+  /// "Dim lights when idle" has faded the idle lights to off (SPEC-V3 VA12). Older firmware does not say.
+  final bool lightsOff;
+
   const PlayerState({
     required this.capabilities,
     this.sleepState = SleepState.off,
     this.sleepSecondsLeft = 0,
     this.sleepMinutesSet = 0,
+    this.lightsOff = false,
   });
 
   /// A badge without the PLAYER characteristic: none of these features (N3).
@@ -739,13 +743,14 @@ class PlayerState {
   bool get hasIdleDim => capabilities & 0x80 != 0;
 
   Uint8List encode() {
-    final out = Uint8List(9);
+    final out = Uint8List(10);
     out[0] = 1;
     _putU32(out, 1, capabilities);
     out[5] = sleepState.index;
     out[6] = sleepSecondsLeft & 0xFF;
     out[7] = (sleepSecondsLeft >> 8) & 0xFF;
     out[8] = sleepMinutesSet;
+    out[9] = lightsOff ? 1 : 0;
     return out;
   }
 
@@ -757,6 +762,7 @@ class PlayerState {
       sleepState: bytes[5] < SleepState.values.length ? SleepState.values[bytes[5]] : SleepState.off,
       sleepSecondsLeft: bytes[6] | bytes[7] << 8,
       sleepMinutesSet: bytes[8],
+      lightsOff: bytes.length > 9 && bytes[9] & 1 != 0,
     );
   }
 

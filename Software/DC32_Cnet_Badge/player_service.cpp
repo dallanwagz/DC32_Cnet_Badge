@@ -173,18 +173,19 @@ BLE2902 *addCccd(BLECharacteristic *chr, bool encrypted) {
   return d;
 }
 
-void updatePlayer(uint32_t now) {
+void updatePlayer(uint32_t now, bool lightsOff) {
   static bool first = true;
   static uint32_t lastStarts = 0;
   static uint32_t notifiedAt = 0;
   static uint8_t value[player::STATE_LEN] = {};
 
-  player::State s = { player::CAPABILITIES, (uint8_t)timer.state(), timer.secondsLeft(now), timer.minutesSet() };
+  player::State s = { player::CAPABILITIES, (uint8_t)timer.state(), timer.secondsLeft(now), timer.minutesSet(),
+    lightsOff };
   uint8_t next[player::STATE_LEN];
   player::encodeState(s, next);
   if (first || timer.starts() != lastStarts || memcmp(next, value, sizeof(next)) != 0) {
     // N17: the countdown alone is worth a notification only once a minute
-    bool notify = first || next[5] != value[5] || next[8] != value[8];
+    bool notify = first || next[5] != value[5] || next[8] != value[8] || next[9] != value[9];
     memcpy(value, next, sizeof(next));
     portENTER_CRITICAL(&mux);
     memcpy(playerValue, next, sizeof(next));
@@ -253,7 +254,7 @@ void begin(BLEService *service) {
   frameCccd = addCccd(frameChar, true);
 
   // Valid values before the first read
-  updatePlayer(millis());
+  updatePlayer(millis(), false);
   updateNowPlaying(millis(), false);
   BLEDevice::setCustomGattsHandler(gattsEvent);
 }
@@ -297,8 +298,8 @@ void sourceConnected() {
 
 player::SleepTimer &sleepTimer() { return timer; }
 
-void loop(uint32_t nowMs, bool sourceConnected) {
-  updatePlayer(nowMs);
+void loop(uint32_t nowMs, bool sourceConnected, bool lightsOff) {
+  updatePlayer(nowMs, lightsOff);
   updateNowPlaying(nowMs, sourceConnected);
 }
 

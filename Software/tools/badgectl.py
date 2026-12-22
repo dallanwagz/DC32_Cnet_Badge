@@ -166,10 +166,11 @@ def player_command(cmd, value=None):
 
 
 def decode_player(data):
-    """SPEC-PLAYER N2: 9 bytes or more -> (capability bits, sleep state, seconds left, minutes set)."""
+    """SPEC-PLAYER N2: 9 bytes or more -> (capability bits, sleep state, seconds left, minutes set, lights
+    resting). Byte 9 is SPEC-V3 VA12; older firmware does not send it."""
     if len(data) < 9 or data[0] == 0:
         return None
-    return struct.unpack("<IBHB", bytes(data[1:9]))
+    return (*struct.unpack("<IBHB", bytes(data[1:9])), len(data) > 9 and bool(data[9] & 1))
 
 
 def decode_now_playing(data):
@@ -200,10 +201,12 @@ def show_now_playing(n):
 
 
 def show_player(p):
-    caps, state, left, minutes = p
+    caps, state, left, minutes, resting = p
     print("supports     " + (", ".join(c for i, c in enumerate(CAPABILITIES) if caps >> i & 1) or "nothing"))
     print(f"sleep timer  {SLEEP_STATES[state] if state < 4 else state}"
           + (f", {left // 60}:{left % 60:02d} left of {minutes} min" if state == 1 else ""))
+    if resting:
+        print("lights       resting (dimmed to off)")
 
 
 def show_settings(v):
@@ -313,7 +316,10 @@ def selftest():
     check("VV3", all(decode(bytes([k]) + bytes(n - 1))[0] == "badLength" for n in (15, 17, 19, 21, 35, 37) for k in (1, 2, 3))
           and decode(b"\x02" + vv1[1:])[0] == decode(b"\x03" + w1[1:])[0] == decode(b"\x03" + v1[1:])[0] == "badVersion")
     check("VV5", encode([2] + v[1:]) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"))
-    check("VV6", decode_player(h("01 FF 00 00 00 00 00 00 00")) == (0xFF, 0, 0, 0) and len(CAPABILITIES) == 8)
+    check("VV6", decode_player(h("01 FF 00 00 00 00 00 00 00")) == (0xFF, 0, 0, 0, False) and len(CAPABILITIES) == 8)
+    vv8 = h("01 FF 00 00 00 00 00 00 00 01")
+    check("VV8", decode_player(vv8) == (0xFF, 0, 0, 0, True) and not decode_player(vv8[:9])[4]
+          and not decode_player(vv8[:9] + b"\xFE")[4])
     v = defaults()
     for kv in (("palette", "#FF0000,00ff7f"), ("beat-flash", "on"), ("dim-after", "5"), ("dim-level", "0")):
         apply_assignment(v, *kv)
@@ -338,9 +344,9 @@ def selftest():
           ([61, 75, 57, 1000, 65535, 0], [True, False, False, False, False, True]))
     # SPEC-PLAYER NV1..NV7
     nv1, nv2 = h("01 1F 00 00 00 00 00 00 00"), h("01 1F 00 00 00 01 08 07 1E")
-    check("NV1", decode_player(nv1) == (0x1F, 0, 0, 0))
-    check("NV2", decode_player(nv2) == (0x1F, 1, 1800, 30))
-    check("NV3", decode_player(nv2 + b"\xAA") == (0x1F, 1, 1800, 30) and decode_player(nv1[:8]) is None
+    check("NV1", decode_player(nv1) == (0x1F, 0, 0, 0, False))
+    check("NV2", decode_player(nv2) == (0x1F, 1, 1800, 30, False))
+    check("NV3", decode_player(nv2 + b"\xAA") == (0x1F, 1, 1800, 30, False) and decode_player(nv1[:8]) is None
           and decode_player(b"\0" + nv1[1:]) is None
           and decode_player(h("01 1F 00 00 80 00 00 00 00"))[0] == 0x8000001F)
     check("NV4", decode_now_playing(h("01 00 00 00 00 00 00 00")) == ("", "", "", 0))
@@ -568,7 +574,7 @@ async def read_player(client, bit=None):
     p = None
     if client.services.get_characteristic(PLAYER) is not None:
         p = decode_player(await client.read_gatt_char(PLAYER))
-    p = p or (0, 0, 0, 0)
+    p = p or (0, 0, 0, 0, False)
     if bit is not None and not p[0] >> bit & 1:
         raise SystemExit(f"This badge's firmware does not support this ({CAPABILITIES[bit]}). Update it first.")
     return p

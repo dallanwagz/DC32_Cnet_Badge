@@ -155,8 +155,16 @@ class BadgeController extends ChangeNotifier {
   /// The badge is showing an idle animation now (L7).
   bool get idleShowing {
     final s = _status;
-    return connected && !player.asleep && s != null && !(s.a2dpConnected && s.playing) && !(s.a2dpConnected && s.muted);
+    return connected && !player.asleep && !player.lightsOff && s != null && _idlePicture(s);
   }
+
+  /// The badge's lights are dark on purpose: asleep, or dimmed to off while idle (SPEC-V3 VA13).
+  bool get lightsResting {
+    final s = _status;
+    return connected && s != null && (player.asleep || player.lightsOff && _idlePicture(s));
+  }
+
+  static bool _idlePicture(BadgeStatus s) => !(s.a2dpConnected && (s.playing || s.muted));
 
   void _changed() {
     if (!_disposed) notifyListeners();

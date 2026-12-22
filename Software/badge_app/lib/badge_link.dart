@@ -636,6 +636,7 @@ class FakeBadgeLink implements BadgeLink {
     if (connectError case final error?) throw error;
     connectedId = id;
     _connectionController.add(true);
+    if (!refusePairing) _wake(sleepTimer: false);
     if (_restartPending) {
       // The fake badge "restarted" into the new image, which waits for CONFIRM (SPEC-OTA G8)
       _restartPending = false;
@@ -665,6 +666,7 @@ class FakeBadgeLink implements BadgeLink {
       throw BadgeLinkException('Bad SETTINGS value: ${decoded.status}');
     }
     _blob = stored.encode(settingsVersion);
+    _wake();
     if (simulatedWriteDelay) {
       await Future<void>.delayed(rereadDelay);
     }
@@ -695,6 +697,7 @@ class FakeBadgeLink implements BadgeLink {
     final encoded = settings.encode(settingsVersion);
     settingsWrites.add(encoded);
     _blob = BadgeSettings.decode(encoded).settings!.encode(settingsVersion);
+    _wake();
   }
 
   /// Like the badge: reset restores the defaults, forget drops the link (P6).
@@ -755,9 +758,7 @@ class FakeBadgeLink implements BadgeLink {
     if (!known || bytes.length != (takesArgument ? 2 : 1)) return;
     if (op == commandSleepStart && bytes[1] == 0) return;
     final s = currentStatus;
-    if (playerState.sleepState == SleepState.fading || playerState.sleepState == SleepState.asleep) {
-      _setSleep(SleepState.off, 0);
-    }
+    _wake();
     switch (op) {
       case commandPlayPause:
         if (s.a2dpConnected) _pushPlayback(playing: !s.playing);
@@ -774,6 +775,22 @@ class FakeBadgeLink implements BadgeLink {
         _setSleep(SleepState.running, bytes[1].clamp(1, maxSleepMinutes));
       case commandSleepCancel:
         _setSleep(SleepState.off, 0);
+    }
+  }
+
+  /// Ends the idle dimming and, unless only a phone connected, a fading or asleep timer (N15, SPEC-V3 VA11).
+  void _wake({bool sleepTimer = true}) {
+    final p = playerState;
+    final asleep = p.sleepState == SleepState.fading || p.sleepState == SleepState.asleep;
+    if (sleepTimer && asleep) {
+      _setSleep(SleepState.off, 0);
+    } else if (p.lightsOff) {
+      pushPlayerState(PlayerState(
+        capabilities: p.capabilities,
+        sleepState: p.sleepState,
+        sleepSecondsLeft: p.sleepSecondsLeft,
+        sleepMinutesSet: p.sleepMinutesSet,
+      ));
     }
   }
 

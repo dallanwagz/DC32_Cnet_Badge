@@ -25,6 +25,9 @@ class LiveScreen extends StatefulWidget {
 class _LiveScreenState extends State<LiveScreen> {
   late final PreviewLedSource _preview = PreviewLedSource(settings: widget.controller.settings);
 
+  /// Shows eight unlit pixels: nothing is ever pushed.
+  final BadgeFrameSource _dark = BadgeFrameSource();
+
   // N21, P6: frames only while this screen can be seen
   late final AppLifecycleListener _lifecycle =
       AppLifecycleListener(onHide: () => _watch(false), onShow: () => _watch(true));
@@ -53,7 +56,7 @@ class _LiveScreenState extends State<LiveScreen> {
   String _eyebrow(BadgeStatus? s, {required bool idle}) {
     final c = widget.controller;
     if (!c.connected || s == null) return 'Not connected';
-    if (c.player.asleep) return 'Asleep';
+    if (c.lightsResting) return 'Resting';
     if (idle) return 'Live · Idle';
     if (!s.a2dpConnected) return 'No music';
     if (s.muted) return 'Muted';
@@ -77,7 +80,11 @@ class _LiveScreenState extends State<LiveScreen> {
     final mode = modeInfo(settings.mode);
     // P7: with the badge's own frames the words follow what the lights show
     final idle = player.framesLive && c.idleShowing && status != null;
-    final title = idle ? shownIdleName(status.idleAnim) : mode.name;
+    final resting = c.lightsResting;
+    final title = resting ? 'Lights resting' : (idle ? shownIdleName(status.idleAnim) : mode.name);
+    final description = resting
+        ? 'Touch a pad or play music to wake them.'
+        : (idle ? 'Your lights while nothing is playing.' : mode.description);
     final card = status != null && status.a2dpConnected && (player.hasTransport || player.hasNowPlaying);
     return ListView(
       key: const PageStorageKey<String>('live'),
@@ -121,13 +128,16 @@ class _LiveScreenState extends State<LiveScreen> {
                     ),
                     ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 190),
-                      child: Text(idle ? 'Your lights while nothing is playing.' : mode.description, style: AppText.secondary),
+                      child: Text(description, style: AppText.secondary),
                     ),
                   ]),
                 ),
               ),
             ),
-            LedMeter(source: player.framesLive ? player.frames : _preview, semanticLabel: '$title on the badge lights'),
+            LedMeter(
+              source: resting ? _dark : (player.framesLive ? player.frames : _preview),
+              semanticLabel: resting ? 'The badge lights are off' : '$title on the badge lights',
+            ),
           ]),
         ),
         LinkGate(

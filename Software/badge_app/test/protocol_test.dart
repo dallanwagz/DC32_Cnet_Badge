@@ -116,6 +116,14 @@ void main() {
       expect([old.hasSleepTimer, old.hasPalette, old.hasBeatFlash, old.hasIdleDim], [true, false, false, false]);
     });
 
+    test('VV8 lights resting; older firmware does not say', () {
+      const vv8 = '01 FF 00 00 00 00 00 00 00 01';
+      expect(PlayerState.decode(hex(vv8))!.lightsOff, isTrue);
+      expect(toHex(const PlayerState(capabilities: 0xFF, lightsOff: true).encode()), vv8);
+      expect(PlayerState.decode(hex(vv8).sublist(0, 9))!.lightsOff, isFalse);
+      expect(PlayerState.decode([...hex(vv8).sublist(0, 9), 0xFE])!.lightsOff, isFalse);
+    });
+
     test('VA4 choosing stops leaves the others alone', () {
       final s = BadgeSettings()..activePalette = [1, 2];
       expect(s.palette, [1, 2, 0xFF2E88, 0xFF9A2E]);

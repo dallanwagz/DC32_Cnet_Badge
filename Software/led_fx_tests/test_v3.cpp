@@ -91,9 +91,20 @@ static void testProtocol() {
   CHECK(eqHex(old, sizeof(old), "02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"), "v2 form");
   gTest = "VV6";
   uint8_t p[player::STATE_LEN];
-  player::State st = { player::CAPABILITIES, player::SLEEP_OFF, 0, 0 };
+  player::State st = { player::CAPABILITIES, player::SLEEP_OFF, 0, 0, false };
   player::encodeState(st, p);
-  CHECK(eqHex(p, sizeof(p), "01 FF 00 00 00 00 00 00 00"), "capability bits");
+  CHECK(eqHex(p, sizeof(p), "01 FF 00 00 00 00 00 00 00 00"), "capability bits");
+  gTest = "VV8";
+  st.lightsOff = true;
+  player::encodeState(st, p);
+  CHECK(eqHex(p, sizeof(p), "01 FF 00 00 00 00 00 00 00 01"), "lights resting");
+
+  gTest = "VA11";
+  for (int k = 0; k < 4; ++k) {
+    AuthActions a = authActions((k & 1) != 0, (k & 2) != 0);
+    CHECK(a.encrypted == ((k & 1) != 0) && a.wakeLights == ((k & 1) != 0), "an encrypted link wakes, a failed one does not");
+    CHECK(a.bonded == (k == 3), "bonded only while pairing is open");
+  }
 
   gTest = "B32 stored";
   uint8_t v3[SETTINGS_LEN];
@@ -430,7 +441,19 @@ static void testDim() {
   c.dimLevel = 0;
   r.setConfig(c);
   r.render(at(0, false), o);
-  CHECK(run(r, &t, 63020, false, o) == 0, "level 0 is dark");
+  CHECK(run(r, &t, 62900, false, o) > 0 && !r.dimmedOff(), "not off before the fade ends (VA12)");
+  CHECK(run(r, &t, 120, false, o) == 0 && r.dimmedOff(), "level 0 is dark");
+  r.wake();
+  CHECK(!r.dimmedOff(), "VA11, VA12: a wake says so at once");
+  CHECK(run(r, &t, 20, false, o) > 200, "and lights up");
+  CHECK(run(r, &t, 63020, false, o) == 0 && r.dimmedOff(), "dark again");
+  r.render(at(t += 20, true), o);
+  CHECK(!r.dimmedOff(), "not while music plays");
+  run(r, &t, 63020, false, o);
+  c.dimLevel = 1;
+  r.setConfig(c);
+  CHECK(!r.dimmedOff(), "dimmed is not off");
+  c.dimLevel = 0;
   c.dimAfterMin = 0;
   r.setConfig(c);
   CHECK(run(r, &t, 20, false, o) > 200, "0 minutes is never");

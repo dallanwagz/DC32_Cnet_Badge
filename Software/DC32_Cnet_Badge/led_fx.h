@@ -94,6 +94,8 @@ public:
   int idleAnim() const;
   // SPEC-V3 Z1: somebody is here, so the idle picture is bright again
   void wake();
+  // SPEC-V3 VA12: the idle picture is dimmed all the way to off
+  bool dimmedOff() const { return dimScale() == 0; }
   void render(const Inputs &in, Rgb out[NUM_LEDS]);
 private:
   // Random colours are kept as their wheel position and looked up when drawn (SPEC-V3 H6)

@@ -431,6 +431,56 @@ void main() {
       expect(title(), 'Animation 12');
     });
 
+    testWidgets('dimmed to off: Live says the lights are resting; dimmed keeps the name (SPEC-V3 VA13)', (tester) async {
+      final link = _badge(now: status(playing: false, idleAnim: 5));
+      await pumpApp(tester, link);
+      String title() => tester.widget<Text>(find.byKey(const Key('hero-title'))).data!;
+      link.pushFrame(LedFrame(List<int>.filled(8, 0x080200)));
+      await settle(tester, 300);
+      expect(title(), 'Fire', reason: 'dimmed, not off');
+
+      const off = PlayerState(capabilities: PlayerState.allCapabilities, lightsOff: true);
+      link
+        ..pushPlayerState(off)
+        ..pushFrame(LedFrame(List<int>.filled(8, 0)));
+      await settle(tester, 300);
+      expect(title(), 'Lights resting');
+      expect(find.text('RESTING'), findsOneWidget);
+      expect(find.bySemanticsLabel(RegExp('The badge lights are off')), findsOneWidget);
+      await tapKey(tester, 'tab-studio');
+      await tapKey(tester, 'segment-idle');
+      expect(find.text('LIVE ON BADGE'), findsNothing);
+      await tapKey(tester, 'tab-live');
+
+      // Music shows its mode at once, whichever of STATUS and PLAYER comes first
+      link.pushStatus(status());
+      await settle(tester, 300);
+      expect(title(), 'Gradient');
+      link.pushStatus(status(playing: false, muted: true));
+      await settle(tester, 300);
+      expect(find.text('RESTING'), findsNothing, reason: 'the muted picture is not dimmed');
+
+      // Any change from the app wakes them
+      link
+        ..pushStatus(status(playing: false, idleAnim: 5))
+        ..pushPlayerState(off);
+      await settle(tester, 300);
+      expect(title(), 'Lights resting');
+      await tapKey(tester, 'mode-card-2');
+      expect(link.playerState.lightsOff, isFalse);
+      expect(find.text('RESTING'), findsNothing);
+    });
+
+    testWidgets('connecting wakes dimmed lights, but not a badge asleep by its timer (SPEC-V3 VA11)', (tester) async {
+      final link = _badge(now: status(playing: false))
+        ..playerState = const PlayerState(
+            capabilities: PlayerState.allCapabilities, sleepState: SleepState.asleep, sleepMinutesSet: 30, lightsOff: true);
+      await pumpApp(tester, link);
+      expect(link.playerState.lightsOff, isFalse);
+      expect(link.playerState.sleepState, SleepState.asleep);
+      expect(find.text('Lights resting'), findsOneWidget);
+    });
+
     testWidgets('sleep timer: set, count down, asleep, wake (P8, PA5)', (tester) async {
       final link = _badge();
       await pumpApp(tester, link);
@@ -447,7 +497,9 @@ void main() {
       await settle(tester, 100);
       expect(find.text('Asleep'), findsOneWidget);
       await tapKey(tester, 'tab-live');
-      expect(find.text('ASLEEP'), findsOneWidget);
+      expect(find.text('RESTING'), findsOneWidget); // SPEC-V3 VA13, was ASLEEP
+      expect(find.text('Lights resting'), findsOneWidget);
+      expect(find.textContaining('Touch a pad'), findsOneWidget);
       await tapKey(tester, 'tab-device');
       await tapKey(tester, 'row-sleep');
       await tester.tap(find.text('Wake the lights'));

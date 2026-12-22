@@ -278,4 +278,9 @@ uint8_t PairingGate::secondsLeft(uint32_t nowMs) {
   return (uint8_t)secs;
 }
 
+AuthActions authActions(bool success, bool pairingOpen) {
+  AuthActions a = { success, success, success && pairingOpen };
+  return a;
+}
+
 }  // namespace badge

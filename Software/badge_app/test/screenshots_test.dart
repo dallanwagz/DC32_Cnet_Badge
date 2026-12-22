@@ -76,6 +76,14 @@ void main() {
     await _shot(tester, '02e-live-older-firmware');
   });
 
+  testWidgets('live: lights resting', (tester) async {
+    final l = link(now: status(playing: false, idleAnim: 5));
+    await pumpApp(tester, l);
+    l.pushPlayerState(const PlayerState(capabilities: PlayerState.allCapabilities, lightsOff: true));
+    await settle(tester);
+    await _shot(tester, '02f-live-resting');
+  });
+
   testWidgets('sleep timer', (tester) async {
     await pumpApp(tester, link());
     await tapKey(tester, 'tab-device');

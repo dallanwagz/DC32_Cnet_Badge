@@ -41,6 +41,9 @@ class PlayerSync {
   bool get asleep => _state.sleepState == SleepState.asleep;
   int get sleepMinutesSet => _state.sleepMinutesSet;
 
+  /// The idle lights are dimmed to off (SPEC-V3 VA12).
+  bool get lightsOff => _state.lightsOff;
+
   // --- Link ----------------------------------------------------------------------------------------------------
 
   /// The badge is connected and paired (P1).

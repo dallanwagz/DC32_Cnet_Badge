@@ -69,4 +69,8 @@ private:
   uint32_t openedAt_;
 };
 
+// What loop() does with the result of a BLE authentication (I12, SPEC-V3 VA11)
+struct AuthActions { bool encrypted, wakeLights, bonded; };
+AuthActions authActions(bool success, bool pairingOpen);
+
 }  // namespace badge

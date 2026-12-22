@@ -169,5 +169,20 @@ The reviewer recomputed VV1..VV7 and found them right.
 - VA8 (B32) `loadStored` returns false when neither key is valid. "settings" is written first: it wins on load, so a power
   cut between the two writes keeps the newest common fields.
 - VA9 (Z2, H9) The subtractions are guarded: below the limit t is 0, and flashMs never goes below 0.
+- VA11 (Z5; coordinator, 2026-12-22) Any valid COMMAND wakes, as Z5 says. A BLE link that becomes encrypted (a paired phone
+  or badgectl connected) wakes the lights too: the callback hands its result to loop() as before (I12), and
+  `badge::authActions(success, pairingOpen)` says what follows. A failed authentication or an open, unencrypted link
+  does nothing. This ends the *dimming* only. A fading or asleep sleep timer stays as it is, because phones reconnect by
+  themselves and that must not light up a dark room; N15 is unchanged.
+- VA12 (Z7, SPEC-PLAYER N2, N17; 2026-12-22) PLAYER is 10 bytes: `[9] lights`, bit 0 = the idle dimming has reached 0, so
+  the idle picture is dark (`Renderer::dimmedOff()`: the dim scale is 0). Other bits are 0 and ignored. It is
+  notified when it changes. Older apps ignore the byte (NV3); a value without it (older firmware) means 0. No capability
+  bit: absent and 0 mean the same.
+- VA13 (A40; amends SPEC-APP P7, P8, PA5) Live says "Resting", "Lights resting" and how to wake them when the badge is
+  asleep, or when bit 0 is set and STATUS says an idle picture is showing. The meter is then dark, with or without
+  badge frames, and Studio does not say "Live on badge". Dimmed but not off keeps the animation's name. The Device row
+  still says "Asleep" for the sleep timer.
+- VV8 PLAYER, caps 0xFF, timer off, lights resting = `01 FF 00 00 00 00 00 00 00 01`; without the last byte, or with `FE`
+  there, it decodes as not resting. NV1, NV2 and VV6 are encoded with a tenth byte `00`.
 - VA10 (V7, found while building) INFO byte 0 (SPEC-OTA T1) carried the same constant; it stays 2 too, so nothing about
   updates changes.

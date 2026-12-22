@@ -88,7 +88,7 @@ cd Software/led_fx_tests; S=../DC32_Cnet_Badge
 for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p test_v3; do
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 258 app tests
+cd ../badge_app && flutter analyze && flutter test        # 262 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -156,8 +156,8 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 - **Settings:** two blobs in Preferences (namespace `ledfx`), saved 2 s after the last change: `settings` (20-byte v2,
   so firmware before v3 can still read it after a rollback) and `settings3` (36-byte v3). On load `settings` wins for
   the fields both have (`SPEC-V3.md` B32). A stored 16-byte v1 blob still loads.
-- **Dim when idle** (`SPEC-V3.md` Z): scales only the idle animation; pads, playback, commands and settings writes wake
-  it (`wakeLights()`). The sleep timer scales the finished frame, so it ranks above.
+- **Dim when idle** (`SPEC-V3.md` Z): scales only the idle animation; pads, playback, commands, settings writes and a
+  phone connecting wake it. PLAYER byte 9 tells the app when it has faded to off. The sleep timer scales the finished frame, so it ranks above.
 
 **Budgets as of build 6:**
 
@@ -181,7 +181,7 @@ One primary service, `3be38360-8c57-4f88-8836-1d8f82cade6e`, advertised every 50
 | `3be38365` | INFO | read | open | 40 B (build, slot, image state, OTA state, version) | SPEC-OTA T1 |
 | `3be38366` | OTA_CONTROL | read, write, notify | encrypted | commands in, 6 B status out | SPEC-OTA T2/T4, G3 |
 | `3be38367` | OTA_DATA | write without response | encrypted | offset + up to 508 B | SPEC-OTA T3, G2 |
-| `3be38368` | PLAYER | read, notify | open | 9 B: capability bits, sleep timer | SPEC-PLAYER N2, N3 |
+| `3be38368` | PLAYER | read, notify | open | 10 B: capability bits, sleep timer, lights resting | SPEC-PLAYER N2, N3, SPEC-V3 VA12 |
 | `3be38369` | NOW_PLAYING | read, notify | encrypted | 8..180 B: duration, title, artist, album | SPEC-PLAYER N5 |
 | `3be3836a` | LED_FRAME | notify | encrypted | 25 B: the 8 pixels shown, at most 10 per second | SPEC-PLAYER N7, N13 |
 
@@ -260,7 +260,7 @@ Behaviour rules: `Software/led_fx_tests/SPEC-APP.md`. Look: `Docs/app-design/DES
 | `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, palettes, storage, pad calibration |
 | `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, LED views and the LED preview |
 | `lib/screens/` | Connect, Live, Studio (palette and its editor, music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
-| `test/` | Protocol vectors, link, screens, player, palettes, updater (258 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
+| `test/` | Protocol vectors, link, screens, player, palettes, updater (262 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
 
 **Building and installing on an iPhone from the command line:**
 
