@@ -90,6 +90,14 @@ Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `F
 - **Tab bar.** Live, Studio, Device. Active is `accent`; 1 px `line` on top.
 - **Link chip.** Top right of Live: dot plus `Connected`, `Reconnecting…` or `Offline`.
 
+## App icon
+
+The badge as a boombox on black, lit LEDs in `accent` with a `text` peak (chosen 2026-12-22 over the LED meter). Its green
+is lighter than the board in the app (`#2B7F48`) so it holds up when small. Below 64 px a simpler drawing is used: four
+plain speakers, LED bars instead of pixels, no pads. The Android themed icon is a one-colour silhouette. `06-icon.png`
+shows the result at real sizes and under Android's masks; `06-icon-proposal.png` is the comparison it was chosen from.
+Drawn by `Software/badge_app/tool/make_icons.py`; rule: SPEC-APP SR2.
+
 ## Behaviour
 
 - **Optimistic controls.** A drag updates the UI and the preview at once. Writes to the badge are
