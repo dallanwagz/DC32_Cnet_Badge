@@ -172,4 +172,66 @@ SPEC-IDLE.md stay true unless a rule here overrides them.
   when the call has ended, or 16 s after BEGIN at the latest. An unanswered call takes about 5 s; both clients wait 60 s for RECEIVING. ABORT, a
   dropped link and starting audio end the update as always. Admission (BEGIN to PREPARING) happens under the lock that loop() holds while it
   begins a call. Vectors: held at +0 and at +15999 ms, no flash call; released, or +16000 ms: begin, RECEIVING; held in RECEIVING: no effect.
-- G17 (amends G5) Between DONE and the restart the badge closes its Classic links (SPEC-PAIR K33). The restart comes after the same 1500 ms, whether that worked or not.
+- G17 (amends G5) Between DONE and the restart the badge closes its Classic links (SPEC-PAIR K33). The restart comes after the same 1500 ms, whether that worked or not. It is not held back for the link: SPEC-PAIR K35 says why that is not
+  needed, and what happens when the link does not close in time.
+
+## Lost links during a transfer (H, G18, G19; 2026-12-22)
+
+What the serial log of 9 transfers shows (builds 8 to 14, one badge, one iPhone next to it):
+
+- H1 Three transfers lost the link with reason 0x08, the supervision timeout: the badge's controller received no valid packet for 6 s. Each time the chunks came steadily,
+  then stopped, and the link went down 6 s after the last "received" line. The phone was back within 0 to 1 s.
+- H2 Two transfers (received by builds 13 and 14) had a silence of 6 to 7 s between two "received" lines near the start and went on. The first then succeeded, the second dropped later.
+  Whether the link or only the data was silent is not in the log.
+- H3 The host stack cannot cause 0x08. An app that stops writing, a full queue, missing credits and a lost notification all leave the controllers exchanging empty or refused
+  packets, and each of those restarts the timeout. Only the controllers or the radio can.
+- H4 Not a long flash operation: the status line came every 0.5 s through all three silences, and with the cache off loop() stands still too. The controller's interrupt runs from
+  IRAM (`CONFIG_BTDM_CTRL_HLI`), an erase yields every 10 ms (`CONFIG_SPI_FLASH_YIELD_DURING_ERASE`), and no chunk was left to write.
+- H5 Not explained by Classic: page scan takes 11.25 ms (22.5 ms interlaced) of every 1.28 s, and a silence of 6 s is 200 connection events in a row. Two drops happened without a
+  Classic link and one with a paused one; no Classic link came or went, and no pairing window was open.
+- H6 Open: a fault inside the closed controller library (`libbtdm_app.a`), or the phone's radio. ESP-IDF 4.4.6 lists "Fixed instant setting for BLE LLC procedures with instants on
+  ESP32"; the pinned core has 4.4.5. If one side changes the channel map or the timing at another moment than the other, both listen in the wrong place until the timeout, and a
+  new link works at once, which fits H1. It is a suspicion: nothing in the log shows such a procedure.
+- H7 A tenth transfer (build 14 to 15) stopped at 10100 bytes with the link up; the owner tapped retry 19 s after BEGIN. 5 s after BEGIN the log has "LE link secure ... known phone" without a
+  "link down" before it. That is the same link: a second one would have its own number, and events are not kept for 8 minutes. The stack raises it whenever encryption starts, also for a
+  key refresh on a running link (`btu_hcif_encryption_key_refresh_cmpl_evt`), and only the phone, as the central, can start that. A phone does so by itself, or because the badge
+  refused a request as not encrypted. In that second case the badge also throws away chunks in silence, since a write without response gets no error (`gatts_process_write_req`), which would
+  fit: chunks from about second 2, the app's status read 3 s after the last progress, re-encryption at second 5. Not proven; "encrypted" in G19 will tell.
+- H8 The errors after the tap were made by the old app, not by the radio. It found RECEIVING from the stopped transfer, its BEGIN was refused (11, G4), it took that state for the answer to BEGIN and sent
+  offset 0 to a transfer that stood at 10100: error 5.
+
+Rules:
+
+- G18 (amends V3, G4, G9) A link lost before the commit does not end the update. The client closes the link, waits 1 s and connects again, at most 5 times with 15 s each, reads
+  SETTINGS (encrypts) and INFO, and then:
+  1. END was sent, in this transfer or an earlier one. While INFO says VERIFYING, ask again every 0.5 s, 30 s at most. OTA state DONE: the badge is about to restart; go on with G8.
+  2. END was sent, INFO has the new build and image state 1: the badge already runs the new image; go on with CONFIRM.
+  3. Otherwise the update starts over with BEGIN at offset 0, at most 3 times (4 transfers). After that it ends with a message that says so and that the badge keeps its firmware.
+  A lost link is: reported by the phone, a call that fails or takes longer than 8 s, or status IDLE during the transfer. With the link up these count the same, and the client closes the link
+  itself: no progress for 10 s (H2 recovered after 7), and the errors that say chunks got lost or late: 5 (offset), 12 (timeout), 14 (overflow). Every other error ends the update as before.
+  If the badge reports a running transfer before BEGIN, the client sends ABORT once, which ends an older transfer of the same link (H8) and is refused for another link's (G4). Then it waits up
+  to 10 s for the badge to notice the end of the old link, and reports E_BUSY after that.
+  Cancel works at every moment; after END it first waits for INFO, because only that tells which firmware the badge keeps, and an image that was committed is confirmed. The app shows "Trying again" while it connects and then "The connection was interrupted, so the update started over. This is try 2 of 4."
+  On the badge nothing changes: it discards the partial image with the link, and verify, commit, confirm and rollback are as before.
+- G19 Serial diagnostics, printed only by loop(). While RECEIVING without a chunk for 1 s, and every further second: one "[ota] quiet for ..." line, one extra status notification
+  (the probe) and one question for the RSSI; the RSSI is also read every 5 s. At the end or the loss of a transfer one summary line. How to read a silence:
+  - "encrypted 0" (-1: not known): the badge refuses the phone's requests and drops its chunks (H7).
+  - "status reads" goes up: the link lives, and the app is there but its chunks do not arrive or it does not send them.
+  - no status reads, and "packets unsent" stays above 0 after the first probe: the probe did not get out, or the stack was not told that it did. With reason 0x08 after it: the link was dead (H6).
+  - no status reads, 0 unsent: the phone's radio takes packets, and the app is silent.
+  - "stack answered" grows beyond 1 s: the badge's Bluetooth task is stuck. If only the age of the RSSI grows (asked every second in a silence): its controller does not answer.
+  - "queue" stays above 0, or "longest flash write" is above 1000 ms: the OTA task or the flash is stuck.
+
+Vectors:
+
+- OV1 Image of 20000 bytes, drops at 12000, 5000 and 19999 bytes: 4 BEGINs, the update succeeds. Four drops: 4 BEGINs, it ends, no commit. On the badge: BEGIN from the new link
+  while the old one still owns a transfer is E_BUSY; after the drop the state is IDLE with 0 bytes, and the new BEGIN starts at 0.
+- OV2 (END sent, restarts so far, INFO build, image state, OTA state; the update installs build 16): (no,0,15,0,0) and (no,2,15,0,0) start over; (no,3,15,0,0) gives up;
+  (yes,0,15,0,0) starts over; (yes,3,15,0,0) gives up; (yes,0,16,0,0) starts over (a reinstall: still the old image); (yes,3,16,1,0) confirms; (yes,3,15,0,3) waits for the
+  restart; (no,0,15,0,3) starts over.
+- OV3 The link drops at END: before the commit, 2 BEGINs; after it, seen while the badge verifies, before or after the restart, 1 BEGIN. All four end with CONFIRM.
+- OV4 Quiet since t: a line at t+1000 and t+2000, none at t+999, t+1001 and t+1999; a chunk starts the count again; a look at t+6100 after a gap gives one line, not six; the same
+  across the wrap of millis().
+- OV5 Of the errors 1 to 14 only 5, 12 and 14 start over. Chunk 3 of the first transfer is lost: error 5, a new link, 2 BEGINs, the update succeeds.
+- OV6 From some chunk on none arrives, the link stays up and status reads work: "Trying again" 10 to 14 s after the start of the stall, 2 BEGINs, the update succeeds. The same at the last chunk.
+- OV7 RECEIVING with 10100 bytes from an older transfer of the same link: ABORT, then BEGIN, and it succeeds at once.

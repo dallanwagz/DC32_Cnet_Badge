@@ -263,4 +263,18 @@ void main() {
     await settleReal(tester);
     await _shot(tester, '05c-update-done');
   });
+
+  testWidgets('update, after a lost link', (tester) async {
+    final l = HalfwayLink()
+      ..infoBuild = 6
+      ..otaDropAt.add(10000);
+    await pumpApp(tester, l, bundle: firmware(size: 40000));
+    await tapKey(tester, 'tab-device');
+    await tapKey(tester, 'ota-update-button');
+    await tapKey(tester, 'dialog-confirm');
+    await settleReal(tester, 4000);
+    await _shot(tester, '05d-update-again');
+    l.resume();
+    await settleReal(tester);
+  });
 }

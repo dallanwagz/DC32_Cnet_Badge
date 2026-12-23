@@ -1,10 +1,13 @@
 // SPEC-OTA V3/V4: the update sequence against FakeBadgeLink's simulated badge.
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fony_bitman/badge_link.dart';
 import 'package:fony_bitman/ota_updater.dart';
 import 'package:fony_bitman/protocol.dart';
+
+import 'support.dart' show settleReal;
 
 Uint8List _image(int n) => Uint8List.fromList(List<int>.generate(n, (i) => (i * 31 + 7) & 0xFF));
 
@@ -17,6 +20,26 @@ Future<FakeBadgeLink> _connected() async {
   final link = FakeBadgeLink();
   await link.connect('badge-1');
   return link;
+}
+
+/// Its SETTINGS answer only when the test says so.
+class _SlowSettings extends FakeBadgeLink {
+  final Completer<void> asked = Completer<void>();
+  final Completer<void> answer = Completer<void>();
+  int infoReads = 0;
+
+  @override
+  Future<BadgeSettings> readSettings() async {
+    if (!asked.isCompleted) asked.complete();
+    await answer.future;
+    return super.readSettings();
+  }
+
+  @override
+  Future<BadgeInfo> readInfo() {
+    infoReads++;
+    return super.readInfo();
+  }
 }
 
 void main() {
@@ -52,16 +75,6 @@ void main() {
     expect(updater.committed, isFalse);
   });
 
-  test('a lost chunk aborts with the out-of-order error (T3/G4)', () async {
-    final link = await _connected();
-    addTearDown(link.close);
-    link.otaDropChunk = 3;
-    final image = _image(4000);
-    final updater = OtaUpdater(link: link, image: image, manifest: _manifest(image, 2), sleep: _noWait);
-    await expectLater(updater.run((_) {}), throwsA(isA<OtaFailure>().having((f) => f.code, 'code', 5)));
-    expect(link.infoBuild, 1); // still the old firmware
-  });
-
   test('Cancel sends ABORT and keeps the old firmware (G5)', () async {
     final link = await _connected();
     addTearDown(link.close);
@@ -74,15 +87,204 @@ void main() {
     expect(link.infoBuild, 1);
   });
 
-  test('a link that stops answering ends the update with a message instead of hanging', () async {
+  testWidgets('a badge that stops answering ends the update with a message instead of hanging (G18)', (tester) async {
     final link = await _connected();
-    addTearDown(link.close);
     link.otaHangReads = true;
     final image = _image(1000);
-    final updater = OtaUpdater(link: link, image: image, manifest: _manifest(image, 2), sleep: _noWait);
-    await expectLater(updater.run((_) {}),
-        throwsA(isA<OtaFailure>().having((f) => f.message, 'message', contains('Lost the connection'))));
-  }, timeout: const Timeout(Duration(seconds: 30)));
+    final updater = OtaUpdater(link: link, image: image, manifest: _manifest(image, 2));
+    Object? error;
+    updater.run((_) {}).then<void>((_) {}, onError: (Object e) {
+      error = e;
+    });
+    await settleReal(tester, 40000);
+    expect(error, isA<OtaFailure>().having((f) => f.message, 'message', contains('interrupted 4 times')));
+    expect(link.connectCount, 5);
+  });
+
+  group('A lost link (G18)', () {
+    Future<(FakeBadgeLink, OtaUpdater, Uint8List)> start() async {
+      final link = await _connected();
+      addTearDown(link.close);
+      final image = _image(20000);
+      link.otaExpectedImage = image;
+      return (link, OtaUpdater(link: link, image: image, manifest: _manifest(image, 2), sleep: _noWait), image);
+    }
+
+    int begins(FakeBadgeLink link) => link.otaControlWrites.where((w) => w.first == otaCommandBegin).length;
+
+    test('OV1: the update starts over from 0 by itself and says so', () async {
+      final (link, updater, _) = await start();
+      link.otaDropAt.addAll(<int>[12000, 5000, 19999]);
+      final seen = <OtaProgress>[];
+      final info = await updater.run(seen.add);
+      expect(info.build, 2);
+      expect(begins(link), 4);
+      final again = seen.indexWhere((p) => p.phase == 'Trying again');
+      expect(seen[again].acked, 0);
+      expect(seen[again].attempt, 1);
+      expect(seen[again + 1].phase, 'Preparing the badge');
+      expect(seen[again + 1].attempt, 2);
+      expect(seen.last.attempt, 4);
+    });
+
+    test('OV1: the fourth drop ends it, with the old firmware', () async {
+      final (link, updater, _) = await start();
+      link.otaDropAt.addAll(<int>[1000, 1000, 1000, 1000]);
+      await expectLater(updater.run((_) {}),
+          throwsA(isA<OtaFailure>().having((f) => f.message, 'message', contains('interrupted 4 times'))));
+      expect(begins(link), 4);
+      expect(link.infoBuild, 1);
+      expect(updater.committed, isFalse);
+    });
+
+    test('OV5: a lost chunk (error 5) starts over on a new link', () async {
+      final (link, updater, _) = await start();
+      link.otaDropChunk = 3;
+      expect((await updater.run((_) {})).build, 2);
+      expect(begins(link), 2);
+      expect(link.connectCount, 3); // first, after the error, after the restart
+    });
+
+    test('OV5: which errors start over', () {
+      expect(<int>[for (var e = 0; e <= 14; e++) if (otaTransferError(e)) e], <int>[5, 12, 14]);
+    });
+
+    for (final stallAt in <int>[60, 112]) {
+      test('OV6: no progress with the link up starts over after 10 s, stalled at chunk $stallAt', () async {
+        final (link, _, image) = await start();
+        link.otaStallChunk = stallAt; // 112 is the last one
+        var now = DateTime(2026);
+        final updater = OtaUpdater(link: link, image: image, manifest: _manifest(image, 2), clock: () => now,
+            sleep: (d) async => now = now.add(d));
+        DateTime? again;
+        final info = await updater.run((p) {
+          if (p.phase == 'Trying again') again ??= now;
+        });
+        expect(info.build, 2);
+        expect(begins(link), 2);
+        final took = again!.difference(DateTime(2026));
+        expect(took, greaterThanOrEqualTo(OtaUpdater.stallLimit));
+        expect(took, lessThan(const Duration(seconds: 14)));
+      });
+    }
+
+    test('OV7: an older transfer of this link is ended with ABORT, not taken for the new one', () async {
+      final (link, updater, _) = await start();
+      link.otaStatus = const OtaStatus(otaStateReceiving, 0, 10100);
+      expect((await updater.run((_) {})).build, 2);
+      expect(link.otaControlWrites.map((w) => w.first).take(2), <int>[otaCommandAbort, otaCommandBegin]);
+      expect(begins(link), 1);
+    });
+
+    for (final (drop, commits) in <(String, bool)>[('before', false), ('verifying', true)]) {
+      test('Cancel after a drop at END waits for what the badge did: $drop', () async {
+        final (link, updater, _) = await start();
+        link.otaDropAtEnd = drop;
+        final run = updater.run((p) {
+          if (p.phase == 'Trying again') updater.cancel();
+        });
+        if (commits) {
+          expect((await run).imageState, 0);
+        } else {
+          await expectLater(run, throwsA(isA<OtaFailure>().having((f) => f.message, 'message', contains('cancelled'))));
+          expect(link.infoBuild, 1);
+        }
+        expect(begins(link), 1);
+      });
+    }
+
+    test('Cancel while the new link is being encrypted leaves nothing running', () async {
+      final slow = _SlowSettings();
+      addTearDown(slow.close);
+      await slow.connect('badge-1');
+      slow.otaDropAt.add(1000);
+      final image = _image(20000);
+      final running = OtaUpdater(link: slow, image: image, manifest: _manifest(image, 2), sleep: _noWait);
+      final ends = expectLater(running.run((_) {}),
+          throwsA(isA<OtaFailure>().having((f) => f.message, 'message', contains('cancelled'))));
+      await slow.asked.future;
+      running.cancel();
+      await ends;
+      slow.answer.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(slow.infoReads, 0);
+    });
+
+    test('OV2: what follows a drop', () {
+      for (final (end, restarts, build, image, ota, want) in <(bool, int, int, int, int, AfterDrop)>[
+        (false, 0, 15, 0, 0, AfterDrop.startOver),
+        (false, 2, 15, 0, 0, AfterDrop.startOver),
+        (false, 3, 15, 0, 0, AfterDrop.giveUp),
+        (true, 0, 15, 0, 0, AfterDrop.startOver),
+        (true, 3, 15, 0, 0, AfterDrop.giveUp),
+        (true, 0, 16, 0, 0, AfterDrop.startOver), // the same build again: still the old image
+        (true, 3, 16, 1, 0, AfterDrop.confirm),
+        (true, 3, 15, 0, 3, AfterDrop.waitForRestart),
+        (false, 0, 15, 0, 3, AfterDrop.startOver),
+      ]) {
+        final info = BadgeInfo(build: build, slot: 0, imageState: image, otaState: ota, version: '');
+        expect(afterDrop(endSent: end, restarts: restarts, info: info, build: 16), want,
+            reason: '$end $restarts $build $image $ota');
+      }
+    });
+
+    for (final (drop, sent) in <(String, int)>[('before', 2), ('after', 1), ('done', 1), ('verifying', 1)]) {
+      test('OV3: a drop at END, $drop', () async {
+        final (link, updater, _) = await start();
+        link.otaDropAtEnd = drop;
+        final info = await updater.run((_) {});
+        expect(info.build, 2);
+        expect(info.imageState, 0);
+        expect(begins(link), sent);
+        expect(link.otaControlWrites.last, <int>[otaCommandConfirm]);
+      });
+    }
+
+    test('waits while the badge still holds the transfer of the old link (G4)', () async {
+      final (link, updater, _) = await start();
+      link.otaStaleReads = 8;
+      expect((await updater.run((_) {})).build, 2);
+      expect(begins(link), 1);
+      link.otaStaleReads = 100;
+      final other = OtaUpdater(link: link, image: updater.image, manifest: updater.manifest, sleep: _noWait);
+      await expectLater(other.run((_) {}), throwsA(isA<OtaFailure>().having((f) => f.code, 'code', otaErrorBusy)));
+      expect(begins(link), 1);
+    });
+
+    test('a badge that stays away ends it after 5 tries', () async {
+      final (link, updater, _) = await start();
+      link.otaDropAt.add(1000);
+      await expectLater(
+          updater.run((p) {
+            if (p.phase == 'Trying again') link.connectError = const BadgeLinkException('gone');
+          }),
+          throwsA(isA<OtaFailure>().having((f) => f.message, 'message', contains('did not come back'))));
+      expect(link.connectCount, 6);
+    });
+
+    test('Cancel while it connects again', () async {
+      final (link, updater, _) = await start();
+      link.otaDropAt.add(1000);
+      await expectLater(
+          updater.run((p) {
+            if (p.phase == 'Trying again') updater.cancel();
+          }),
+          throwsA(isA<OtaFailure>().having((f) => f.message, 'message', contains('cancelled'))));
+      expect(link.connectCount, 1);
+      expect(begins(link), 1);
+    });
+
+    test('an error of the badge is no lost link: it does not start over', () async {
+      final (link, updater, _) = await start();
+      link.otaDropAt.add(1000);
+      await expectLater(
+          updater.run((p) {
+            if (p.phase == 'Trying again') link.otaPlaying = true;
+          }),
+          throwsA(isA<OtaFailure>().having((f) => f.code, 'code', otaErrorPlaying)));
+      expect(begins(link), 2);
+    });
+  });
 
   test('an image that does not match its manifest is refused before anything is sent', () async {
     final link = await _connected();

@@ -1,4 +1,4 @@
-/// Installs bundled firmware on the badge over BLE (SPEC-OTA V3, with amendments G2..G9).
+/// Installs bundled firmware on the badge over BLE (SPEC-OTA V3, with amendments G2..G9 and G18).
 library;
 
 import 'dart:async';
@@ -16,7 +16,10 @@ class OtaProgress {
   /// Bytes per second over the transfer so far (0 before data flows).
   final double rate;
 
-  const OtaProgress(this.phase, this.acked, this.total, this.rate);
+  /// 1 for the first transfer, one more each time the update starts over (G18).
+  final int attempt;
+
+  const OtaProgress(this.phase, this.acked, this.total, this.rate, [this.attempt = 1]);
 
   double get fraction => total == 0 ? 0 : acked / total;
 
@@ -33,6 +36,22 @@ class OtaFailure implements Exception {
 
   @override
   String toString() => message;
+}
+
+/// The link went away, or chunks stopped arriving over it, before the badge had the whole image (G18).
+class _LinkLost implements Exception {
+  const _LinkLost();
+}
+
+/// What follows once the badge answers again after a lost link (G18).
+enum AfterDrop { startOver, confirm, waitForRestart, giveUp }
+
+/// [endSent]: END may have reached the badge, in this transfer or an earlier one. [restarts]: how often the update has started over already.
+AfterDrop afterDrop({required bool endSent, required int restarts, required BadgeInfo info, required int build}) {
+  if (endSent && info.otaState == otaStateDone) return AfterDrop.waitForRestart;
+  // BEGIN needs a confirmed image (G7), so an unconfirmed one is the new one, even with the same build number
+  if (endSent && info.build == build && info.imageState == 1) return AfterDrop.confirm;
+  return restarts < OtaUpdater.maxRestarts ? AfterDrop.startOver : AfterDrop.giveUp;
 }
 
 /// Runs one update. Call [cancel] to stop it before the badge commits the new image.
@@ -52,8 +71,32 @@ class OtaUpdater {
   final Future<void> Function(Duration) _sleep;
   final DateTime Function() _clock;
 
-  bool _cancelled = false;
+  final Completer<void> _cancel = Completer<void>();
   bool _committed = false;
+  bool _gone = false; // the link was reported lost
+  bool _endSent = false; // never cleared: from then on the badge may have committed the image
+  int _restarts = 0;
+  late void Function(OtaProgress) _onProgress;
+
+  bool get _cancelled => _cancel.isCompleted;
+
+  /// After END nobody can say which firmware the badge keeps, so Cancel waits until INFO has told (G18).
+  bool get _stop => _cancelled && !_endSent;
+
+  Future<void> get _stopped => _endSent ? Completer<void>().future : _cancel.future;
+
+  /// How often an update starts over by itself after a lost link (G18).
+  static const int maxRestarts = 3;
+
+  /// Tries to reach the badge after a lost link, and the time limit of each (G18).
+  static const int comeBackTries = 5;
+  static const Duration comeBackLimit = Duration(seconds: 15);
+
+  /// A transfer that gets no further for this long, with the link up, starts over (G18). Silences of 7 s have ended by
+  /// themselves (H2).
+  static const Duration stallLimit = Duration(seconds: 10);
+
+  static const OtaFailure _cancelledFailure = OtaFailure('Update cancelled. The badge keeps its current firmware.');
 
   /// Every BLE call during an update gets a time limit, so a dropped link ends the update instead of hanging.
   static const Duration callLimit = Duration(seconds: 8);
@@ -61,21 +104,35 @@ class OtaUpdater {
   Future<T> _ble<T>(Future<T> call, String what) async {
     try {
       return await call.timeout(callLimit, onTimeout: () {
-        throw OtaFailure(_committed
-            ? 'Lost the connection to the badge while $what.'
-            : 'Lost the connection to the badge while $what. The badge keeps its current firmware.');
+        if (!_committed) throw const _LinkLost();
+        throw OtaFailure('Lost the connection to the badge while $what.');
       });
     } on OtaFailure {
       rethrow;
+    } on _LinkLost {
+      rethrow;
     } catch (e) {
-      // A platform error (for example the link dropped mid-write): say where it happened.
+      // A platform error (for example the link dropped mid-write)
+      if (!_committed && e is! PairingRefusedException) throw const _LinkLost();
       throw OtaFailure('The Bluetooth link failed while $what'
           '${_committed ? '' : '; the badge keeps its current firmware'} ($e).');
     }
   }
 
+  void _say(String phase, [int acked = 0, double rate = 0]) =>
+      _onProgress(OtaProgress(phase, acked, image.length, rate, _restarts + 1));
+
+  /// Ends the transfer when its link is gone or the badge has dropped it.
+  void _check(OtaStatus s, String where) {
+    if (_gone || s.state == otaStateIdle) throw const _LinkLost();
+    if (s.state == otaStateError && otaTransferError(s.error)) throw const _LinkLost();
+    if (s.state == otaStateError) _fail(s, where);
+  }
+
   /// Asks the update to stop. Has no effect once the badge has committed the new image (G5).
-  void cancel() => _cancelled = true;
+  void cancel() {
+    if (!_cancelled) _cancel.complete();
+  }
 
   /// True once the badge has accepted and committed the new image (it restarts into it).
   bool get committed => _committed;
@@ -87,15 +144,117 @@ class OtaUpdater {
     }
     final id = link.deviceId;
     if (id == null) throw const OtaFailure('Not connected to the badge.');
+    _onProgress = onProgress;
 
+    var restarted = false; // the badge already runs the new image, on the link we have
+    final watch = link.connectionChanges().listen((up) => _gone = _gone || !up);
+    try {
+      while (!_committed) {
+        try {
+          await _transfer();
+        } on _LinkLost {
+          restarted = await _recover(id);
+        }
+      }
+    } finally {
+      await watch.cancel();
+    }
+    if (!restarted) await _waitForRestart(id);
+    return _confirm();
+  }
+
+  /// After a lost link: starts over by returning, unless the badge had the whole image already. True when it runs it.
+  Future<bool> _recover(String id) async {
+    if (_stop) throw _cancelledFailure;
+    _say('Trying again');
+    var info = await _comeBack(id);
+    for (var n = 0; _endSent && info.otaState == otaStateVerifying && n < 60; n++) {
+      await _sleep(const Duration(milliseconds: 500));
+      try {
+        info = await link.readInfo().timeout(callLimit);
+      } catch (_) {
+        info = await _comeBack(id);
+      }
+    }
+    switch (afterDrop(endSent: _endSent, restarts: _restarts, info: info, build: manifest.build)) {
+      case AfterDrop.waitForRestart:
+        _committed = true;
+        return false;
+      case AfterDrop.confirm:
+        _committed = true;
+        return true;
+      case AfterDrop.giveUp:
+        throw const OtaFailure('The connection to the badge was interrupted ${maxRestarts + 1} times. The badge keeps its '
+            'current firmware. Keep your phone next to it and try again.');
+      case AfterDrop.startOver:
+        if (_cancelled) throw _cancelledFailure;
+        _restarts++;
+        return false;
+    }
+  }
+
+  /// A new, encrypted link to the badge, and its INFO.
+  Future<BadgeInfo> _comeBack(String id) async {
+    for (var n = 1;; n++) {
+      await _hangUp(); // G9
+      await Future.any<void>(<Future<void>>[_sleep(const Duration(seconds: 1)), _stopped]);
+      if (_stop) throw _cancelledFailure;
+      _gone = false;
+      try {
+        final info = await Future.any<BadgeInfo?>(<Future<BadgeInfo?>>[_open(id), _stopped.then((_) => null)]);
+        if (info != null) return info;
+      } on PairingRefusedException catch (e) {
+        throw OtaFailure('The badge no longer knows this phone ($e).');
+      } catch (_) {
+        if (n < comeBackTries) continue;
+        throw OtaFailure(_endSent
+            ? 'The connection dropped while the badge was checking the new firmware, and it did not come back. '
+                'Connect again to see which firmware it runs.'
+            : 'The connection to the badge dropped and it did not come back. The badge keeps its current firmware.');
+      }
+      await _hangUp(); // ends the connecting that was cancelled
+      throw _cancelledFailure;
+    }
+  }
+
+  /// Never waits long for a link that may be dead.
+  Future<void> _hangUp() async {
+    try {
+      await link.disconnect().timeout(const Duration(seconds: 3));
+    } catch (_) {}
+  }
+
+  Future<BadgeInfo> _open(String id) async {
+    await link.connect(id).timeout(comeBackLimit);
+    if (_stop) throw _cancelledFailure; // nothing more on a link that somebody else may use by now
+    await link.readSettings().timeout(callLimit); // encrypts the link again
+    if (_stop) throw _cancelledFailure;
+    return link.readInfo().timeout(callLimit);
+  }
+
+  /// One transfer from the first byte to the commit (G2..G5).
+  Future<void> _transfer() async {
     var latest = await _ble(link.readOtaStatus(), 'starting');
+    if (_endSent && latest.state == otaStateDone) {
+      _committed = true;
+      return;
+    }
+    // A transfer still runs. ABORT ends it if it is an older one of this link; another link's stays (G4), and the
+    // badge drops it when it notices the end of that link.
+    for (var n = 0; otaRunning(latest.state); n++) {
+      if (_cancelled) throw _cancelledFailure;
+      if (n == 0) await _ble(link.otaControl(<int>[otaCommandAbort]), 'starting');
+      if (n == 20) throw OtaFailure('The update could not start: ${otaErrorMessage(otaErrorBusy)}.', otaErrorBusy);
+      await _sleep(const Duration(milliseconds: 500));
+      latest = await _ble(link.readOtaStatus(), 'starting');
+    }
     if (latest.state == otaStateError) {
       await _ble(link.otaControl(<int>[otaCommandAbort]), 'starting');  // clear an old error (G3)
     }
-    final sub = link.otaStatusUpdates().listen((s) => latest = s);
+    final sub = link.otaStatusUpdates().listen((s) => latest = s, onError: (Object _) {}); // a lost link: _check()
     try {
       // BEGIN, then wait for the erase (PREPARING -> RECEIVING, G3)
-      onProgress(OtaProgress('Preparing the badge', 0, image.length, 0));
+      _say('Preparing the badge');
       await _ble(link.otaControl(otaBeginPacket(image.length, manifest.sha256Bytes, manifest.build)), 'starting');
       latest = await _waitFor(<int>{otaStateReceiving}, const Duration(seconds: 60), 'preparing');
 
@@ -108,20 +267,22 @@ class OtaUpdater {
       final start = _clock();
       var sent = 0;
       var lastAck = 0;
-      var lastAckAt = _clock();
+      var lastAckAt = _clock(); // or the last status read
+      var progressAt = _clock();
       var lastReport = start;
       while (sent < image.length) {
         if (_cancelled) await _abort();
-        if (latest.state == otaStateError) _fail(latest, 'sending');
+        _check(latest, 'sending');
         if (latest.received != lastAck) {
           lastAck = latest.received;
-          lastAckAt = _clock();
+          lastAckAt = progressAt = _clock();
         }
         if (sent - latest.received >= window) {
           if (_clock().difference(lastAckAt) > const Duration(seconds: 3)) {
             latest = await _ble(link.readOtaStatus(), 'sending');
-            if (latest.state == otaStateError) _fail(latest, 'sending');
+            _check(latest, 'sending');
             lastAckAt = _clock();
+            if (latest.received == lastAck && lastAckAt.difference(progressAt) >= stallLimit) throw const _LinkLost();
           }
           await _sleep(const Duration(milliseconds: 5));
           continue;
@@ -133,33 +294,34 @@ class OtaUpdater {
         if (now.difference(lastReport) > const Duration(milliseconds: 250) || sent == image.length) {
           lastReport = now;
           final secs = now.difference(start).inMilliseconds / 1000.0;
-          onProgress(OtaProgress('Sending', latest.received, image.length, secs > 0 ? latest.received / secs : 0));
+          _say('Sending', latest.received, secs > 0 ? latest.received / secs : 0);
         }
       }
 
       // Everything acknowledged, then END and the badge's verification (G5)
-      final ackBy = _clock().add(const Duration(seconds: 20));
+      final ackBy = _clock().add(stallLimit);
       while (latest.received < image.length) {
         if (_cancelled) await _abort();
         latest = await _ble(link.readOtaStatus(), 'finishing the transfer');
-        if (latest.state == otaStateError) _fail(latest, 'finishing the transfer');
-        if (_clock().isAfter(ackBy)) _fail(latest, 'finishing the transfer', timeout: true);
+        _check(latest, 'finishing the transfer');
+        if (_clock().isAfter(ackBy)) throw const _LinkLost();
         if (latest.received < image.length) await _sleep(const Duration(milliseconds: 200));
       }
       if (_cancelled) await _abort();
-      onProgress(OtaProgress('Verifying on the badge', image.length, image.length, 0));
+      _say('Verifying on the badge', image.length);
+      _endSent = true;
       await _ble(link.otaControl(<int>[otaCommandEnd]), 'verifying');
       latest = await _waitFor(<int>{otaStateDone}, const Duration(seconds: 60), 'verifying');
       _committed = true;
     } finally {
       await sub.cancel();
     }
+  }
 
+  Future<void> _waitForRestart(String id) async {
     // The badge restarts into the new image: reconnect, check it, confirm it (G8)
-    onProgress(OtaProgress('Restarting the badge', image.length, image.length, 0));
-    try {
-      await link.disconnect();
-    } catch (_) {}
+    _say('Restarting the badge', image.length);
+    await _hangUp();
     await _sleep(const Duration(seconds: 6));
     final by = _clock().add(const Duration(minutes: 2));
     while (true) {
@@ -175,12 +337,15 @@ class OtaUpdater {
         await _sleep(const Duration(seconds: 3));
       }
     }
+  }
+
+  Future<BadgeInfo> _confirm() async {
     var info = await _ble(link.readInfo(), 'checking the new firmware');
     if (info.build != manifest.build) {
       throw OtaFailure('The badge runs build ${info.build}, not ${manifest.build}: it went back to the previous '
           'firmware.');
     }
-    onProgress(OtaProgress('Confirming the new firmware', image.length, image.length, 0));
+    _say('Confirming the new firmware', image.length);
     await _ble(link.otaControl(<int>[otaCommandConfirm]), 'confirming the new firmware');
     final validBy = _clock().add(const Duration(seconds: 90));
     while (info.imageState != 0) {
@@ -199,6 +364,7 @@ class OtaUpdater {
       if (_cancelled && !_committed) await _abort();
       final s = await _ble(link.readOtaStatus(), where);
       if (states.contains(s.state)) return s;
+      if (_gone) throw const _LinkLost();
       if (s.state == otaStateError) _fail(s, where);
       if (_clock().isAfter(by)) _fail(s, where, timeout: true);
       await _sleep(const Duration(milliseconds: 300));
@@ -209,7 +375,7 @@ class OtaUpdater {
     try {
       await link.otaControl(<int>[otaCommandAbort]).timeout(const Duration(seconds: 3));
     } catch (_) {}
-    throw const OtaFailure('Update cancelled. The badge keeps its current firmware.');
+    throw _cancelledFailure;
   }
 
   Never _fail(OtaStatus s, String where, {bool timeout = false}) {

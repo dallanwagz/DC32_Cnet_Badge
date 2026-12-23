@@ -127,6 +127,22 @@ private:
   int round_;
 };
 
+// K33, K35: the Classic links that are up. The caller locks.
+class ClassicLinks {
+public:
+  static const int MAX = 4;
+  ClassicLinks();
+  void up(const uint8_t addr[6]);
+  bool down(const uint8_t addr[6]);            // false: it was not up
+  int count() const;
+  bool at(int i, uint8_t addr[6]) const;       // false: slot i is empty
+  bool toClose(uint8_t addr[6]);               // before a restart: every link once
+private:
+  struct Slot { bool used, closeAsked; uint8_t addr[6]; };
+  int find(const uint8_t addr[6]) const;
+  Slot slots_[MAX];
+};
+
 // K25..K27: after a start the badge calls the phone that had audio last
 const int RECONNECT_CALLS = 5;
 const uint32_t RECONNECT_FIRST_MS = 2000;       // the Bluetooth stack comes up in other tasks

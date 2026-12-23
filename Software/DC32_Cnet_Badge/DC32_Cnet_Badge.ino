@@ -697,6 +697,8 @@ void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
 		Serial.printf("[ble] conn params: status %d interval %u latency %u timeout %u\n",
 			(int)param->update_conn_params.status, param->update_conn_params.conn_int,
 			param->update_conn_params.latency, param->update_conn_params.timeout);
+	} else if (event == ESP_GAP_BLE_READ_RSSI_COMPLETE_EVT) {
+		otasvc::rssiRead(param->read_rssi_cmpl.status == ESP_BT_STATUS_SUCCESS ? param->read_rssi_cmpl.rssi : 127);
 	} else if (event == ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT) {
 		Serial.printf("[ble] advertising stop: status %d\n", (int)param->adv_stop_cmpl.status);
 	} else if (event == ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT) {
@@ -1357,6 +1359,7 @@ void loop() {
 	if (pairsvc::loop(now)) a2dp_sink.set_connectable(true);  // SPEC-PAIR K5, K12
 	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
 	otasvc::healthLoop(now);
+	otasvc::watchLoop(millis());  // SPEC-OTA G19
 
 	cassetteSAOPlay(now);
 	debug(now);

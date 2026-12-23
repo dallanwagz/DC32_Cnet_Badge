@@ -475,6 +475,45 @@ def selftest():
     pv5 = pv1[:36] + h("01 FF 03 10 0D 00 05 00 00 00 06 00")
     check("PV5", encode(decode(pv5)[1]) == pv5 and encode(decode(pv1[:47] + b"\x42")[1])[47] == 0x42)
     check("PV6", decode_player(h("01 FF 07 00 00 00 00 00 00 02 05")) == (0x7FF, 0, 0, 0, False, True, 5))
+    # SPEC-OTA OV5, OV7
+    class LossyBadge:
+        """An older transfer still runs; then the badge answers the first chunk with an error."""
+        is_connected, mtu_size = True, 517
+
+        def __init__(self, error):
+            self.error, self.status, self.commands = error, (1, 0, 10100), []
+
+        async def read_gatt_char(self, _):
+            return struct.pack("<BBI", *self.status)
+
+        async def start_notify(self, *_):
+            pass
+
+        async def write_gatt_char(self, uuid, data, response):
+            if uuid == OTA_DATA:
+                self.status = (4, self.error, 0)
+            else:
+                self.commands.append(data[0])
+                self.status = (0, 0, 0) if data[0] == 0x12 else (1, 0, 0)
+
+    def outcome(error):
+        import contextlib, io
+        badge = LossyBadge(error)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                asyncio.run(send_image(badge, bytes(6000), bytes(32), 2, lambda: None))
+        except LinkLost:
+            return badge.commands, "start over"
+        except SystemExit:
+            return badge.commands, "failed"
+
+    check("OV5, OV7", all(outcome(e) == ([0x12, 0x10], "start over" if e in (5, 12, 14) else "failed")
+                          for e in range(1, 15)))
+    # SPEC-OTA OV2
+    check("OV2", all(after_drop(end, n, dict(build=b, image=img, ota=ota), 16) == want for end, n, b, img, ota, want in (
+        (False, 0, 15, 0, 0, "start over"), (False, 2, 15, 0, 0, "start over"), (False, 3, 15, 0, 0, "give up"),
+        (True, 0, 15, 0, 0, "start over"), (True, 3, 15, 0, 0, "give up"), (True, 0, 16, 0, 0, "start over"),
+        (True, 3, 16, 1, 0, "confirm"), (True, 3, 15, 0, 3, "wait for restart"), (False, 0, 15, 0, 3, "start over"))))
     v = defaults()
     notes = apply_pads(v, parse_pads(["vup.hold", "none", "mute.hold", "lights", "mute.tap", "sleep", "rwd.tap", "Darker"]))
     check("pads set", bytes(v[36:]) == h("01 FF 0E 00 02 0B 05 00 04 00 10 0F") and len(notes) == 1)
@@ -566,8 +605,155 @@ async def write_settings(client, v):
     return await read_settings(client)
 
 
+class LinkLost(Exception):
+    """The link to the badge went away before the badge had the whole image (SPEC-OTA G18)."""
+
+
+OTA_RESTARTS = 3    # G18
+OTA_COME_BACK = 5
+OTA_CALL_LIMIT = 8
+OTA_STALL_LIMIT = 10
+OTA_TRANSFER_ERRORS = (5, 12, 14)   # chunks got lost or late on the way
+
+
+def in_time(call):
+    """No BLE call may wait forever on a dead link (G18)."""
+    return asyncio.wait_for(call, OTA_CALL_LIMIT)
+
+
+def after_drop(end_sent, restarts, info, build):
+    """What follows once the badge answers again after a lost link (G18)."""
+    if end_sent and info["ota"] == 3:
+        return "wait for restart"
+    if end_sent and build in (0, info["build"]) and info["image"] == 1:  # 0: no manifest
+        return "confirm"
+    return "start over" if restarts < OTA_RESTARTS else "give up"
+
+
+async def send_image(client, image, digest, build, sent_end):
+    """One transfer from the first byte to the commit (G2..G5)."""
+    import time
+    status = {"s": (0, 0, 0)}
+
+    def on_status(_, data):
+        d = decode_ota_status(data)
+        if d:
+            status["s"] = d
+
+    async def fresh():
+        d = decode_ota_status(await in_time(client.read_gatt_char(OTA_CONTROL)))
+        if d:
+            status["s"] = d
+        return status["s"]
+
+    def fail(where):
+        st, err, got = status["s"]
+        if st == 4 and err in OTA_TRANSFER_ERRORS:
+            raise LinkLost(OTA_ERRORS[err])
+        raise SystemExit(f"Update failed while {where}: {OTA_ERRORS[err] if err < len(OTA_ERRORS) else err} "
+                         f"(state {OTA_STATES[st] if st < 6 else st}, {got} bytes accepted)")
+
+    def check(where):
+        if status["s"][0] == 4:
+            fail(where)
+        if not client.is_connected or status["s"][0] == 0:  # the badge drops the image with the link
+            raise LinkLost()
+
+    t0 = time.time()
+    # A transfer still runs. ABORT ends an older one of this link; the badge drops another link's with that link (G4)
+    if (await fresh())[0] in (1, 2, 5):
+        await in_time(client.write_gatt_char(OTA_CONTROL, bytes([0x12]), response=True))
+    while (await fresh())[0] in (1, 2, 5):
+        if time.time() - t0 > 10:
+            raise SystemExit("Update failed: another phone is updating the badge.")
+        await asyncio.sleep(0.5)
+    await in_time(client.start_notify(OTA_CONTROL, on_status))
+    begin = bytes([0x10]) + struct.pack("<I", len(image)) + digest + struct.pack("<I", build)
+    await in_time(client.write_gatt_char(OTA_CONTROL, begin, response=True))
+    print(f"Erasing the inactive slot for {len(image)} bytes...")
+    t0 = time.time()
+    while True:
+        st = (await fresh())[0]
+        if st == 1:
+            break
+        if st == 4 or time.time() - t0 > 60:
+            fail("preparing")
+        await asyncio.sleep(0.3)
+    mtu = getattr(client, "mtu_size", 23) or 23
+    chunk = max(1, min(508, mtu - 7))
+    print(f"Sending in {chunk}-byte chunks (MTU {mtu})")
+    sent, t0, last_print, last_ack, last_ack_t = 0, time.time(), 0.0, 0, time.time()
+    progress_t = time.time()
+    window = 8 * chunk
+    while sent < len(image):
+        check("sending")
+        acked = status["s"][2]
+        if acked != last_ack:
+            last_ack, last_ack_t = acked, time.time()
+            progress_t = last_ack_t
+        if sent - acked >= window:
+            if time.time() - last_ack_t > 3:
+                await fresh()
+                check("sending")
+                last_ack_t = time.time()
+                if status["s"][2] == last_ack and last_ack_t - progress_t >= OTA_STALL_LIMIT:
+                    raise LinkLost(f"no progress for {OTA_STALL_LIMIT} s")
+            await asyncio.sleep(0.005)
+            continue
+        n = min(chunk, len(image) - sent)
+        await in_time(client.write_gatt_char(OTA_DATA, struct.pack("<I", sent) + image[sent:sent + n], response=False))
+        sent += n
+        if time.time() - last_print > 1:
+            rate = acked / max(time.time() - t0, 0.001)
+            left = (len(image) - acked) / rate if rate > 0 else 0
+            print(f"  {acked * 100 // len(image):3d}%  {rate / 1024:5.1f} KiB/s  about {left:4.0f} s left", flush=True)
+            last_print = time.time()
+    t1 = time.time()
+    while (await fresh())[2] < len(image):
+        check("finishing the transfer")
+        if time.time() - t1 > OTA_STALL_LIMIT:
+            raise LinkLost(f"no progress for {OTA_STALL_LIMIT} s")
+        await asyncio.sleep(0.2)
+    print(f"Sent {len(image)} bytes in {time.time() - t0:.0f} s; verifying...")
+    sent_end()
+    await in_time(client.write_gatt_char(OTA_CONTROL, bytes([0x11]), response=True))
+    t1 = time.time()
+    while True:
+        st = (await fresh())[0]
+        if st == 3:
+            break
+        if st == 4 or time.time() - t1 > 60:
+            fail("verifying")
+        await asyncio.sleep(0.3)
+
+
+async def come_back(args, end_sent):
+    """A new, encrypted link after a lost one, and the badge's INFO (G18)."""
+    for n in range(OTA_COME_BACK):
+        client = None
+        await asyncio.sleep(1)
+        try:
+            client = await connect(args)
+            await in_time(read_settings(client))
+            return client, decode_info(await in_time(client.read_gatt_char(INFO)))
+        except (Exception, SystemExit) as e:
+            if client is not None:
+                await hang_up(client)
+            if STALE_HINT in str(e):
+                raise
+    raise SystemExit("The connection dropped and the badge did not come back. " +
+                     ("Run `info` to see which firmware it runs." if end_sent else "It keeps its current firmware."))
+
+
+async def hang_up(client):
+    try:
+        await asyncio.wait_for(client.disconnect(), 3)
+    except Exception:
+        pass
+
+
 async def run_ota(args):
-    """SPEC-OTA T2/T3, G2..G9: install a firmware image, wait for the badge to restart, confirm it."""
+    """SPEC-OTA T2/T3, G2..G9, G18: install a firmware image, wait for the badge to restart, confirm it."""
     import hashlib, json, os, time
     image = open(args.values[0], "rb").read()
     if not 0 < len(image) <= OTA_SLOT_SIZE:
@@ -581,100 +767,57 @@ async def run_ota(args):
             raise SystemExit(f"{manifest_path} does not describe {args.values[0]} (size or SHA-256 differ)")
         build = int(m["build"])
     client = await connect(args)
+    end_sent, restarts, restarted = False, 0, False
+
+    def sent_end():
+        nonlocal end_sent
+        end_sent = True
+
     try:
         await read_settings(client)            # pairs and encrypts first if needed
-        before = decode_info(await client.read_gatt_char(INFO))
-        show_info(before)
-        status = {"s": (0, 0, 0)}
-
-        def on_status(_, data):
-            d = decode_ota_status(data)
-            if d:
-                status["s"] = d
-
-        async def fresh():
-            d = decode_ota_status(await client.read_gatt_char(OTA_CONTROL))
-            if d:
-                status["s"] = d
-            return status["s"]
-
-        def fail(where):
-            st, err, got = status["s"]
-            raise SystemExit(f"Update failed while {where}: {OTA_ERRORS[err] if err < len(OTA_ERRORS) else err} "
-                             f"(state {OTA_STATES[st] if st < 6 else st}, {got} bytes accepted)")
-
-        await client.start_notify(OTA_CONTROL, on_status)
-        begin = bytes([0x10]) + struct.pack("<I", len(image)) + digest + struct.pack("<I", build)
-        await client.write_gatt_char(OTA_CONTROL, begin, response=True)
-        print(f"Erasing the inactive slot for {len(image)} bytes...")
+        show_info(decode_info(await client.read_gatt_char(INFO)))
+        while True:
+            try:
+                await send_image(client, image, digest, build, sent_end)
+                break
+            except Exception as e:             # refusals by the badge are SystemExit
+                print(f"The transfer broke off ({type(e).__name__} {e}); connecting again...", flush=True)
+            await hang_up(client)
+            client, info = await come_back(args, end_sent)
+            for _ in range(60):
+                if not end_sent or info["ota"] != 2:
+                    break
+                await asyncio.sleep(0.5)       # it still checks the image
+                try:
+                    info = decode_info(await in_time(client.read_gatt_char(INFO)))
+                except Exception:
+                    await hang_up(client)
+                    client, info = await come_back(args, end_sent)
+            then = after_drop(end_sent, restarts, info, build)
+            if then == "give up":
+                raise SystemExit(f"The connection was interrupted {OTA_RESTARTS + 1} times. The badge keeps its current firmware.")
+            if then != "start over":
+                restarted = then == "confirm"
+                break
+            restarts += 1                      # end_sent stays: the badge may have committed after all
+            print(f"The update starts over, try {restarts + 1} of {OTA_RESTARTS + 1}.")
+        print("Verified and committed" + ("." if restarted else "; the badge is restarting."))
+    finally:
+        if not restarted:
+            await hang_up(client)
+    if not restarted:
+        # G8: reconnect, check the new firmware, then confirm it so it is kept
+        await asyncio.sleep(6)
         t0 = time.time()
         while True:
-            st = (await fresh())[0]
-            if st == 1:
+            try:
+                client = await connect(args)
                 break
-            if st == 4 or time.time() - t0 > 60:
-                fail("preparing")
-            await asyncio.sleep(0.3)
-        mtu = getattr(client, "mtu_size", 23) or 23
-        chunk = max(1, min(508, mtu - 7))
-        print(f"Sending in {chunk}-byte chunks (MTU {mtu})")
-        sent, t0, last_print, last_ack, last_ack_t = 0, time.time(), 0.0, 0, time.time()
-        window = 8 * chunk
-        while sent < len(image):
-            st, err, acked = status["s"]
-            if st == 4:
-                fail("sending")
-            if acked != last_ack:
-                last_ack, last_ack_t = acked, time.time()
-            if sent - acked >= window:
-                if time.time() - last_ack_t > 3:
-                    st, err, acked = await fresh()
-                    if st == 4:
-                        fail("sending")
-                    last_ack_t = time.time()
-                await asyncio.sleep(0.005)
-                continue
-            n = min(chunk, len(image) - sent)
-            await client.write_gatt_char(OTA_DATA, struct.pack("<I", sent) + image[sent:sent + n], response=False)
-            sent += n
-            if time.time() - last_print > 1:
-                rate = acked / max(time.time() - t0, 0.001)
-                left = (len(image) - acked) / rate if rate > 0 else 0
-                print(f"  {acked * 100 // len(image):3d}%  {rate / 1024:5.1f} KiB/s  about {left:4.0f} s left", flush=True)
-                last_print = time.time()
-        t1 = time.time()
-        while (await fresh())[2] < len(image):
-            if status["s"][0] == 4 or time.time() - t1 > 20:
-                fail("finishing the transfer")
-            await asyncio.sleep(0.2)
-        print(f"Sent {len(image)} bytes in {time.time() - t0:.0f} s; verifying...")
-        await client.write_gatt_char(OTA_CONTROL, bytes([0x11]), response=True)
-        t1 = time.time()
-        while True:
-            st = (await fresh())[0]
-            if st == 3:
-                break
-            if st == 4 or time.time() - t1 > 60:
-                fail("verifying")
-            await asyncio.sleep(0.3)
-        print("Verified and committed; the badge is restarting.")
-    finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-    # G8: reconnect, check the new firmware, then confirm it so it is kept
-    await asyncio.sleep(6)
-    t0 = time.time()
-    while True:
-        try:
-            client = await connect(args)
-            break
-        except SystemExit:
-            if time.time() - t0 > 120:
-                raise SystemExit("The badge did not come back within 2 minutes. If it stays away, it rolls back "
-                                 "to the previous firmware by itself within 10 minutes.")
-            await asyncio.sleep(3)
+            except SystemExit:
+                if time.time() - t0 > 120:
+                    raise SystemExit("The badge did not come back within 2 minutes. If it stays away, it rolls back "
+                                     "to the previous firmware by itself within 10 minutes.")
+                await asyncio.sleep(3)
     try:
         await read_settings(client)
         info = decode_info(await client.read_gatt_char(INFO))

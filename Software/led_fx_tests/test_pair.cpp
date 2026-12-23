@@ -408,7 +408,47 @@ static void reconnect() {
   CHECK(decodes("01 02 00 00 00 00 05", &d) && !d.reconnecting && decodes("01 02 00 00 00 00", &d) && !d.reconnecting, "KV6 unknown or missing");
 }
 
+static void classicLinks() {
+  const uint8_t a[6] = { 1, 2, 3, 4, 5, 6 }, b[6] = { 1, 2, 3, 4, 5, 7 };
+  uint8_t got[6];
+  gTest = "KV20 the links that are up";
+  ClassicLinks t;
+  CHECK(t.count() == 0 && !t.down(a) && !t.toClose(got) && !t.at(0, got) && !t.at(-1, got) && !t.at(ClassicLinks::MAX, got), "none");
+  t.up(a);
+  t.up(a);
+  CHECK(t.count() == 1, "the same phone counts once");
+  t.up(b);
+  CHECK(t.count() == 2 && t.down(a) && t.count() == 1 && !t.down(a), "one of two goes down, once");
+  int seen = 0;
+  for (int i = 0; i < ClassicLinks::MAX; ++i) seen += t.at(i, got) && memcmp(got, b, 6) == 0;
+  CHECK(seen == 1, "the other stays");
+
+  gTest = "KV20 closing before a restart";
+  CHECK(t.toClose(got) && memcmp(got, b, 6) == 0 && !t.toClose(got) && t.count() == 1, "asked once, and still up until the stack dropped it");
+  t.up(a);
+  CHECK(t.toClose(got) && memcmp(got, a, 6) == 0 && !t.toClose(got), "one that comes up meanwhile too");
+  CHECK(t.down(b), "the closed link went down");
+  t.up(b);
+  CHECK(t.toClose(got) && memcmp(got, b, 6) == 0, "a new link of the same phone is asked again");
+  t.down(a);
+  t.down(b);
+  // What the badge does with it: the mark is there exactly while a link is up, and decides about the first call
+  for (int held = 0; held < 2; ++held) {
+    if (held) t.up(a);
+    Reconnector r;
+    r.start(0, t.count() != 0);
+    CHECK(r.pauseMs() == (held ? 20000u : 2000u), "the first call");
+  }
+
+  gTest = "KV20 a full table";
+  ClassicLinks full;
+  uint8_t c[6] = { 9, 9, 9, 9, 9, 0 };
+  for (c[5] = 0; c[5] < 6; ++c[5]) full.up(c);
+  CHECK(full.count() == ClassicLinks::MAX, "keeps the first ones");
+}
+
 int main() {
+  classicLinks();
   forget();
   reconnect();
   offer();
