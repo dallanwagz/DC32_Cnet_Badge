@@ -603,6 +603,9 @@ const int otaMaxPayload = 508;
 /// At most this many chunks may be sent ahead of the badge's acknowledgement (G2).
 const int otaWindowChunks = 8;
 
+/// Errors that say chunks got lost or late on the way (G18): out of order, no data for a minute, queue full.
+bool otaTransferError(int error) => error == 5 || error == 12 || error == 14;
+
 const int otaCommandBegin = 0x10;
 const int otaCommandEnd = 0x11;
 const int otaCommandAbort = 0x12;
@@ -616,7 +619,12 @@ const int otaStateDone = 3;
 const int otaStateError = 4;
 const int otaStatePreparing = 5;
 
+/// A transfer is under way (G4).
+bool otaRunning(int state) =>
+    state == otaStatePreparing || state == otaStateReceiving || state == otaStateVerifying;
+
 /// Error code 2: music must be stopped before an update (G6).
+const int otaErrorBusy = 1;
 const int otaErrorPlaying = 2;
 
 /// What each OTA error code means, for the UI (T4/G3).

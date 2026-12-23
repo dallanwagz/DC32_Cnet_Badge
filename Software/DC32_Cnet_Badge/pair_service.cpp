@@ -7,6 +7,7 @@
 #include <string.h>
 #include <atomic>
 #include "esp_attr.h"
+#include "bt_task.h"
 
 // The security settings Bluedroid reads for every pairing (F5): tBTE_APPL_CFG in the SDK's bte_appl.h, eight bytes.
 // Not in a public header, so takeOverClassicEvents() checks its content before anything writes to it (K4).
@@ -19,6 +20,9 @@ extern "C" uint16_t BTM_ReadDiscoverability(uint16_t *window, uint16_t *interval
 // BTA's own way to end a Classic link: posts a message to the Bluetooth task and returns. The public API can only end
 // audio; the link below it would outlive the restart (K33). Transport 1 is Classic.
 extern "C" void BTA_DmCloseACL(uint8_t bda[6], uint8_t removeDevice, uint8_t transport);
+
+// Whether a link is up (stack/btm_api.h). Only for Bluedroid's own task, which owns the list. Transport 1 is Classic.
+extern "C" uint8_t BTM_IsAclConnectionUp(uint8_t bda[6], uint8_t transport);
 
 // K33: LINK_MARK while a Classic link is up. Survives a reset; after a power cut it holds anything.
 const uint32_t LINK_MARK = 0x4C494E4B;
@@ -35,6 +39,8 @@ const uint32_t OFFER_LIMIT_MS = 35000;   // K5; SMP itself gives up after 30 s
 const uint32_t LOOK_AGAIN_MS = 500;      // the stack stores some bonds just after it reports them
 const uint32_t SEND_RETRY_MS = 100;
 const uint32_t FORGET_LOOK_MS = 50;
+const uint32_t LINK_LOOK_MS = 500;       // K35
+const uint32_t LINK_LOOK_CLOSING_MS = 50;
 
 struct Link {
   bool used;
@@ -46,12 +52,6 @@ struct Link {
   uint8_t value[pairing::AUDIO_LINK_LEN];   // what a read answers
 };
 
-struct ClassicLink {
-  bool used;
-  bool closeAsked;                          // K33
-  uint8_t addr[6];
-};
-
 struct Identity {  // loop() only, one per link
   bool known;
   bool keyStored;
@@ -60,7 +60,8 @@ struct Identity {  // loop() only, one per link
 
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 Link links[MAX_LINKS] = {};                 // guarded by mux
-ClassicLink classicPeers[MAX_LINKS] = {};   // guarded by mux; the links that are up
+pairing::ClassicLinks classicPeers;         // guarded by mux
+uint8_t wentDown[6] = {};                   // guarded by mux; the last link that did, for the log
 esp_gatt_if_t gatts = ESP_GATT_IF_NONE;     // guarded by mux
 esp_a2d_connection_state_t audio = ESP_A2D_CONNECTION_STATE_DISCONNECTED;  // guarded by mux
 uint8_t audioPeer[6] = {};                  // guarded by mux
@@ -79,7 +80,9 @@ std::atomic<bool> failedInWindow(false);
 std::atomic<bool> pageRunning(false);       // written by loop()
 std::atomic<bool> reconnectRunning(false);  // written by loop(): the badge calls the last phone by itself
 std::atomic<bool> classicRefused(false);    // a Classic authentication failed
-std::atomic<int> classicLinks(0);
+std::atomic<int> classicLinks(0);           // classicPeers.count()
+std::atomic<int> linksDown(0);              // K35, not printed yet
+std::atomic<bool> looking(false);           // lookAtLinks() is on its way
 std::atomic<int> lateCalls(0);              // K31, not printed yet
 std::atomic<bool> bondsChanged(true);
 std::atomic<bool> wantConnectable(false);
@@ -107,19 +110,46 @@ Link *findLink(uint16_t connId) {  // call with mux held
   return NULL;
 }
 
-void noteClassicLink(const uint8_t addr[6], bool up) {
+// The count, and the mark of K33, follow the table. Returns false when nothing changed.
+bool noteClassicLink(const uint8_t addr[6], bool up) {
   portENTER_CRITICAL(&mux);
-  ClassicLink *slot = NULL;
-  for (int i = 0; i < MAX_LINKS; ++i) {
-    if (classicPeers[i].used && memcmp(classicPeers[i].addr, addr, 6) == 0) classicPeers[i].used = false;
-    if (!classicPeers[i].used) slot = &classicPeers[i];
-  }
-  if (up && slot != NULL) {
-    slot->used = true;
-    slot->closeAsked = false;
-    memcpy(slot->addr, addr, 6);
-  }
+  bool changed = true;
+  if (up) classicPeers.up(addr);
+  else changed = classicPeers.down(addr);
+  classicLinks = classicPeers.count();
+  linkMark = classicLinks != 0 ? LINK_MARK : 0;
   portEXIT_CRITICAL(&mux);
+  return changed;
+}
+
+// K35, in Bluedroid's task: which links has the stack dropped? It reports none of them (F12).
+void lookAtLinks(void *) {
+  for (int i = 0; i < pairing::ClassicLinks::MAX; ++i) {
+    uint8_t addr[6];
+    portENTER_CRITICAL(&mux);
+    const bool used = classicPeers.at(i, addr);
+    portEXIT_CRITICAL(&mux);
+    if (!used || BTM_IsAclConnectionUp(addr, 1) || !noteClassicLink(addr, false)) continue;
+    portENTER_CRITICAL(&mux);
+    memcpy(wentDown, addr, 6);
+    portEXIT_CRITICAL(&mux);
+    linksDown++;
+  }
+  looking = false;
+}
+
+void watchClassicLinks(uint32_t nowMs) {  // loop()
+  static uint32_t lookedAt = 0;
+  if (linksDown.exchange(0) > 0) {
+    uint8_t a[6];
+    portENTER_CRITICAL(&mux);
+    memcpy(a, wentDown, 6);
+    portEXIT_CRITICAL(&mux);
+    Serial.printf("[pair] Classic link down, " ADDR ", %d left\n", ADDR_ARGS(a), classicLinks.load());
+  }
+  if (classicLinks == 0 || (uint32_t)(nowMs - lookedAt) < (closing ? LINK_LOOK_CLOSING_MS : LINK_LOOK_MS)) return;
+  lookedAt = nowMs;
+  if (!looking.exchange(true) && !runInBluetooth(lookAtLinks)) looking = false;
 }
 
 // The offered pairing is over, however it ended: Classic may answer again (K5)
@@ -162,15 +192,11 @@ void classicEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
     const bool up = param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_HCI_SUCCESS;  // HCI codes have their own base
     if (up) {
       noteClassicLink(param->acl_conn_cmpl_stat.bda, true);
-      classicLinks++;
-      linkMark = LINK_MARK;
     }
     Serial.printf("[pair] Classic link %s, " ADDR ", status 0x%x\n", up ? "up" : "failed",
       ADDR_ARGS(param->acl_conn_cmpl_stat.bda), (unsigned)param->acl_conn_cmpl_stat.stat);
   } else if (event == ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT) {
     noteClassicLink(param->acl_disconn_cmpl_stat.bda, false);
-    if (classicLinks > 0) classicLinks--;
-    if (classicLinks == 0) linkMark = 0;
     Serial.printf("[pair] Classic link down, " ADDR ", reason 0x%x\n",
       ADDR_ARGS(param->acl_disconn_cmpl_stat.bda), (unsigned)param->acl_disconn_cmpl_stat.reason);
   } else if (event == ESP_BT_GAP_REMOVE_BOND_DEV_COMPLETE_EVT) {
@@ -545,14 +571,14 @@ void startReconnect(uint32_t nowMs, const uint8_t last[6]) {
 void closeForRestart() {
   if (!closing.exchange(true)) esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
   // In every turn: a link that was coming up at that moment is closed too
-  for (int i = 0; i < MAX_LINKS; ++i) {
+  while (true) {
+    uint8_t a[6];
     portENTER_CRITICAL(&mux);
-    ClassicLink l = classicPeers[i];
-    classicPeers[i].closeAsked = true;
+    const bool more = classicPeers.toClose(a);
     portEXIT_CRITICAL(&mux);
-    if (!l.used || l.closeAsked) continue;
-    Serial.printf("[pair] restart: closing the Classic link, " ADDR "\n", ADDR_ARGS(l.addr));
-    BTA_DmCloseACL(l.addr, 0, 1);
+    if (!more) return;
+    Serial.printf("[pair] restart: closing the Classic link, " ADDR "\n", ADDR_ARGS(a));
+    BTA_DmCloseACL(a, 0, 1);
   }
 }
 
@@ -627,6 +653,7 @@ void logClassicScan() {
 }
 
 bool loop(uint32_t nowMs) {
+  watchClassicLinks(nowMs);
   logClassicScan();
   for (int n = lateCalls.exchange(0); n > 0; --n) Serial.println("[pair] a call came too late, another phone is connected");
   Link copy[MAX_LINKS];

@@ -169,6 +169,53 @@ bool endsOffer(const uint8_t event[6], const uint8_t offeredTo[6], bool eventIsA
   return !eventIsAnotherLink || memcmp(event, offeredTo, 6) == 0;
 }
 
+ClassicLinks::ClassicLinks() { memset(slots_, 0, sizeof(slots_)); }
+
+int ClassicLinks::find(const uint8_t addr[6]) const {
+  for (int i = 0; i < MAX; ++i) {
+    if (slots_[i].used && memcmp(slots_[i].addr, addr, 6) == 0) return i;
+  }
+  return -1;
+}
+
+void ClassicLinks::up(const uint8_t addr[6]) {
+  int i = find(addr);
+  for (int k = 0; i < 0 && k < MAX; ++k) {
+    if (!slots_[k].used) i = k;
+  }
+  if (i < 0) return;
+  slots_[i].used = true;
+  slots_[i].closeAsked = false;
+  memcpy(slots_[i].addr, addr, 6);
+}
+
+bool ClassicLinks::down(const uint8_t addr[6]) {
+  const int i = find(addr);
+  if (i >= 0) slots_[i].used = false;
+  return i >= 0;
+}
+
+int ClassicLinks::count() const {
+  int n = 0;
+  for (int i = 0; i < MAX; ++i) n += slots_[i].used;
+  return n;
+}
+
+bool ClassicLinks::at(int i, uint8_t addr[6]) const {
+  if (i < 0 || i >= MAX || !slots_[i].used) return false;
+  memcpy(addr, slots_[i].addr, 6);
+  return true;
+}
+
+bool ClassicLinks::toClose(uint8_t addr[6]) {
+  for (int i = 0; i < MAX; ++i) {
+    if (!slots_[i].used || slots_[i].closeAsked) continue;
+    slots_[i].closeAsked = true;
+    return at(i, addr);
+  }
+  return false;
+}
+
 Forgetter::Forgetter() : phase_(IDLE), since_(0), closeAt_(0), asked_(false), quiet_(false), quietAt_(0), round_(0) {}
 
 void Forgetter::enter(Phase phase, uint32_t nowMs) {

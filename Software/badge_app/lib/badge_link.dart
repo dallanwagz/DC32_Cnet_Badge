@@ -638,6 +638,9 @@ class FakeBadgeLink implements BadgeLink {
   /// Number of times [connect] was called.
   int connectCount = 0;
 
+  /// The id of every [connect].
+  final List<String> connectIds = <String>[];
+
   /// Number of times [disconnect] was called.
   int disconnectCount = 0;
 
@@ -776,12 +779,17 @@ class FakeBadgeLink implements BadgeLink {
   @override
   Future<void> connect(String id, {bool withSound = false}) async {
     connectCount++;
+    connectIds.add(id);
     connectedWithSound.add(withSound);
     if (connectError case final error?) throw error;
     connectedId = id;
     _connectionController.add(true);
+    _stalled = false;
+    if (otaStatus.state == otaStateReceiving && _verifyingReads == 0) otaStatus = const OtaStatus(otaStateIdle, 0, 0); // it went with its link
     if (!refusePairing) _wake(sleepTimer: false);
-    if (_restartPending) {
+    if (_stillDone) {
+      _stillDone = false;
+    } else if (_restartPending) {
       // The fake badge "restarted" into the new image, which waits for CONFIRM (SPEC-OTA G8)
       _restartPending = false;
       infoBuild = _otaNewBuild;
@@ -1067,7 +1075,36 @@ class FakeBadgeLink implements BadgeLink {
   bool otaPlaying = false;
 
   /// Drop this chunk index on the floor (to test offset errors).
-  int? otaDropChunk;
+  int? otaDropChunk; // once
+
+  /// From this chunk on (of a transfer; once) none arrives until the link is a new one.
+  int? otaStallChunk;
+  bool _stalled = false;
+
+  /// Loses the link once for each entry, when that many bytes of a transfer have arrived; the badge drops the image.
+  final List<int> otaDropAt = <int>[];
+
+  /// Loses the link once at END: 'before' the commit, 'after' the restart into the new image, or in between ('done').
+  /// 'verifying': the badge still checks the image during the next three reads of INFO; 'late': it has not even begun; 'stuck': nor ever will.
+  String? otaDropAtEnd;
+
+  /// At END, once: this error ends the transfer, and the link drops before the app can read it.
+  int? otaErrorAtEnd;
+  bool _stillDone = false;
+  int _verifyingReads = 0;
+
+  /// The next connections find the transfer of the old link still running, for this many status reads (G4).
+  int otaStaleReads = 0;
+
+  void _loseTransfer() {
+    _otaBuffer.clear();
+    otaStatus = const OtaStatus(otaStateIdle, 0, 0);
+    dropLink();
+  }
+
+  void _needLink() {
+    if (connectedId == null) throw const BadgeLinkException('The badge is not connected');
+  }
 
   /// Simulate a dropped link: OTA status reads never complete.
   bool otaHangReads = false;
@@ -1092,17 +1129,30 @@ class FakeBadgeLink implements BadgeLink {
   String? get deviceId => connectedId;
 
   @override
-  Future<BadgeInfo> readInfo() async =>
-      BadgeInfo(build: infoBuild, slot: 0, imageState: infoImageState, otaState: otaStatus.state, version: infoVersion);
+  Future<BadgeInfo> readInfo() async {
+    final info = BadgeInfo(
+        build: infoBuild, slot: 0, imageState: infoImageState, otaState: otaStatus.state, version: infoVersion);
+    if (_verifyingReads > 0 && --_verifyingReads == 0) otaStatus = OtaStatus(otaStateDone, 0, _otaBuffer.length);
+    return info;
+  }
 
   @override
-  Future<OtaStatus> readOtaStatus() => otaHangReads ? Completer<OtaStatus>().future : Future.value(otaStatus);
+  Future<OtaStatus> readOtaStatus() async {
+    if (otaHangReads) return Completer<OtaStatus>().future;
+    _needLink();
+    if (otaStaleReads > 0) {
+      otaStaleReads--;
+      return const OtaStatus(otaStateReceiving, 0, 100);
+    }
+    return otaStatus;
+  }
 
   @override
   Stream<OtaStatus> otaStatusUpdates() => _otaController.stream;
 
   @override
   Future<void> otaControl(List<int> bytes) async {
+    _needLink();
     otaControlWrites.add(List<int>.from(bytes));
     final cmd = bytes.isEmpty ? 0 : bytes[0];
     if (cmd == otaCommandConfirm) {
@@ -1127,6 +1177,24 @@ class FakeBadgeLink implements BadgeLink {
       return;
     }
     if (cmd == otaCommandEnd) {
+      if (otaErrorAtEnd case final error?) {
+        otaErrorAtEnd = null;
+        otaStatus = OtaStatus(otaStateError, error, _otaBuffer.length);
+        return dropLink();
+      }
+      final drop = otaDropAtEnd;
+      otaDropAtEnd = null;
+      if (drop == 'before') return _loseTransfer();
+      if (drop != null) {
+        _restartPending = true;
+        _stillDone = drop != 'after';
+        _verifyingReads = switch (drop) { 'verifying' || 'late' => 3, 'stuck' => 1000, _ => 0 };
+        otaStatus = OtaStatus(
+            drop == 'late' || drop == 'stuck' ? otaStateReceiving : (_verifyingReads > 0 ? otaStateVerifying : otaStateDone),
+            0,
+            _otaBuffer.length);
+        return dropLink();
+      }
       if (otaStatus.state != otaStateReceiving || _otaBuffer.length != _otaSize) {
         _setOta(otaStateError, 3, _otaBuffer.length);
         return;
@@ -1145,7 +1213,15 @@ class FakeBadgeLink implements BadgeLink {
   Future<void> otaData(List<int> bytes) async {
     if (otaStatus.state != otaStateReceiving) return;
     final index = _otaChunks++;
-    if (index == otaDropChunk) return;
+    if (index == otaDropChunk) {
+      otaDropChunk = null;
+      return;
+    }
+    if (index == otaStallChunk) {
+      otaStallChunk = null;
+      _stalled = true;
+    }
+    if (_stalled) return;
     final offset = bytes[0] | bytes[1] << 8 | bytes[2] << 16 | bytes[3] << 24;
     if (offset != _otaBuffer.length) {
       _setOta(otaStateError, 5, _otaBuffer.length);
@@ -1153,6 +1229,10 @@ class FakeBadgeLink implements BadgeLink {
     }
     _otaBuffer.addAll(bytes.sublist(4));
     final received = _otaBuffer.length;
+    if (otaDropAt.isNotEmpty && received >= otaDropAt.first) {
+      otaDropAt.removeAt(0);
+      return _loseTransfer();
+    }
     if (_otaChunks % 4 == 0 || received == _otaSize) {
       _setOta(otaStateReceiving, 0, received);
     } else {

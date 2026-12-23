@@ -1129,6 +1129,66 @@ void test_waits_for_a_call() {
   endTest();
 }
 
+// G18: a transfer cut by its link leaves nothing behind, and the next one starts at 0 on the new link.
+void test_starts_over_after_a_drop() {
+  beginTest("G18_OV1_drop_discards_the_image_and_a_new_link_starts_at_0");
+  FakeFlash f;
+  ota::Updater u(f);
+  prepare(u, f, 3);
+  const ota::Link before = OWNER;
+  ota::Link after = OWNER;
+  after.generation = before.generation + 1;
+  const uint8_t abc[3] = { 'a', 'b', 'c' };
+  sendData(u, 0, abc, 2, 103);
+  checkStatus(u, ota::RECEIVING, ota::E_NONE, 2);
+
+  // The phone is back before the badge has noticed the end of the old link: refused, and nothing changes
+  uint8_t begin[41] = { 0x10, 3 };
+  decodeDigest("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", begin + 5);
+  u.control(after, begin, sizeof(begin), false, 104);
+  checkRejection(u, after);
+  checkStatus(u, ota::RECEIVING, ota::E_NONE, 2);
+
+  u.linkDropped(before);
+  checkStatus(u, ota::IDLE, ota::E_NONE, 0);
+  CHECK(f.abortCalls == 1 && f.bootCalls == 0 && !u.active());
+
+  u.control(after, begin, sizeof(begin), false, 105);
+  u.tick(false, 106);
+  checkStatus(u, ota::RECEIVING, ota::E_NONE, 0);
+  uint8_t chunk[7] = { 0, 0, 0, 0, 'a', 'b', 'c' };
+  u.data(after, chunk, sizeof(chunk), 107);
+  u.linkDropped(before);  // late news of the old link
+  checkStatus(u, ota::RECEIVING, ota::E_NONE, 3);
+  const uint8_t end = 0x11;
+  u.control(after, &end, 1, false, 108);
+  u.tick(false, 109);
+  checkStatus(u, ota::DONE, ota::E_NONE, 3);
+  CHECK(f.beginCalls == 2 && f.bootCalls == 1 && f.misuse == 0);
+  endTest();
+}
+
+void test_quiet_watch() {
+  beginTest("G19_OV4_one_line_per_second_of_quiet");
+  const uint32_t starts[2] = { 5000u, 0xFFFFFF00u };
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t t = starts[i];
+    ota::QuietWatch w;
+    w.begin(t);
+    CHECK(!w.look(t, t) && !w.look(t, t + 999u));
+    CHECK(w.look(t, t + 1000u) && !w.look(t, t + 1001u) && !w.look(t, t + 1999u));
+    CHECK(w.look(t, t + 2000u) && w.longestMs() == 2000u);
+    CHECK(!w.look(t + 2500u, t + 2500u) && w.longestMs() == 2500u && w.lastMs() == t + 2500u);
+    CHECK(!w.look(t + 2600u, t + 2599u));               // arrived after the clock was read
+    CHECK(!w.look(t + 2600u, t + 3599u) && w.look(t + 2600u, t + 3600u));
+    CHECK(w.look(t + 2600u, t + 8700u) && !w.look(t + 2600u, t + 8701u));  // loop() was late: one line, not six
+    CHECK(w.longestMs() == 6101u);
+    w.begin(t + 9000u);
+    CHECK(w.longestMs() == 0 && !w.look(t + 2600u, t + 9001u));
+  }
+  endTest();
+}
+
 } // namespace
 
 int main() {
@@ -1149,6 +1209,8 @@ int main() {
   test_large_transfer();
   test_last_chunk_notifies();
   test_waits_for_a_call();
+  test_starts_over_after_a_drop();
+  test_quiet_watch();
 
   printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed > 0 ? 1 : 0;

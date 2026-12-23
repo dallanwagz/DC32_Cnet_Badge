@@ -31,6 +31,8 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
   0x10b). L2CAP takes that for two calls that crossed: it keeps the channel, goes back to "connecting" and waits for the phone's call until its own link timer of 60 s ends
   (`l2c_csm_closed`, `l2c_link_hci_conn_comp`, `L2CAP_LINK_CONNECT_TOUT`). Only then is "disconnected" reported. Meanwhile a new `esp_a2d_connect` is ignored and a disconnect is not handled
   (`btc_av_state_opening_handler`). `BTA_AvClose` would free the memory of the service search that still runs. So nothing public shortens these 60 s.
+- F12 This SDK never reports the end of a Classic link (`ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT`): `btm_acl_disconnected` first lets L2CAP remove the link's record and then looks for that record to report it. The
+  serial log of builds 8 to 15 has not one "Classic link down". So the badge counted links up and never down.
 
 ## Security
 
@@ -134,6 +136,14 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
   still within the 75 s of K25. The log then says so instead of naming the pause. This remains after a power cut that is shorter than the phone's timeout (the mark is lost), after the first
   update from build 13 or older (it restarts without closing the link), with a phone whose timeout is longer than 20 s, and after a 27 sent in the first 20 s with the mark.
   *Rejected:* sending a second page by hand into the stack's wait (`btsnd_hcic_create_conn`). L2CAP would accept its result, but the function changes security-manager state that belongs to another task.
+- K35 (repairs K33, K2 and K6, which count links) The badge asks for what F12 does not tell: while a Classic link is up, every 500 ms (50 ms once it closes links for a restart) it runs
+  `BTM_IsAclConnectionUp` for each of them in Bluedroid's own task (`osi_thread_post`, never waits), the only place where that list may be read. A link that is gone is taken off the table, the last one removes
+  the mark, and loop() prints "Classic link down". After an update the link closes within about a second (KH10), so the mark is gone when the badge restarts, and the first call goes out after 2 s.
+  If the link does not close within the 1.5 s, the mark stays and the first call waits 20 s, which is then right: the phone may still hold the link.
+  Side effects, all intended by the older rules: a second phone gets the audio key again after the first one's link has gone (K2), "Forget all phones" no longer waits 8 s for a link that is
+  gone (K6), and a crash without a Classic link has the short wait.
+  *Rejected:* holding the restart until the event arrives (it never does, so every update would wait for the limit), and marking the link as "closed by us" when closing is asked (wrong when it did not
+  close, and it repairs neither K2 nor K6).
 
 ## App
 
@@ -184,6 +194,8 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
 - KV17 BEGIN during a call: SPEC-OTA G16.
 - KV18 started with the mark, nobody answers: calls at 20.0, 28.1, 38.2, 53.4 and 73.5 s, "gave up" at 78.6 s; audio that comes up before the first call ends it. A start without the mark is KV14 again.
 - KV19 a call refused with 0x0B at 2.0 s: failed at 17.0 s, no call while the stack still waits, call 2 as soon as it reports "disconnected" at 62.0 s.
+- KV20 the link table: up twice counts once; down counts once, unknown is ignored; before a restart each link is closed once, also one that comes up meanwhile and a new one of the same phone; a fifth link is
+  ignored. No link: first call after 2 s; one link: 20 s.
 
 ## Review (2026-12-22, Gemma 4 31B through `harness`; GPT-6 was out of credit and Gemini out of quota)
 
@@ -214,3 +226,6 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
 - KH8 Build 13-1f974ab, installed by build 12 with audio connected and paused: audio came back 63 s after the start. Call 1 failed after 2 s with 0x10b, and call 2 went out exactly 60 s after call 1 and
   connected at once. Cause: F11. Hence K33 and K34.
 - KH9 K33 and K34 were reviewed by GPT-6 through `harness` before any hardware run. Taken: the links that are up are closed, not the bonded phones, and also one that comes up after DONE.
+- KH10 Build 14 to 15 on the badge: the badge closed the link in the second of DONE and audio went down in the same second, but build 15 still waited 20 s before its first call. No 0x10b; audio 21 s after
+  the start. Cause: F12, the mark was never removed. Hence K35, which has not run on hardware yet.
+- KH11 K35 was reviewed against excerpts of the ESP-IDF sources by Claude Fable through `harness` (GPT-6 failed in its command line, Gemini was out of quota): no finding in it.

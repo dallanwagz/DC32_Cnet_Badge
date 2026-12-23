@@ -802,6 +802,27 @@ void main() {
       expect(find.text('Connected'), findsOneWidget);
     });
 
+    testWidgets('the link drops in the transfer: the update starts over by itself and says so (G18)', (tester) async {
+      final link = HalfwayLink()..otaDropAt.add(10000);
+      await pumpApp(tester, link, bundle: firmware(size: 40000));
+      await tapKey(tester, 'tab-device');
+      await tapKey(tester, 'ota-update-button');
+      await tapKey(tester, 'dialog-confirm');
+      expect(tester.widget<Text>(find.byKey(const Key('ota-hint'))).data, startsWith('Keep your phone'));
+      await settleReal(tester, 4000);
+      expect(find.text('Sending'), findsOneWidget);
+      expect(find.text('Update stopped'), findsNothing);
+      expect(tester.widget<Text>(find.byKey(const Key('ota-hint'))).data,
+          startsWith('The connection was interrupted, so the update started over. This is try 2 of 4.'));
+      link.resume();
+      await settleReal(tester, 12000);
+      expect(find.text('All done'), findsOneWidget);
+      expect(link.infoBuild, 7);
+      await tapKey(tester, 'ota-done-button');
+      await tapKey(tester, 'tab-live');
+      expect(find.text('Connected'), findsOneWidget);
+    });
+
     testWidgets('a phone that cannot keep its screen on still updates (N9)', (tester) async {
       final screen = FakeScreen()..broken = true;
       await pumpApp(tester, _badge(), bundle: firmware(), screen: screen);
@@ -824,7 +845,7 @@ void main() {
       expect(find.text('Look again'), findsOneWidget);
     });
 
-    testWidgets('a running update cannot be left, and ends by itself when the link is lost (M1, N9)', (tester) async {
+    testWidgets('a running update cannot be left, starts over when the link is lost, and ends when the badge stays away (M1, N9, G18)', (tester) async {
       final link = _badge()..otaHangReads = true;
       final screen = FakeScreen();
       await pumpApp(tester, link, bundle: firmware(), screen: screen);
@@ -836,8 +857,11 @@ void main() {
       await settle(tester);
       expect(find.text('Getting ready'), findsOneWidget);
       link.dropLink(); // the updater owns the link: no reconnect behind its back
-      await settle(tester, 3000);
-      expect(link.connectCount, 1);
+      link.connectError = const BadgeLinkException('gone');
+      await settle(tester, 9000);
+      expect(link.connectCount, lessThanOrEqualTo(6)); // the updater's 5 tries; the app has none of its own
+      expect(find.text('Trying again'), findsOneWidget);
+      expect(find.text('Connecting to your badge again'), findsOneWidget);
       expect(screen.calls, <String>['hold']);
       await settleReal(tester, 9000);
       expect(find.text('Update stopped'), findsOneWidget);

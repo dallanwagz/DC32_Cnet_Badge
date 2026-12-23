@@ -210,6 +210,7 @@ class _OtaScreenState extends State<OtaScreen> {
 
   String _detail() {
     final p = _progress;
+    if (p.phase == 'Trying again') return 'Connecting to your badge again';
     if (p.phase != 'Sending') return _updater.committed ? 'Your badge restarts by itself' : 'One moment';
     final rate = p.rate > 0 ? '${(p.rate / 1024).toStringAsFixed(1)} KB/s' : '';
     final left = p.remaining;
@@ -248,7 +249,11 @@ class _OtaScreenState extends State<OtaScreen> {
                             ),
                           ),
                           if (_running)
-                            Text('Keep your phone next to the badge and leave this app open.',
+                            Text(
+                                '${_progress.attempt > 1 ? 'The connection was interrupted, so the update started over. This is '
+                                    'try ${_progress.attempt} of ${OtaUpdater.maxRestarts + 1}. ' : ''}'
+                                'Keep your phone next to the badge and leave this app open.',
+                                key: const Key('ota-hint'),
                                 style: AppText.body.copyWith(color: AppColors.muted)),
                           if (_result != null)
                             Text(_result!,
@@ -270,7 +275,7 @@ class _OtaScreenState extends State<OtaScreen> {
                         ),
                         if (_running)
                           Visibility(
-                            visible: !_updater.committed,
+                            visible: _updater.canCancel,
                             maintainSize: true,
                             maintainAnimation: true,
                             maintainState: true,
