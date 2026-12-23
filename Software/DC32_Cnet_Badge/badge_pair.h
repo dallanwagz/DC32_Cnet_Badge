@@ -130,6 +130,7 @@ private:
 // K25..K27: after a start the badge calls the phone that had audio last
 const int RECONNECT_CALLS = 5;
 const uint32_t RECONNECT_FIRST_MS = 2000;       // the Bluetooth stack comes up in other tasks
+const uint32_t RECONNECT_HELD_MS = 20000;      // K33: the phone may still hold the link from before the restart
 const uint32_t RECONNECT_WINDOW_MS = 75000;     // no call begins later
 enum ReconnectStep {
   RECONNECT_NOTHING = 0,
@@ -151,7 +152,7 @@ struct ReconnectInputs {
 class Reconnector {
 public:
   Reconnector();
-  void start(uint32_t nowMs);
+  void start(uint32_t nowMs, bool held = false);  // held: K33
   void stop() { state_ = IDLE; }
   bool running() const { return state_ != IDLE; }
   bool calling() const { return state_ == CALLING; }
@@ -162,6 +163,7 @@ private:
   enum State { IDLE, WAITING, CALLING };
   State state_;
   int calls_;
+  uint32_t firstMs_;
   uint32_t startedAt_;
   uint32_t at_;           // when the pause or the call began
 };

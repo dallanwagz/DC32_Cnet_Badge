@@ -18,6 +18,8 @@ void setPlaying(bool playing);
 // An update is running (PREPARING, RECEIVING or VERIFYING): Play must not start music, settings saves wait and
 // FORGET_BONDS is refused (G6).
 bool active();
+// The update is done and the badge restarts within RESTART_DELAY_MS (G5, G17).
+bool restarting();
 // loop() only, for what must not begin during an update (SPEC-PAIR K32). BEGIN is admitted in the OTA task; while a Gate
 // exists it waits, so updating() stays true to its word. Keep it short, and never two at once.
 class Gate {

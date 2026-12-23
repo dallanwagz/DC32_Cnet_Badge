@@ -172,3 +172,4 @@ SPEC-IDLE.md stay true unless a rule here overrides them.
   when the call has ended, or 16 s after BEGIN at the latest. An unanswered call takes about 5 s; both clients wait 60 s for RECEIVING. ABORT, a
   dropped link and starting audio end the update as always. Admission (BEGIN to PREPARING) happens under the lock that loop() holds while it
   begins a call. Vectors: held at +0 and at +15999 ms, no flash call; released, or +16000 ms: begin, RECEIVING; held in RECEIVING: no effect.
+- G17 (amends G5) Between DONE and the restart the badge closes its Classic links (SPEC-PAIR K33). The restart comes after the same 1500 ms, whether that worked or not.

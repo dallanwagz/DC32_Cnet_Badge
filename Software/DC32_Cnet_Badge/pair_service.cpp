@@ -6,6 +6,7 @@
 #include <BLE2902.h>
 #include <string.h>
 #include <atomic>
+#include "esp_attr.h"
 
 // The security settings Bluedroid reads for every pairing (F5): tBTE_APPL_CFG in the SDK's bte_appl.h, eight bytes.
 // Not in a public header, so takeOverClassicEvents() checks its content before anything writes to it (K4).
@@ -14,6 +15,14 @@ extern "C" uint8_t bte_appl_cfg[pairing::SDK_CONFIG_LEN];
 // What the stack last told the controller about answering Classic calls and searches (btm_inq.c). Only read, for the log.
 extern "C" uint16_t BTM_ReadConnectability(uint16_t *window, uint16_t *interval);
 extern "C" uint16_t BTM_ReadDiscoverability(uint16_t *window, uint16_t *interval);
+
+// BTA's own way to end a Classic link: posts a message to the Bluetooth task and returns. The public API can only end
+// audio; the link below it would outlive the restart (K33). Transport 1 is Classic.
+extern "C" void BTA_DmCloseACL(uint8_t bda[6], uint8_t removeDevice, uint8_t transport);
+
+// K33: LINK_MARK while a Classic link is up. Survives a reset; after a power cut it holds anything.
+const uint32_t LINK_MARK = 0x4C494E4B;
+RTC_NOINIT_ATTR uint32_t linkMark;
 
 namespace pairsvc {
 
@@ -37,6 +46,12 @@ struct Link {
   uint8_t value[pairing::AUDIO_LINK_LEN];   // what a read answers
 };
 
+struct ClassicLink {
+  bool used;
+  bool closeAsked;                          // K33
+  uint8_t addr[6];
+};
+
 struct Identity {  // loop() only, one per link
   bool known;
   bool keyStored;
@@ -45,6 +60,7 @@ struct Identity {  // loop() only, one per link
 
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 Link links[MAX_LINKS] = {};                 // guarded by mux
+ClassicLink classicPeers[MAX_LINKS] = {};   // guarded by mux; the links that are up
 esp_gatt_if_t gatts = ESP_GATT_IF_NONE;     // guarded by mux
 esp_a2d_connection_state_t audio = ESP_A2D_CONNECTION_STATE_DISCONNECTED;  // guarded by mux
 uint8_t audioPeer[6] = {};                  // guarded by mux
@@ -68,6 +84,7 @@ std::atomic<int> lateCalls(0);              // K31, not printed yet
 std::atomic<bool> bondsChanged(true);
 std::atomic<bool> wantConnectable(false);
 std::atomic<bool> forgetRuns(false);        // written by loop()
+std::atomic<bool> closing(false);           // written by loop(): the badge is about to restart (K33)
 
 esp_bt_gap_cb_t nextClassic = NULL;
 BLECharacteristic *chr = NULL;
@@ -76,6 +93,7 @@ Identity identities[MAX_LINKS] = {};
 pairing::Pager pager;
 pairing::Forgetter forgetter;               // loop() only
 pairing::Reconnector reconnector;           // loop() only
+bool heldBefore = false;                    // setup() only: a Classic link was up when the badge restarted (K33)
 bool lastKnown = false;                     // loop() only: the phone that had audio last
 uint8_t lastPhone[6] = {};
 
@@ -87,6 +105,21 @@ Link *findLink(uint16_t connId) {  // call with mux held
     if (links[i].used && links[i].connId == connId) return &links[i];
   }
   return NULL;
+}
+
+void noteClassicLink(const uint8_t addr[6], bool up) {
+  portENTER_CRITICAL(&mux);
+  ClassicLink *slot = NULL;
+  for (int i = 0; i < MAX_LINKS; ++i) {
+    if (classicPeers[i].used && memcmp(classicPeers[i].addr, addr, 6) == 0) classicPeers[i].used = false;
+    if (!classicPeers[i].used) slot = &classicPeers[i];
+  }
+  if (up && slot != NULL) {
+    slot->used = true;
+    slot->closeAsked = false;
+    memcpy(slot->addr, addr, 6);
+  }
+  portEXIT_CRITICAL(&mux);
 }
 
 // The offered pairing is over, however it ended: Classic may answer again (K5)
@@ -127,11 +160,17 @@ void classicEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
     bondsChanged = true;
   } else if (event == ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT) {
     const bool up = param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_HCI_SUCCESS;  // HCI codes have their own base
-    if (up) classicLinks++;
+    if (up) {
+      noteClassicLink(param->acl_conn_cmpl_stat.bda, true);
+      classicLinks++;
+      linkMark = LINK_MARK;
+    }
     Serial.printf("[pair] Classic link %s, " ADDR ", status 0x%x\n", up ? "up" : "failed",
       ADDR_ARGS(param->acl_conn_cmpl_stat.bda), (unsigned)param->acl_conn_cmpl_stat.stat);
   } else if (event == ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT) {
+    noteClassicLink(param->acl_disconn_cmpl_stat.bda, false);
     if (classicLinks > 0) classicLinks--;
+    if (classicLinks == 0) linkMark = 0;
     Serial.printf("[pair] Classic link down, " ADDR ", reason 0x%x\n",
       ADDR_ARGS(param->acl_disconn_cmpl_stat.bda), (unsigned)param->acl_disconn_cmpl_stat.reason);
   } else if (event == ESP_BT_GAP_REMOVE_BOND_DEV_COMPLETE_EVT) {
@@ -188,6 +227,8 @@ void lookUpIdentities(const Link copy[MAX_LINKS]) {
 
 void takeOverClassicEvents(esp_bt_gap_cb_t next) {
   nextClassic = next;
+  heldBefore = linkMark == LINK_MARK;
+  linkMark = 0;
   // Before BLEDevice::init(), which already changes one of these values
   sdkKnown = pairing::knownSdkConfig(bte_appl_cfg);
   Serial.printf("[pair] one-step pairing %s\n", sdkKnown ? "ready" : "off: unknown SDK configuration");
@@ -377,7 +418,7 @@ void windowOpened() {
 }
 
 bool forgetting() { return forgetRuns; }
-bool classicClosed() { return forgetRuns || offered; }
+bool classicClosed() { return forgetRuns || offered || closing; }
 bool calling() { return pageRunning || reconnectRunning; }
 void callCameTooLate() { lateCalls++; }
 
@@ -495,9 +536,24 @@ void startReconnect(uint32_t nowMs, const uint8_t last[6]) {
     Serial.printf("[pair] reconnect: nobody to call, no Classic key for the last phone " ADDR "\n", ADDR_ARGS(lastPhone));
     return;
   }
-  Serial.printf("[pair] reconnect: will call the last phone " ADDR "%s\n", ADDR_ARGS(lastPhone),
-    last == NULL ? " (the only one with a Classic key)" : "");
-  reconnector.start(nowMs);
+  reconnector.start(nowMs, heldBefore);
+  Serial.printf("[pair] reconnect: will call the last phone " ADDR "%s in %u s%s\n", ADDR_ARGS(lastPhone),
+    last == NULL ? " (the only one with a Classic key)" : "", (unsigned)(reconnector.pauseMs() / 1000),
+    heldBefore ? ", it may still hold the link from before the restart" : "");
+}
+
+void closeForRestart() {
+  if (!closing.exchange(true)) esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+  // In every turn: a link that was coming up at that moment is closed too
+  for (int i = 0; i < MAX_LINKS; ++i) {
+    portENTER_CRITICAL(&mux);
+    ClassicLink l = classicPeers[i];
+    classicPeers[i].closeAsked = true;
+    portEXIT_CRITICAL(&mux);
+    if (!l.used || l.closeAsked) continue;
+    Serial.printf("[pair] restart: closing the Classic link, " ADDR "\n", ADDR_ARGS(l.addr));
+    BTA_DmCloseACL(l.addr, 0, 1);
+  }
 }
 
 bool reconnectLoop(uint32_t nowMs, bool updating, uint8_t out[6]) {
@@ -527,8 +583,13 @@ bool reconnectLoop(uint32_t nowMs, bool updating, uint8_t out[6]) {
   if (step == pairing::RECONNECT_NO_ANSWER || step == pairing::RECONNECT_GAVE_UP) reconnectRunning = false;  // also without an event
   switch (step) {
     case pairing::RECONNECT_NO_ANSWER:
-      Serial.printf("[pair] reconnect: call %d of %d failed, next one in %u s\n", reconnector.call(),
-        pairing::RECONNECT_CALLS, (unsigned)(reconnector.pauseMs() / 1000));
+      if (in.audioIdle) {
+        Serial.printf("[pair] reconnect: call %d of %d failed, next one in %u s\n", reconnector.call(),
+          pairing::RECONNECT_CALLS, (unsigned)(reconnector.pauseMs() / 1000));
+      } else {  // K34
+        Serial.printf("[pair] reconnect: call %d of %d failed, next one when the stack gives it up, up to 60 s after the call\n",
+          reconnector.call(), pairing::RECONNECT_CALLS);
+      }
       break;
     case pairing::RECONNECT_CONNECTED:
       Serial.printf("[pair] reconnect: over, audio is connected (after %d calls)\n", reconnector.call());

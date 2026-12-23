@@ -883,7 +883,7 @@ void runCommand(const player::Command &command, uint32_t now) {
 		case player::OP_AUDIO_PAGE: {  // SPEC-PAIR K10
 			esp_bd_addr_t phone;
 			otasvc::Gate gate;  // no update begins between the look and the call (K32)
-			if (pairsvc::pageRequested(now, command.connId, gate.updating(), phone)) a2dp_sink.connect_to(phone);
+			if (pairsvc::pageRequested(now, command.connId, gate.updating() || otasvc::restarting(), phone)) a2dp_sink.connect_to(phone);
 			gate.setCalling(pairsvc::calling());
 			break;
 		}
@@ -1353,6 +1353,7 @@ void loop() {
 	playerLoop(now);
 	forgetLoop(now);
 	reconnectLoop(now);
+	if (otasvc::restarting()) pairsvc::closeForRestart();  // SPEC-PAIR K33
 	if (pairsvc::loop(now)) a2dp_sink.set_connectable(true);  // SPEC-PAIR K5, K12
 	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
 	otasvc::healthLoop(now);

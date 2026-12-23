@@ -22,7 +22,7 @@ bool usable();                                     // K4
 
 // Any task
 bool forgetting();                                 // K6: nobody may connect or pair
-bool classicClosed();                              // K5, K6: Classic must not answer now
+bool classicClosed();                              // K5, K6, K33: Classic must not answer now
 bool calling();                                    // K32: a call of the badge is under way
 void callCameTooLate();                            // K31: counted here, printed by loop()
 
@@ -45,6 +45,7 @@ bool pageRequested(uint32_t nowMs, uint16_t connId, bool updating, uint8_t out[6
 void startReconnect(uint32_t nowMs, const uint8_t last[6]);
 bool reconnectLoop(uint32_t nowMs, bool updating, uint8_t out[6]);  // true: call `out` now
 bool newAudioPhone(uint8_t out[6]);                               // true once per change: record `out` (K26)
+void closeForRestart();                                           // K33: in every turn from DONE to the restart
 // True: make the badge connectable on Classic again (K5, K12)
 bool loop(uint32_t nowMs);
 

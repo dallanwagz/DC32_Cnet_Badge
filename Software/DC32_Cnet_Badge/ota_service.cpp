@@ -329,6 +329,7 @@ void linkDown(uint16_t connId) {
 void setPlaying(bool p) { playing = p; }
 
 bool active() { return updating; }
+bool restarting() { return otaStateNow.load() == ota::DONE; }
 
 Gate::Gate() { xSemaphoreTake(gate, portMAX_DELAY); }
 Gate::~Gate() { xSemaphoreGive(gate); }
