@@ -107,12 +107,9 @@ class SettingsSync {
     change(next);
     final after = next.encode();
     for (var i = 1; i < settingsLength; i++) {
-      if (after[i] != before[i]) _dirty[i] = after[i];
-    }
-    // A palette is one value: never mix its bytes with another phone's (SPEC-V3 A35)
-    if (<int>[for (var i = paletteOffset; i < paletteEnd; i++) i].any((i) => after[i] != before[i])) {
-      for (var i = paletteOffset; i < paletteEnd; i++) {
-        _dirty[i] = after[i];
+      if (after[i] == before[i]) continue;
+      for (final k in _valueOf(i)) {
+        _dirty[k] = after[k];
       }
     }
     _readBackTimer?.cancel();
@@ -270,8 +267,20 @@ class SettingsSync {
     _finishPump();
   }
 
-  /// Removes sent edits, except those changed again since.
-  void _forget(Map<int, int> sent) => sent.forEach((i, v) {
-        if (_dirty[i] == v) _dirty.remove(i);
-      });
+  /// The bytes that make one value with byte [i]. A palette and a pad's tap and hold are never mixed with bytes from
+  /// another phone (SPEC-V3 A35, SPEC-PADS PA33).
+  static Iterable<int> _valueOf(int i) {
+    final (from, to) = switch (i) {
+      >= paletteOffset && < paletteEnd => (paletteOffset, paletteEnd),
+      >= padMapOffset => (i & ~1, (i & ~1) + 2),
+      _ => (i, i + 1),
+    };
+    return Iterable<int>.generate(to - from, (k) => from + k);
+  }
+
+  /// Removes sent edits, except values of which any byte was changed again since (PMA2).
+  void _forget(Map<int, int> sent) => <int>[
+        for (final i in sent.keys)
+          if (_valueOf(i).every((k) => _dirty[k] == sent[k])) i,
+      ].forEach(_dirty.remove);
 }

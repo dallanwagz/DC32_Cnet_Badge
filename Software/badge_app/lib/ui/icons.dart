@@ -6,7 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'tokens.dart';
 
 enum AppIcon {
-  rewind, play, pause, forward, minus, plus, volume, muted, live, studio, device, chevron, back, close, more, check
+  rewind, play, pause, forward, minus, plus, volume, muted, live, studio, device, chevron, back, close, more, check, lock
 }
 
 class AppIconView extends StatelessWidget {
@@ -110,6 +110,15 @@ class _IconPainter extends CustomPainter {
         }
       case AppIcon.check:
         poly(const [5, 12.5, 10, 17.5, 19, 7]);
+      case AppIcon.lock:
+        canvas.drawRRect(RRect.fromLTRBR(5, 11, 19, 20, const Radius.circular(2)), line);
+        canvas.drawPath(
+            Path()
+              ..moveTo(8, 11)
+              ..lineTo(8, 8)
+              ..arcToPoint(const Offset(16, 8), radius: const Radius.circular(4))
+              ..lineTo(16, 11),
+            line);
     }
   }
 

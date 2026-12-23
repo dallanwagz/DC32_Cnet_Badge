@@ -32,10 +32,10 @@ static void vectors() {
   uint8_t b[NOW_MAX_LEN];
   State off = { 0x1F, SLEEP_OFF, 0, 0 };
   encodeState(off, b);
-  CHECK(hex(b, STATE_LEN) == "01 1F 00 00 00 00 00 00 00 00", "NV1 (tenth byte: SPEC-V3 VA12)");
+  CHECK(hex(b, STATE_LEN) == "01 1F 00 00 00 00 00 00 00 00 00", "NV1 (tenth byte: SPEC-V3 VA12)");
   State run = { 0x1F, SLEEP_RUNNING, 1800, 30 };
   encodeState(run, b);
-  CHECK(hex(b, STATE_LEN) == "01 1F 00 00 00 01 08 07 1E 00", "NV2");
+  CHECK(hex(b, STATE_LEN) == "01 1F 00 00 00 01 08 07 1E 00 00", "NV2");
   NowPlaying n = {};
   CHECK(hex(b, encodeNowPlaying(n, b)) == "01 00 00 00 00 00 00 00", "NV4");
   n.durationMs = 252000;

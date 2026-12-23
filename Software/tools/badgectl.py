@@ -13,6 +13,9 @@
                                              twinkle | fire | breathe | comets | cycle (or 0-8)
     badgectl.py set brightness=96 fall=30    change settings (names below), then shows them
     badgectl.py pads                         live touch readings, for tuning thresholds (Ctrl-C stops)
+    badgectl.py pads map                     what each pad does when tapped and when held
+    badgectl.py pads set fwd.hold next-mode  change it: PAD.tap ACTION or PAD.hold ACTION, several at once if you like
+    badgectl.py pads defaults                every pad does again what is printed on it
     badgectl.py reset | forget               defaults / unpair every phone, for settings and for music
                                              (asks first; --yes skips)
     badgectl.py scan                         list badges in range
@@ -37,9 +40,14 @@ while cycling), idle-brightness (8-255).
 Newer firmware: palette (1-4 colours, e.g. palette=ff0000,ffaa00, or off for the built-in ones), beat-flash (on | off),
 dim-after (minutes without music or touch until the idle lights dim, 1-240, or off), dim-level (0-255, 0 = dark).
 
+Pad actions: none, play-pause, next, prev, vol-up, vol-down, mute, next-mode, prev-mode (music), next-idle, prev-idle,
+next-look, prev-look (the mode while music plays, else the idle animation), brighter, darker, lights (off / on),
+sleep (30 min timer / cancel). vol-up, vol-down, brighter and darker as a tap repeat while the pad is held, so that pad
+has no hold action. Holding Play for 3 s always opens pairing; its tap can be anything that does not repeat.
+
 The first time, pair: hold Play on the badge for 3 s (the lights pulse blue), then run any command
 that reads settings; macOS pairs on its own. The protocol is SPEC-BLE.md part P, amended to v2 by
-SPEC-IDLE.md part Q and to v3 by SPEC-V3.md; the sound connection is SPEC-PAIR.md. All are in Software/led_fx_tests.
+SPEC-IDLE.md part Q, to v3 by SPEC-V3.md and to v4 by SPEC-PADS.md; the sound connection is SPEC-PAIR.md. All are in Software/led_fx_tests.
 """
 import argparse
 import asyncio
@@ -59,7 +67,8 @@ NOW_PLAYING = "3be38369-8c57-4f88-8836-1d8f82cade6e"
 LED_FRAME = "3be3836a-8c57-4f88-8836-1d8f82cade6e"
 AUDIO_LINK = "3be3836b-8c57-4f88-8836-1d8f82cade6e"   # SPEC-PAIR K8
 CAPABILITIES = ["transport", "volume", "now playing", "LED frames", "sleep timer", "palettes", "beat flash",
-                "dim when idle", "one-step pairing", "page for sound"]  # bits 0.. (SPEC-PLAYER N3, SPEC-V3 V8, SPEC-PAIR K9)
+                "dim when idle", "one-step pairing", "page for sound",
+                "pad map"]  # bits 0.. (SPEC-PLAYER N3, SPEC-V3 V8, SPEC-PAIR K9, SPEC-PADS PS4)
 SLEEP_STATES = ["off", "running", "fading", "asleep"]
 # command: (COMMAND byte, capability bit) (N4)
 PLAYER_COMMANDS = {"play": (0x20, 0), "next": (0x21, 0), "prev": (0x22, 0), "mute": (0x23, 1), "vol": (0x24, 1),
@@ -80,20 +89,28 @@ IMAGE_STATES = ["valid", "pending confirmation", "unknown"]
 MODES = ["gradient", "classic", "rainbow", "comets", "spectrum", "pulse", "mirror"]
 PAD_NAMES = ["play", "rwd", "fwd", "vdn", "vup", "mute"]
 IDLE_ANIMS = ["rainbow", "theater", "wipe", "scanner", "twinkle", "fire", "breathe", "comets", "cycle"]
-PROTO_VERSION, STATUS_LEN = 3, 10
-SETTINGS_LENS = {1: 16, 2: 20, 3: 36}  # by version (SPEC-V3 V2)
+PROTO_VERSION, STATUS_LEN = 4, 10
+SETTINGS_LENS = {1: 16, 2: 20, 3: 36, 4: 48}  # by version (SPEC-V3 V2, SPEC-PADS PS1)
+# by code (SPEC-PADS PM1)
+PAD_ACTIONS = ["none", "play-pause", "next", "prev", "vol-up", "vol-down", "mute", "next-mode", "prev-mode", "next-idle",
+               "prev-idle", "next-look", "prev-look", "brighter", "darker", "lights", "sleep"]
+PAD_REPEATS = {4, 5, 13, 14}  # as a tap (PM3)
+PAD_PAIR = 0xFF               # Play's hold, always (PM5)
+PAD_MAP_AT, PAD_MAP_BIT = 36, 10
+DEFAULT_PAD_MAP = bytes.fromhex("01ff030c020b050004000600")  # PM2
 # setting: capability bit (SPEC-V3 V8)
 V3_SETTINGS = {"palette": 5, "beat-flash": 6, "dim-after": 7, "dim-level": 7}
 
-# byte: (name, min, max, default) -- SPEC-BLE.md P4 + SPEC-IDLE.md Q1 + SPEC-V3.md V1
-FIELDS = [("version", 1, 3, 3), ("mode", 0, len(MODES) - 1, 0), ("brightness", 8, 255, 255), ("fallPxPerS", 5, 100, 25),
+# byte: (name, min, max, default) -- SPEC-BLE.md P4 + SPEC-IDLE.md Q1 + SPEC-V3.md V1 + SPEC-PADS.md PS1
+FIELDS = [("version", 1, PROTO_VERSION, PROTO_VERSION), ("mode", 0, len(MODES) - 1, 0), ("brightness", 8, 255, 255), ("fallPxPerS", 5, 100, 25),
           ("peakHold10ms", 0, 200, 60), ("cometPxPerS", 5, 60, 20), ("beatRatioX10", 11, 40, 15),
           ("classicColor100ms", 3, 100, 15), ("volStep", 1, 32, 10)] + \
          [(f"touch_{p}", 5, 120, 20) for p in PAD_NAMES] + [("touchHysteresis", 1, 20, 3)] + \
          [("idleAnim", 0, 8, 8), ("idleSpeedX10", 2, 40, 10), ("idleCycleMin", 1, 60, 2), ("idleBrightness", 8, 255, 255)] + \
          [("paletteStops", 0, 4, 0)] + \
          [(f"palette{i // 3}{'rgb'[i % 3]}", 0, 255, d) for i, d in enumerate(bytes.fromhex("3a1fffc81fe0ff2e88ff9a2e"))] + \
-         [("beatFlash", 0, 1, 0), ("dimAfterMin", 0, 240, 0), ("dimLevel", 0, 255, 32)]
+         [("beatFlash", 0, 1, 0), ("dimAfterMin", 0, 240, 0), ("dimLevel", 0, 255, 32)] + \
+         [(f"{p}.{w}", 0, 255, DEFAULT_PAD_MAP[2 * i + k]) for i, p in enumerate(PAD_NAMES) for k, w in enumerate(("tap", "hold"))]
 
 
 def clamp_field(i, v):
@@ -177,10 +194,12 @@ def player_command(cmd, value=None):
 
 def decode_player(data):
     """SPEC-PLAYER N2: 9 bytes or more -> (capability bits, sleep state, seconds left, minutes set, lights
-    resting). Byte 9 is SPEC-V3 VA12; older firmware does not send it."""
+    resting, lights switched off, settings changed with pads). Bytes 9 and 10 are SPEC-V3 VA12 and SPEC-PADS PS5; older
+    firmware does not send them."""
     if len(data) < 9 or data[0] == 0:
         return None
-    return (*struct.unpack("<IBHB", bytes(data[1:9])), len(data) > 9 and bool(data[9] & 1))
+    lights = data[9] if len(data) > 9 else 0
+    return (*struct.unpack("<IBHB", bytes(data[1:9])), bool(lights & 1), bool(lights & 2), data[10] if len(data) > 10 else 0)
 
 
 def decode_audio_link(data):
@@ -219,11 +238,13 @@ def show_now_playing(n):
 
 
 def show_player(p):
-    caps, state, left, minutes, resting = p
+    caps, state, left, minutes, resting, switched_off, _ = p
     print("supports     " + (", ".join(c for i, c in enumerate(CAPABILITIES) if caps >> i & 1) or "nothing"))
     print(f"sleep timer  {SLEEP_STATES[state] if state < 4 else state}"
           + (f", {left // 60}:{left % 60:02d} left of {minutes} min" if state == 1 else ""))
-    if resting:
+    if switched_off:
+        print("lights       switched off with a pad")
+    elif resting:
         print("lights       resting (dimmed to off)")
 
 
@@ -255,6 +276,57 @@ def show_settings(v):
         print(f"beat-flash  {'on' if v[33] else 'off'}")
         print(f"dim-after   {f'{v[34]} min' if v[34] else 'off'}")
         print(f"dim-level   {v[35]}")
+    if v[0] >= 4:
+        print("pads        `pads map` shows what they do")
+
+
+def action_name(code):
+    if code == PAD_PAIR:
+        return "open pairing"
+    return PAD_ACTIONS[code] if code < len(PAD_ACTIONS) else f"unknown ({code})"
+
+
+def show_pad_map(v):
+    print(f"{'pad':6}{'tap':14}hold")
+    for i, p in enumerate(PAD_NAMES):
+        tap, hold = v[PAD_MAP_AT + 2 * i:PAD_MAP_AT + 2 * i + 2]
+        what = "(repeats the tap)" if tap in PAD_REPEATS else action_name(hold) + (" (3 s, fixed)" if i == 0 else "")
+        print(f"{p:6}{action_name(tap):14}{what}")
+
+
+def parse_pads(words):
+    """['fwd.hold', 'next-mode', ...] -> [(byte of the pad's tap, is it the hold, action)], or exits with the reason (PA40)."""
+    if not words or len(words) % 2:
+        raise SystemExit("pads set takes pairs of PAD.tap or PAD.hold and an action, e.g. `pads set fwd.hold next-mode`")
+    out = []
+    for where, action in zip(words[::2], words[1::2]):
+        pad, _, which = where.lower().partition(".")
+        action = action.lower().replace("_", "-")
+        if pad not in PAD_NAMES or which not in ("tap", "hold"):
+            raise SystemExit(f"'{where}' is not a pad's tap or hold; pads: {', '.join(PAD_NAMES)}, e.g. fwd.hold")
+        if action not in PAD_ACTIONS:
+            raise SystemExit(f"unknown action '{action}'; actions: {', '.join(PAD_ACTIONS)}")
+        code = PAD_ACTIONS.index(action)
+        if pad == "play" and which == "hold":
+            raise SystemExit("Holding Play for 3 s always opens pairing: it is the only way to pair, so it cannot be changed.")
+        if pad == "play" and code in PAD_REPEATS:
+            raise SystemExit(f"{action} repeats while a pad is held, and holding Play opens pairing. Choose another pad for it.")
+        out.append((PAD_MAP_AT + 2 * PAD_NAMES.index(pad), which == "hold", code))
+    return out
+
+
+def apply_pads(v, changes):
+    """Puts parse_pads()'s changes into the values; -> notes for the person. Taps first: they decide about the holds."""
+    notes = []
+    for at, hold, code in sorted(changes, key=lambda c: c[1]):
+        pad = PAD_NAMES[(at - PAD_MAP_AT) // 2]
+        if hold and code and v[at] in PAD_REPEATS:
+            raise SystemExit(f"{pad}'s tap ({action_name(v[at])}) repeats while it is held, so it has no hold action.")
+        v[at + hold] = code
+        if not hold and code in PAD_REPEATS and v[at + 1]:
+            notes.append(f"{pad}'s hold ({action_name(v[at + 1])}) is gone: {action_name(code)} repeats while the pad is held.")
+            v[at + 1] = 0
+    return notes
 
 
 def parse_palette(text):
@@ -331,7 +403,7 @@ def selftest():
     w1 = h("02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF")
     v1 = h("01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03")
     vv1 = h("03 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20")
-    check("VV1", encode(defaults()) == vv1 and decode(vv1) == ("ok", defaults()))
+    check("VV1", encode([3] + defaults()[1:]) == vv1 and decode(vv1) == ("ok", [3] + defaults()[1:]))
     check("W2", decode(v1) == ("ok", [1] + defaults()[1:]) and decode(w1) == ("ok", [2] + defaults()[1:]))
     check("W1 and V1 are written back in their own version (SPEC-V3 V4)",
           encode(decode(w1)[1]) == w1 and encode(decode(v1)[1]) == v1)
@@ -339,17 +411,17 @@ def selftest():
     st, v = decode(h("03 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00 05 01 02 03 04 05 06 07 08 09 0A 0B FF 02"
                      " F1 FF"))
     check("VV2", st == "ok" and encode(v) == vv2)
-    check("VV3", all(decode(bytes([k]) + bytes(n - 1))[0] == "badLength" for n in (15, 17, 19, 21, 35, 37) for k in (1, 2, 3))
+    check("VV3", all(decode(bytes([k]) + bytes(n - 1))[0] == "badLength" for n in (15, 17, 19, 21, 35, 37, 47, 49) for k in (1, 2, 3, 4))
           and decode(b"\x02" + vv1[1:])[0] == decode(b"\x03" + w1[1:])[0] == decode(b"\x03" + v1[1:])[0] == "badVersion")
     check("VV5", encode([2] + v[1:]) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"))
-    check("VV6", decode_player(h("01 FF 00 00 00 00 00 00 00")) == (0xFF, 0, 0, 0, False) and len(CAPABILITIES) == 10)
+    check("VV6", decode_player(h("01 FF 00 00 00 00 00 00 00")) == (0xFF, 0, 0, 0, False, False, 0) and len(CAPABILITIES) == 11)
     vv8 = h("01 FF 00 00 00 00 00 00 00 01")
-    check("VV8", decode_player(vv8) == (0xFF, 0, 0, 0, True) and not decode_player(vv8[:9])[4]
+    check("VV8", decode_player(vv8) == (0xFF, 0, 0, 0, True, False, 0) and not decode_player(vv8[:9])[4]
           and not decode_player(vv8[:9] + b"\xFE")[4])
     v = defaults()
     for kv in (("palette", "#FF0000,00ff7f"), ("beat-flash", "on"), ("dim-after", "5"), ("dim-level", "0")):
         apply_assignment(v, *kv)
-    check("v3 settings", encode(v) == vv1[:20] + h("02 FF 00 00 00 FF 7F FF 2E 88 FF 9A 2E 01 05 00"))
+    check("v3 settings", encode([3] + v[1:]) == vv1[:20] + h("02 FF 00 00 00 FF 7F FF 2E 88 FF 9A 2E 01 05 00"))
     st, v = decode(h("02 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00"))
     check("W3", st == "ok" and encode(v) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"))
     check("W4", decode(w1[:19])[0] == "badLength" and decode(w1 + b"\0")[0] == "badLength"
@@ -370,9 +442,9 @@ def selftest():
           ([61, 75, 57, 1000, 65535, 0], [True, False, False, False, False, True]))
     # SPEC-PLAYER NV1..NV7
     nv1, nv2 = h("01 1F 00 00 00 00 00 00 00"), h("01 1F 00 00 00 01 08 07 1E")
-    check("NV1", decode_player(nv1) == (0x1F, 0, 0, 0, False))
-    check("NV2", decode_player(nv2) == (0x1F, 1, 1800, 30, False))
-    check("NV3", decode_player(nv2 + b"\xAA") == (0x1F, 1, 1800, 30, False) and decode_player(nv1[:8]) is None
+    check("NV1", decode_player(nv1) == (0x1F, 0, 0, 0, False, False, 0))
+    check("NV2", decode_player(nv2) == (0x1F, 1, 1800, 30, False, False, 0))
+    check("NV3", decode_player(nv2 + b"\xA8") == (0x1F, 1, 1800, 30, False, False, 0) and decode_player(nv1[:8]) is None
           and decode_player(b"\0" + nv1[1:]) is None
           and decode_player(h("01 1F 00 00 80 00 00 00 00"))[0] == 0x8000001F)
     check("NV4", decode_now_playing(h("01 00 00 00 00 00 00 00")) == ("", "", "", 0))
@@ -391,8 +463,28 @@ def selftest():
     check("KV6", decode_audio_link(h("01 02 00 03 05 0F AA")) == (2, 0, 3, 5, 15)
           and decode_audio_link(h("01 09 09 09 09 00")) == (0, 0, 0, 0, 0)
           and decode_audio_link(h("00 02 00 00 00 00")) is None and decode_audio_link(h("01 02 00 00 00")) is None)
-    check("KV7", decode_player(h("01 FF 03 00 00 00 00 00 00 00")) == (0x3FF, 0, 0, 0, False))
+    check("KV7", decode_player(h("01 FF 07 00 00 00 00 00 00 00 00")) == (0x7FF, 0, 0, 0, False, False, 0))
     check("KV8", AUDIO_PAGE == 0x27)
+    # SPEC-PADS PV1..PV6. The correction of PV3 is the badge's; this tool refuses such maps instead (PA40).
+    pv1 = h("04") + vv1[1:] + DEFAULT_PAD_MAP
+    check("PV1", encode(defaults()) == pv1 and all(decode(x)[1][1:] == defaults()[1:] for x in (pv1, vv1, w1, v1)))
+    check("PV2", decode(b"\x03" + pv1[1:])[0] == decode(b"\x04" + vv1[1:])[0] == "badVersion")
+    pv5 = pv1[:36] + h("01 FF 03 10 0D 00 05 00 00 00 06 00")
+    check("PV5", encode(decode(pv5)[1]) == pv5 and encode(decode(pv1[:47] + b"\x42")[1])[47] == 0x42)
+    check("PV6", decode_player(h("01 FF 07 00 00 00 00 00 00 02 05")) == (0x7FF, 0, 0, 0, False, True, 5))
+    v = defaults()
+    notes = apply_pads(v, parse_pads(["vup.hold", "none", "mute.hold", "lights", "mute.tap", "sleep", "rwd.tap", "Darker"]))
+    check("pads set", bytes(v[36:]) == h("01 FF 0E 00 02 0B 05 00 04 00 10 0F") and len(notes) == 1)
+
+    def refused(*words):
+        try:
+            apply_pads(defaults(), parse_pads(words))
+        except SystemExit:
+            return True
+        return False
+    check("pads refused", all(refused(*w) for w in (
+        ("play.hold", "none"), ("play.tap", "vol-up"), ("vup.hold", "mute"), ("fwd.tap", "brighter", "fwd.hold", "next"),
+        ("fwd", "next"), ("fwd.tap",), ("fwd.tap", "jump"), ())) and not refused("play.tap", "lights"))
     return 0 if ok else 1
 
 
@@ -608,7 +700,7 @@ async def read_player(client, bit=None):
     p = None
     if client.services.get_characteristic(PLAYER) is not None:
         p = decode_player(await client.read_gatt_char(PLAYER))
-    p = p or (0, 0, 0, 0, False)
+    p = p or (0, 0, 0, 0, False, False, 0)
     if bit is not None and not p[0] >> bit & 1:
         raise SystemExit(f"This badge's firmware does not support this ({CAPABILITIES[bit]}). Update it first.")
     return p
@@ -708,6 +800,17 @@ async def run(args):
                 if s and not mode_supported(v[1], s["modes"]):
                     raise SystemExit(f"this badge's firmware has only modes 0-{s['modes'] - 1}: update it first")
             show_settings(await write_settings(client, v))
+        elif args.cmd == "pads" and args.values:
+            await read_player(client, PAD_MAP_BIT)
+            v = await read_settings(client)
+            if args.values[0] == "set":
+                for note in apply_pads(v, parse_pads(args.values[1:])):
+                    print(note)
+            elif args.values[0] == "defaults":
+                v[PAD_MAP_AT:] = DEFAULT_PAD_MAP
+            if args.values[0] != "map":
+                v = await write_settings(client, v)
+            show_pad_map(v)
         elif args.cmd == "pads":
             await read_settings(client)  # pairs first if needed
             names = "  ".join(f"{p:>6}" for p in PAD_NAMES)
@@ -746,13 +849,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=["status", "get", "set", "mode", "idle", "pads", "reset", "forget", "scan", "selftest",
                                    "info", "ota", *PLAYER_COMMANDS, "now", "player", "page", "frames"])
-    p.add_argument("values", nargs="*", help="for set: name=value ...; for mode: a mode name or number")
+    p.add_argument("values", nargs="*", help="for set: name=value ...; for mode: a mode name or number; for pads: map, set, defaults")
     p.add_argument("--name", help="badge name or address, when several are in range")
     p.add_argument("--timeout", type=float, default=10.0, help="most seconds to look for the badge (default 10)")
     p.add_argument("--yes", action="store_true", help="do not ask before reset/forget")
     args = p.parse_args()
     if args.cmd == "selftest":
         return selftest()
+    if args.cmd == "pads" and args.values:
+        if args.values[0] == "set":
+            parse_pads(args.values[1:])  # exits when something is wrong, before looking for the badge
+        elif args.values not in (["map"], ["defaults"]):
+            p.error("pads takes nothing (live readings), map, defaults, or set PAD.tap|PAD.hold ACTION ...")
     if args.cmd == "mode" and len(args.values) != 1:
         p.error("mode takes one value, e.g. `mode rainbow`")
     if args.cmd == "vol" and not (len(args.values) == 1 and args.values[0].isdigit()):

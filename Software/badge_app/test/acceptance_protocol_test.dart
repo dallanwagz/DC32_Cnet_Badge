@@ -19,13 +19,15 @@ void main() {
   });
   test('V1 encode(defaults)', () {
     expect(BadgeSettings.defaults().encode().toList(),
-        hex('03 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20')); // VV1
+        hex('04 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20'
+            ' 01 FF 03 0C 02 0B 05 00 04 00 06 00')); // SPEC-PADS PV1
   });
   test('V2 decode clamps, re-encode', () {
     final r = BadgeSettings.decode(hex('01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF'));
     expect(r.isOk, isTrue);
     expect(r.settings!.encode().toList(),
-        hex('03 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20'));
+        hex('04 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20'
+            ' 01 FF 03 0C 02 0B 05 00 04 00 06 00'));
   });
   test('V3 errors', () {
     final v1 = hex('01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03');

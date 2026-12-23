@@ -26,6 +26,7 @@ ESP32-A2DP 1.7.x (see Software/Notes.txt and Docs/programming.md).
 #include "led_fx.h"
 #include "audio_bands.h"
 #include "badge_settings.h"
+#include "badge_pads.h"
 #include "ota_service.h"
 #include "player_service.h"
 #include "pair_service.h"
@@ -71,10 +72,7 @@ const uint16_t TOUCH_THRESHOLD     = 20;
 const uint16_t TOUCH_HYSTERESIS    = 3;
 const uint32_t TOUCH_SCAN_MS       = 10;   // how often the pads are read
 const uint32_t TOUCH_DEBOUNCE_MS   = 30;   // state must hold this long to count
-const uint32_t VOL_REPEAT_DELAY_MS = 600;  // hold volume: first repeat after...
-const uint32_t VOL_REPEAT_MS       = 250;  // ...then repeat this often
-const uint32_t LED_HOLD_MS         = 800;  // hold Fwd/Rwd this long to change mode
-const uint32_t PAIR_HOLD_MS        = 3000; // hold Play this long to open the pairing window
+// Repeat and hold times, and what each pad does: badge_pads.h
 const uint32_t STATUS_REFRESH_MS   = 200;  // STATUS and PADS refresh period
 const uint32_t SETTINGS_SAVE_MS    = 2000; // save settings this long after the last change
 const uint8_t FORGET_BOOTS          = 3;     // starts that may finish an interrupted "forget all phones"
@@ -123,31 +121,32 @@ protected:
 };
 BadgeSink a2dp_sink;
 
-enum ButtonId { BTN_PLAY, BTN_RWD, BTN_FWD, BTN_VDN, BTN_VUP, BTN_MUTE, BTN_COUNT };
-
 struct TouchButton {
 	const char *name;
 	uint8_t pin;
-	bool repeats;           // auto-repeat while held
 	bool pressed;           // debounced state
 	bool touching;          // raw state from the last scan
 	uint16_t raw;           // last touchRead() value
 	uint16_t threshold;     // live from settings.touchThreshold[] (I15)
 	uint32_t changedAt;     // when `touching` last flipped
-	uint32_t nextRepeatAt;
-	uint32_t pressedAt;     // when `pressed` went true, for the hold test
-	bool holdDone;          // this hold already changed the mode
+	bool wasDark;           // at the press: the lights were switched off, asleep, fading or dimmed to off (SPEC-PADS PM9)
+	bool wasTimed;          // at the press: a sleep timer was active (PM10)
 };
 
-#define TOUCH_BUTTON(name, pin, repeats) { name, pin, repeats, false, false, 0, 0, 0, 0, 0, false }
-TouchButton buttons[BTN_COUNT] = {
-	TOUCH_BUTTON("Play", PLAYPIN, false),
-	TOUCH_BUTTON("Rwd",  RWDPIN,  false),
-	TOUCH_BUTTON("Fwd",  FWDPIN,  false),
-	TOUCH_BUTTON("VDn",  VDNPIN,  true),
-	TOUCH_BUTTON("VUp",  VUPPIN,  true),
-	TOUCH_BUTTON("Mute", MUTEPIN, false),
+#define TOUCH_BUTTON(name, pin) { name, pin, false, false, 0, 0, 0, false, false }
+// In pad order (pads::Pad)
+TouchButton buttons[pads::COUNT] = {
+	TOUCH_BUTTON("Play", PLAYPIN),
+	TOUCH_BUTTON("Rwd",  RWDPIN),
+	TOUCH_BUTTON("Fwd",  FWDPIN),
+	TOUCH_BUTTON("VDn",  VDNPIN),
+	TOUCH_BUTTON("VUp",  VUPPIN),
+	TOUCH_BUTTON("Mute", MUTEPIN),
 };
+pads::Dispatcher padDispatcher;   // turns presses into actions, with settings.padMap
+bool lightsSwitchedOff = false;   // by the "lights off or on" action; not saved (PM9)
+uint8_t padChanges = 0;           // settings changed with a pad since the start (PS5)
+uint8_t padChangesShown = 0;      // those the readable SETTINGS value already holds; this is what the app is told (PMA1)
 
 bool muted = false;
 int volumeBeforeMute = VOL_MAX / 2;
@@ -211,7 +210,7 @@ bool bleAuthSuccess = false;          // guarded by bleMux
 esp_bd_addr_t bleAuthAddr = {};       // guarded by bleMux
 bool bleSettingsPending = false;      // guarded by bleMux
 uint8_t bleSettingsBuf[badge::SETTINGS_LEN] = {};  // guarded by bleMux
-size_t bleSettingsLen = 0;            // 16 (v1), 20 (v2) or 36 (v3) bytes; guarded by bleMux
+size_t bleSettingsLen = 0;            // 16 (v1), 20 (v2), 36 (v3) or 48 (v4) bytes; guarded by bleMux
 bool bleSettingsTouched = false;      // a write replaced the readable value (SPEC-V3 VA1); guarded by bleMux
 
 // BLE GATT objects, created once in startBle()
@@ -337,7 +336,7 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 class BadgeSettingsCallbacks : public BLECharacteristicCallbacks {
 	void onWrite(BLECharacteristic *chr) {
 		std::string value = chr->getValue();
-		// Only v1, v2 and v3 lengths are queued; the real length goes to the decoder (SPEC-V3 B31)
+		// Only v1..v4 lengths are queued; the real length goes to the decoder (SPEC-V3 B31)
 		size_t n = value.size();
 		portENTER_CRITICAL(&bleMux);
 		bleSettingsTouched = true;
@@ -413,7 +412,7 @@ int volStep = VOL_STEP;
 void applySettings() {
 	if (renderer.mode() != (ledfx::Mode)settings.mode) renderer.setMode(settings.mode);
 	renderer.setConfig(badge::toRendererConfig(settings));
-	for (int i = 0; i < BTN_COUNT; i++) {
+	for (int i = 0; i < pads::COUNT; i++) {
 		buttons[i].threshold = settings.touchThreshold[i];
 	}
 	touchHysteresis = settings.touchHysteresis;
@@ -430,12 +429,14 @@ size_t loadBlob(const char *key, uint8_t out[badge::SETTINGS_LEN]) {
 // Boot: load the blob, or start from defaults (with the old "mode" key as the
 // migration fallback for badges that never saw a settings write)
 void loadSettings() {
-	// "settings" holds the fields older firmware knows too, "settings3" everything (SPEC-V3 B32)
+	// "settings" and "settings3" hold what older firmware knows too, "settings4" everything (SPEC-V3 B32, SPEC-PADS PS3)
 	uint8_t common[badge::SETTINGS_LEN];
 	uint8_t v3[badge::SETTINGS_LEN];
+	uint8_t v4[badge::SETTINGS_LEN];
 	size_t commonLen = loadBlob("settings", common);
 	size_t v3Len = loadBlob("settings3", v3);
-	if (badge::loadStored(common, commonLen, v3, v3Len, &settings)) return;
+	size_t v4Len = loadBlob("settings4", v4);
+	if (badge::loadStored(common, commonLen, v3, v3Len, v4, v4Len, &settings)) return;
 	settings = badge::defaults();
 	if (prefs.isKey("mode")) {
 		uint8_t oldMode = prefs.getUChar("mode", (uint8_t)ledfx::MODE_GRADIENT);
@@ -449,13 +450,16 @@ void saveSettings() {
 		settingsDirty = true;
 		return;
 	}
-	// The v2 value first: it wins on load, and firmware the badge may roll back to can read it (SPEC-V3 B32, VA8)
+	// The oldest form first: it wins on load, and firmware the badge may roll back to can read it (SPEC-V3 B32, VA8, PS3)
 	uint8_t common[badge::SETTINGS_LEN_V2];
 	badge::encodeSettingsV2(settings, common);
 	prefs.putBytes("settings", common, sizeof(common));
+	uint8_t v3[badge::SETTINGS_LEN_V3];
+	badge::encodeSettingsV3(settings, v3);
+	prefs.putBytes("settings3", v3, sizeof(v3));
 	uint8_t buf[badge::SETTINGS_LEN];
 	badge::encodeSettings(settings, buf);
-	prefs.putBytes("settings3", buf, sizeof(buf));
+	prefs.putBytes("settings4", buf, sizeof(buf));
 	settingsDirty = false;
 }
 
@@ -520,70 +524,111 @@ void setVolumeFromApp(int volume) {
 	setVolume(volume);
 }
 
-void onButtonPress(ButtonId id, uint32_t now) {
-	switch (id) {
-		case BTN_VDN:
-			changeVolume(-volStep);
-			renderer.notify(ledfx::EVENT_VOLUME, now);
-			return;
-		case BTN_VUP:
-			changeVolume(volStep);
-			renderer.notify(ledfx::EVENT_VOLUME, now);
-			return;
-		case BTN_MUTE:
-			toggleMute();
-			renderer.notify(ledfx::EVENT_MUTE, now);
-			return;
-		default: break;
-	}
-
-	// Play and Fwd/Rwd act on release, so a hold can do something else instead
-}
-
-// A Play tap toggles play/pause; Fwd/Rwd skip (I13)
-void onButtonRelease(ButtonId id) {
+// Play or pause, from a pad or the app
+void playPause() {
 	if (!a2dp_sink.is_connected()) return;
-	switch (id) {
-		case BTN_PLAY:
-			if (otasvc::active() && !isPlaying()) break;  // no music during an update (SPEC-OTA G6)
-			if (isPlaying()) a2dp_sink.pause();
-			else a2dp_sink.play();
-			break;
-		case BTN_RWD: a2dp_sink.previous(); break;
-		case BTN_FWD: a2dp_sink.next();     break;
-		default: break;
-	}
+	if (otasvc::active() && !isPlaying()) return;  // no music during an update (SPEC-OTA G6)
+	if (isPlaying()) a2dp_sink.pause();
+	else a2dp_sink.play();
 }
 
-// Holding Play opens the pairing window; holding Fwd/Rwd changes the LED mode,
-// or the idle animation while no music plays (SPEC-IDLE J1/E12). Both run once per hold.
-void onButtonHold(ButtonId id, uint32_t now) {
-	if (id == BTN_PLAY) {
-		pairsvc::windowOpened();
-		pairingGate.open(now);
-		pairingOpen = true;
-		renderer.setPairing(true);
-		return;
-	}
-	if ((id == BTN_FWD || id == BTN_RWD) && (!a2dp_sink.is_connected() || !isPlaying())) {
-		// 0..7 one animation, 8 = cycle all; no EVENT_MODE overlay, the new animation is the feedback
-		const int count = ledfx::IDLE_CYCLE + 1;
-		int step = id == BTN_FWD ? 1 : count - 1;
-		settings.idleAnim = (uint8_t)((settings.idleAnim + step) % count);
-		applySettings();
-		markSettingsChanged(now);
-		return;
-	}
-	if (id == BTN_FWD) renderer.nextMode(now);
-	else if (id == BTN_RWD) renderer.prevMode(now);
-	else return;
-	// A mode change is a settings change and is saved like one (I16)
-	settings.mode = (uint8_t)renderer.mode();
+void skipTrack(bool forward) {
+	if (!a2dp_sink.is_connected()) return;
+	if (forward) a2dp_sink.next();
+	else a2dp_sink.previous();
+}
+
+void muteOnOff(uint32_t now) {
+	toggleMute();
+	renderer.notify(ledfx::EVENT_MUTE, now);
+}
+
+void stepVolume(bool up, uint32_t now) {
+	changeVolume(up ? volStep : -volStep);
+	renderer.notify(ledfx::EVENT_VOLUME, now);
+}
+
+// A setting changed with a pad is saved like any other (I16), and the app is told (SPEC-PADS PS5)
+void padChangedSettings(uint32_t now) {
+	padChanges++;
 	markSettingsChanged(now);
 }
 
+void stepMode(bool forward, uint32_t now) {
+	if (forward) renderer.nextMode(now);
+	else renderer.prevMode(now);
+	settings.mode = (uint8_t)renderer.mode();
+	padChangedSettings(now);
+}
+
+// 0..7 one animation, 8 = cycle all; no EVENT_MODE overlay, the new animation is the feedback
+void stepIdle(bool forward, uint32_t now) {
+	const int count = ledfx::IDLE_CYCLE + 1;
+	settings.idleAnim = (uint8_t)((settings.idleAnim + (forward ? 1 : count - 1)) % count);
+	applySettings();
+	padChangedSettings(now);
+}
+
+// The LED mode while music plays, else the idle animation (SPEC-IDLE J1/E12)
+void stepLook(bool forward, uint32_t now) {
+	if (a2dp_sink.is_connected() && isPlaying()) stepMode(forward, now);
+	else stepIdle(forward, now);
+}
+
+void stepBrightness(bool up, uint32_t now) {
+	const uint8_t next = pads::stepBrightness(settings.brightness, up);
+	if (next == settings.brightness) return;  // at the limit: holding on must not put off the save (SPEC-PADS PMA7)
+	settings.brightness = next;
+	applySettings();
+	padChangedSettings(now);
+}
+
+void openPairing(uint32_t now) {
+	pairsvc::windowOpened();
+	pairingGate.open(now);
+	pairingOpen = true;
+	renderer.setPairing(true);
+	lightsSwitchedOff = false;  // its blue pulse must be seen (SPEC-PADS PM9)
+}
+
+// Runs one action of the pad map (SPEC-PADS PM1)
+void runPadAction(uint8_t action, const TouchButton &b, uint32_t now) {
+	switch (action) {
+		case pads::ACT_PLAY_PAUSE:  playPause(); break;
+		case pads::ACT_NEXT_TRACK:  skipTrack(true); break;
+		case pads::ACT_PREV_TRACK:  skipTrack(false); break;
+		case pads::ACT_VOLUME_UP:   stepVolume(true, now); break;
+		case pads::ACT_VOLUME_DOWN: stepVolume(false, now); break;
+		case pads::ACT_MUTE:        muteOnOff(now); break;
+		case pads::ACT_NEXT_MODE:   stepMode(true, now); break;
+		case pads::ACT_PREV_MODE:   stepMode(false, now); break;
+		case pads::ACT_NEXT_IDLE:   stepIdle(true, now); break;
+		case pads::ACT_PREV_IDLE:   stepIdle(false, now); break;
+		case pads::ACT_NEXT_LOOK:   stepLook(true, now); break;
+		case pads::ACT_PREV_LOOK:   stepLook(false, now); break;
+		case pads::ACT_BRIGHTER:    stepBrightness(true, now); break;
+		case pads::ACT_DARKER:      stepBrightness(false, now); break;
+		case pads::ACT_LIGHTS:      lightsSwitchedOff = !b.wasDark; break;
+		case pads::ACT_SLEEP:
+			if (b.wasTimed) playersvc::sleepTimer().cancel();
+			else playersvc::sleepTimer().start(pads::SLEEP_MINUTES, now);
+			renderer.notify(b.wasTimed ? ledfx::EVENT_SLEEP_OFF : ledfx::EVENT_SLEEP_ON, now);
+			break;
+		case pads::ACT_PAIR:        openPairing(now); break;
+		default: break;
+	}
+}
+
+// Remembers what a press found and wakes the lights
+void padPressed(TouchButton &b) {
+	const player::SleepState sleep = playersvc::sleepTimer().state();
+	b.wasTimed = sleep != player::SLEEP_OFF;
+	b.wasDark = lightsSwitchedOff || sleep == player::SLEEP_FADING || sleep == player::SLEEP_ASLEEP || renderer.dimmedOff();
+	wakeLights();
+}
+
 void scanTouchButtons(uint32_t now) {
-	for (int id = 0; id < BTN_COUNT; id++) {
+	for (int id = 0; id < pads::COUNT; id++) {
 		TouchButton &b = buttons[id];
 		b.raw = touchRead(b.pin);
 
@@ -594,26 +639,19 @@ void scanTouchButtons(uint32_t now) {
 			b.changedAt = now;
 		}
 
+		uint8_t action = pads::ACT_NONE;
 		if (b.touching != b.pressed && now - b.changedAt >= TOUCH_DEBOUNCE_MS) {
 			b.pressed = b.touching;
 			if (b.pressed) {
-				b.nextRepeatAt = now + VOL_REPEAT_DELAY_MS;
-				b.pressedAt = now;
-				b.holdDone = false;
-				wakeLights();
-				onButtonPress((ButtonId)id, now);
+				padPressed(b);
+				action = padDispatcher.press(id, settings.padMap, now);
 			} else {
-				// A hold already acted on the press, so its release does nothing
-				if (!b.holdDone) onButtonRelease((ButtonId)id);
+				action = padDispatcher.release(id);
 			}
-		} else if (b.pressed && b.touching && b.repeats && (int32_t)(now - b.nextRepeatAt) >= 0) {
-			b.nextRepeatAt = now + VOL_REPEAT_MS;
-			onButtonPress((ButtonId)id, now);
-		} else if (b.pressed && b.touching && !b.repeats && !b.holdDone &&
-				now - b.pressedAt >= (id == BTN_PLAY ? PAIR_HOLD_MS : LED_HOLD_MS)) {
-			b.holdDone = true;
-			onButtonHold((ButtonId)id, now);
+		} else if (b.pressed && b.touching) {
+			action = padDispatcher.held(id, now);
 		}
+		runPadAction(action, b, now);
 	}
 }
 
@@ -799,6 +837,7 @@ void runCommand(const player::Command &command, uint32_t now) {
 	switch (command.op) {
 		case player::OP_RESET_SETTINGS: {
 			settings = badge::defaults();
+			lightsSwitchedOff = false;  // SPEC-PADS PM9
 			applySettings();
 			uint8_t out[badge::SETTINGS_LEN];
 			badge::encodeSettings(settings, out);
@@ -813,13 +852,13 @@ void runCommand(const player::Command &command, uint32_t now) {
 			prefs.putUChar("forget", FORGET_BOOTS);  // first, so that a power cut does not leave a phone behind (K24)
 			pairsvc::startForget(now);
 			break;
-		case player::OP_PLAY_PAUSE: onButtonRelease(BTN_PLAY); break;
+		case player::OP_PLAY_PAUSE: playPause(); break;
 		case player::OP_NEXT:
 		case player::OP_PREVIOUS:
 			if (otasvc::active()) break;  // a skip can start the music (NA11)
-			onButtonRelease(command.op == player::OP_NEXT ? BTN_FWD : BTN_RWD);
+			skipTrack(command.op == player::OP_NEXT);
 			break;
-		case player::OP_MUTE_TOGGLE: onButtonPress(BTN_MUTE, now); break;
+		case player::OP_MUTE_TOGGLE: muteOnOff(now); break;
 		case player::OP_SET_VOLUME:
 			setVolumeFromApp(command.arg);
 			renderer.notify(ledfx::EVENT_VOLUME, now);
@@ -841,7 +880,8 @@ void playerLoop(uint32_t now) {
 	if (playersvc::nextCommand(now, &command)) runCommand(command, now);
 
 	if (playersvc::sleepTimer().tick(now, isPlaying()) && a2dp_sink.is_connected()) a2dp_sink.pause();  // N14
-	playersvc::loop(now, a2dp_sink.is_connected(), renderer.dimmedOff());
+	const playersvc::Lights lights = { renderer.dimmedOff(), lightsSwitchedOff, padChangesShown };
+	playersvc::loop(now, a2dp_sink.is_connected(), lights);
 }
 
 // "Forget all phones" (SPEC-PAIR K6): no link, then no bond, and only then may anybody connect again
@@ -963,6 +1003,7 @@ void bleLoop(uint32_t now) {
 		if (badge::mergeSettings(settingsBuf, settingsLen, settings, &decoded) == badge::DECODE_OK) {
 			settings = decoded;
 			wakeLights();
+			lightsSwitchedOff = false;  // SPEC-PADS PM9
 			applySettings();
 			markSettingsChanged(now);
 			// Echo the clamped values back so the app sees what was accepted
@@ -1021,6 +1062,7 @@ void bleLoop(uint32_t now) {
 		memcpy(lastSettings, settingsOut, badge::SETTINGS_LEN);
 		bleSettingsChar->setValue(settingsOut, badge::SETTINGS_LEN);
 	}
+	padChangesShown = padChanges;
 
 	bool statusChanged = memcmp(statusBuf, lastStatus, badge::STATUS_LEN) != 0;
 	memcpy(lastStatus, statusBuf, badge::STATUS_LEN);
@@ -1108,8 +1150,8 @@ void updateLeds(uint32_t now) {
 			frame[i].b = (uint8_t)((uint32_t)frame[i].b * settings.brightness / 255);
 		}
 	} else {
-		// The sleep timer's fade (SPEC-PLAYER N16)
-		uint32_t scale = playersvc::sleepTimer().scale(now);
+		// The sleep timer's fade (SPEC-PLAYER N16), and lights switched off with a pad (SPEC-PADS PM9)
+		uint32_t scale = lightsSwitchedOff ? 0 : playersvc::sleepTimer().scale(now);
 		for (int i = 0; scale < 255 && i < ledfx::NUM_LEDS; i++) {
 			frame[i].r = (uint8_t)(frame[i].r * scale / 255);
 			frame[i].g = (uint8_t)(frame[i].g * scale / 255);
@@ -1185,7 +1227,7 @@ void debug(uint32_t now) {
 		(int)a2dp_sink.get_audio_state(), avrcPlayStatus.load(),
 		currentVolume(), muted ? " (muted)" : (volumeSet ? "" : " (unset)"),
 		(int)txMin, (int)txMax, txKnown ? "" : "?");
-	for (int id = 0; id < BTN_COUNT; id++) {
+	for (int id = 0; id < pads::COUNT; id++) {
 		Serial.printf("%s:%u%s ", buttons[id].name, buttons[id].raw,
 			buttons[id].pressed ? "*" : "");
 	}

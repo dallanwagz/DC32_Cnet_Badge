@@ -56,9 +56,9 @@ static void testV1encodeDefaults() {
   beginTest("V1_encodeDefaults");
   uint8_t out[badge::SETTINGS_LEN];
   badge::encodeSettings(badge::defaults(), out);
-  // SPEC-V3 VV1 supersedes W1 as the encoding of the defaults
-  CHECK(hexEq(out, sizeof(out), "0300FF193C140F0F0A14141414141403080A02FF003A1FFFC81FE0FF2E88FF9A2E000020"),
-        "encode(defaults) != VV1");
+  // SPEC-PADS PV1 supersedes VV1 and W1 as the encoding of the defaults
+  CHECK(hexEq(out, sizeof(out), "0400FF193C140F0F0A14141414141403080A02FF003A1FFFC81FE0FF2E88FF9A2E00002001FF030C020B050004000600"),
+        "encode(defaults) != PV1");
 }
 
 static void testDefaultsFields() {
@@ -91,8 +91,8 @@ static void testV2decodeClamp() {
   CHECK(r == badge::DECODE_OK, "V2 decode OK");
   uint8_t out[badge::SETTINGS_LEN];
   badge::encodeSettings(s, out);
-  CHECK(hexEq(out, sizeof(out), "03000864C83C28642005780578780514080A02FF003A1FFFC81FE0FF2E88FF9A2E000020"),
-        "encode(decode(V2)) != expected (v3, idle and v3 defaults)");
+  CHECK(hexEq(out, sizeof(out), "04000864C83C28642005780578780514080A02FF003A1FFFC81FE0FF2E88FF9A2E00002001FF030C020B050004000600"),
+        "encode(decode(V2)) != expected (v4, idle, v3 and v4 defaults)");
 }
 
 static void testV3LengthAndVersion() {

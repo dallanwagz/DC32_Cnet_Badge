@@ -14,13 +14,16 @@ String toHex(List<int> bytes) =>
 const String v1Hex = '01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03';
 const String v2InHex = '01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF';
 // SPEC-IDLE Q4 supersedes the P7 encodings: v1 values still decode, and SPEC-V3 VV1 (2026-12-22)
-// supersedes that: everything encodes as 36-byte v3, or in the version asked for.
+// and SPEC-PADS PV1 (2026-12-22) supersede that: everything encodes as 48-byte v4, or in the version asked for.
 const String v3Tail = ' 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20';
-const String v2OutHex = '03 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF$v3Tail';
+const String defaultMapHex = '01 FF 03 0C 02 0B 05 00 04 00 06 00';
+const String v4Tail = '$v3Tail $defaultMapHex';
+const String v2OutHex = '04 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF$v4Tail';
 const String w1Hex = '02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF';
 const String w3InHex = '02 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00';
-const String w3OutHex = '03 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08$v3Tail';
+const String w3OutHex = '04 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08$v4Tail';
 const String vv1Hex = '03 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF$v3Tail';
+const String pv1Hex = '04 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF$v4Tail';
 const String vv2InHex = '03 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF 09 00 00 00 '
     '05 01 02 03 04 05 06 07 08 09 0A 0B FF 02 F1 FF';
 const String vv2Hex = '03 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08 '
@@ -38,11 +41,13 @@ void main() {
     });
 
     test('version and command bytes', () {
-      expect(protoVersion, 3);
+      expect(protoVersion, 4);
+      expect(protoVersionV3, 3);
       expect(protoVersionV2, 2);
       expect(statusVersion, 2); // SPEC-V3 V7
       expect(protoVersionV1, 1);
-      expect(settingsLength, 36);
+      expect(settingsLength, 48);
+      expect(settingsLengthV3, 36);
       expect(settingsLengthV2, 20);
       expect(settingsLengthV1, 16);
       expect(statusLength, 10);
@@ -56,7 +61,7 @@ void main() {
       for (final h in [v1Hex, w1Hex]) {
         final r = BadgeSettings.decode(hex(h));
         expect(r.status, DecodeStatus.ok);
-        expect(toHex(r.settings!.encode()), vv1Hex);
+        expect(toHex(r.settings!.encode()), pv1Hex);
       }
     });
 
@@ -81,21 +86,71 @@ void main() {
     });
   });
 
+  group('SPEC-PADS vectors', () {
+    List<int> map(String s) => hex(s);
+    const input = '04 00 63 10 0D 07 05 01 00 00 FF 63';
+    const base = '02 FF 0F 09 10 0F 01 06 07 08 0B 0E';
+    const corrected = '01 FF 03 10 0D 00 05 00 00 00 06 00';
+
+    test('PV1 every version of the defaults', () {
+      for (final h in <String>[pv1Hex, vv1Hex, w1Hex, v1Hex]) {
+        expect(toHex(BadgeSettings.decode(hex(h)).settings!.encode()), pv1Hex);
+      }
+    });
+
+    test('PV3 what the badge corrects', () {
+      expect(toHex(correctPadMap(map(input), defaultPadMap)), corrected);
+      expect(toHex(correctPadMap(map(input), map(base))), '02 FF 0F 10 0D 00 05 00 00 00 0B 0E');
+      expect(toHex(correctPadMap(map(base), defaultPadMap)), base);
+    });
+
+    test('PV5, PA32 a map is kept byte by byte, also actions this app does not know', () {
+      for (final m in <String>[corrected, input]) {
+        final bytes = '04 ${pv1Hex.substring(3, pv1Hex.length - defaultMapHex.length)}$m';
+        final s = BadgeSettings.decode(hex(bytes)).settings!;
+        expect(toHex(s.padMap), m);
+        expect(toHex(s.copy().encode()), bytes);
+        expect(toHex(s.encode(3)), vv1Hex);
+      }
+    });
+
+    test('PV6 PLAYER', () {
+      const pv6 = '01 FF 07 00 00 00 00 00 00 02 05';
+      final p = PlayerState.decode(hex(pv6))!;
+      expect((p.hasPadMap, p.lightsOff, p.switchedOff, p.padChanges), (true, false, true, 5));
+      expect(toHex(p.encode()), pv6);
+      final old = PlayerState.decode(hex(pv6).sublist(0, 9))!;
+      expect((old.switchedOff, old.padChanges), (false, 0));
+      expect(PlayerState.decode(hex('01 FF 03 00 00 00 00 00 00 00'))!.hasPadMap, isFalse);
+    });
+
+    test('PM4 choosing a tap that repeats takes the hold away; other pads stay', () {
+      final s = BadgeSettings()..setPad(1, tap: PadAction.brighter);
+      expect(toHex(s.padMap), '01 FF 0D 00 02 0B 05 00 04 00 06 00');
+      s
+        ..setPad(1, tap: PadAction.sleepTimer)
+        ..setPad(1, hold: PadAction.volumeUp)
+        ..setPad(0, tap: PadAction.lights);
+      expect(toHex(s.padMap), '0F FF 10 04 02 0B 05 00 04 00 06 00');
+      expect(toHex(defaultPadMap), defaultMapHex);
+    });
+  });
+
   group('SPEC-V3 vectors', () {
     test('VV1, VV2: defaults, clamping, every field', () {
-      expect(toHex(BadgeSettings.decode(hex(vv1Hex)).settings!.encode()), vv1Hex);
+      expect(toHex(BadgeSettings.decode(hex(vv1Hex)).settings!.encode(3)), vv1Hex);
       final s = BadgeSettings.decode(hex(vv2InHex)).settings!;
-      expect(toHex(s.encode()), vv2Hex);
+      expect(toHex(s.encode(3)), vv2Hex);
       expect(s.activePalette, [0x010203, 0x040506, 0x070809, 0x0A0BFF]);
       expect([s.beatFlash, s.dimAfterMin, s.dimLevel], [true, 240, 255]);
-      expect(toHex(s.copy().encode()), vv2Hex);
+      expect(toHex(s.copy().encode(3)), vv2Hex);
     });
 
     test('VV3 lengths and versions', () {
-      for (final n in [0, 15, 17, 19, 21, 35, 37]) {
+      for (final n in [0, 15, 17, 19, 21, 35, 37, 47, 49]) {
         expect(BadgeSettings.decode(List.filled(n, 3)).status, DecodeStatus.badLength, reason: '$n');
       }
-      for (final (n, version) in [(16, 1), (20, 2), (36, 3)]) {
+      for (final (n, version) in [(16, 1), (20, 2), (36, 3), (48, 4)]) {
         for (var v = 0; v < 6; v++) {
           expect(BadgeSettings.decode([v, ...List.filled(n - 1, 0)]).isOk, v == version, reason: '$n bytes, v$v');
         }
@@ -119,7 +174,7 @@ void main() {
     test('VV8 lights resting; older firmware does not say', () {
       const vv8 = '01 FF 00 00 00 00 00 00 00 01';
       expect(PlayerState.decode(hex(vv8))!.lightsOff, isTrue);
-      expect(toHex(const PlayerState(capabilities: 0xFF, lightsOff: true).encode()), vv8);
+      expect(toHex(const PlayerState(capabilities: 0xFF, lightsOff: true).encode()), '$vv8 00');
       expect(PlayerState.decode(hex(vv8).sublist(0, 9))!.lightsOff, isFalse);
       expect(PlayerState.decode([...hex(vv8).sublist(0, 9), 0xFE])!.lightsOff, isFalse);
     });
@@ -133,8 +188,8 @@ void main() {
   });
 
   group('P7 vectors', () {
-    test('VV1 encode(defaults) (SPEC-V3, replaces W1)', () {
-      expect(toHex(BadgeSettings.defaults().encode()), vv1Hex);
+    test('PV1 encode(defaults) (SPEC-PADS, replaces VV1)', () {
+      expect(toHex(BadgeSettings.defaults().encode()), pv1Hex);
     });
 
     test('V2 decode clamps, and re-encode matches', () {
@@ -203,7 +258,7 @@ void main() {
     test('V6 decode(V1) = defaults, and round trip of many settings', () {
       final result = BadgeSettings.decode(hex(v1Hex));
       expect(result.status, DecodeStatus.ok);
-      expect(toHex(result.settings!.encode()), vv1Hex); // v1 input -> idle and v3 defaults
+      expect(toHex(result.settings!.encode()), pv1Hex); // v1 input -> idle, v3 and v4 defaults
 
       // Pseudo-random in-limit settings round trip exactly.
       var seed = 12345;
@@ -235,7 +290,7 @@ void main() {
           dimLevel: next(0, 255),
         );
         final encoded = s.encode();
-        expect(encoded.length, 36);
+        expect(encoded.length, 48);
         final decoded = BadgeSettings.decode(encoded);
         expect(decoded.status, DecodeStatus.ok);
         final d = decoded.settings!;
@@ -348,7 +403,7 @@ void main() {
         ..touchThreshold = [0, 4, 5, 121, 1000, 120]
         ..touchHysteresis = 0;
       final b = s.encode();
-      expect(b[0], 3); // SPEC-V3 V2
+      expect(b[0], 4); // SPEC-PADS PS1
       expect(b[1], 0);
       expect(b[2], 8);
       expect(b[3], 100);

@@ -44,8 +44,8 @@ static badge::DecodeResult dec(const char *s, badge::Settings *out) {
   return badge::decodeSettings(b, n, out);
 }
 static bool encodes(const badge::Settings &s, const char *want) {
-  uint8_t b[badge::SETTINGS_LEN];
-  badge::encodeSettings(s, b);
+  uint8_t b[badge::SETTINGS_LEN_V3];  // the v3 form; v4 is tested in test_pads.cpp
+  badge::encodeSettingsV3(s, b);
   return eqHex(b, sizeof(b), want);
 }
 
@@ -91,13 +91,13 @@ static void testProtocol() {
   CHECK(eqHex(old, sizeof(old), "02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"), "v2 form");
   gTest = "VV6";
   uint8_t p[player::STATE_LEN];
-  player::State st = { 0xFF, player::SLEEP_OFF, 0, 0, false };  // this firmware's own value: SPEC-PAIR KV7
+  player::State st = { 0xFF, player::SLEEP_OFF, 0, 0, false, false, 0 };  // this firmware's own value: SPEC-PAIR KV7
   player::encodeState(st, p);
-  CHECK(eqHex(p, sizeof(p), "01 FF 00 00 00 00 00 00 00 00"), "capability bits");
+  CHECK(eqHex(p, sizeof(p), "01 FF 00 00 00 00 00 00 00 00 00"), "capability bits");
   gTest = "VV8";
   st.lightsOff = true;
   player::encodeState(st, p);
-  CHECK(eqHex(p, sizeof(p), "01 FF 00 00 00 00 00 00 00 01"), "lights resting");
+  CHECK(eqHex(p, sizeof(p), "01 FF 00 00 00 00 00 00 00 01 00"), "lights resting");
 
   gTest = "VA11";
   for (int k = 0; k < 4; ++k) {
@@ -107,20 +107,20 @@ static void testProtocol() {
   }
 
   gTest = "B32 stored";
-  uint8_t v3[SETTINGS_LEN];
-  encodeSettings(v2, v3);
+  uint8_t v3[SETTINGS_LEN_V3];
+  encodeSettingsV3(v2, v3);
   Settings got = defaults();
-  CHECK(loadStored(old, 20, v3, 36, &got) && equal(got, v2), "both keys");
+  CHECK(loadStored(old, 20, v3, 36, NULL, 0, &got) && equal(got, v2), "both keys");
   // Rolled back, changed there, updated again: common fields from the old firmware, v3 fields still there
   n = hex(W1, b);
-  CHECK(loadStored(b, n, v3, 36, &got) && got.brightness == 255 && got.paletteStops == 4 && got.dimAfterMin == 240,
+  CHECK(loadStored(b, n, v3, 36, NULL, 0, &got) && got.brightness == 255 && got.paletteStops == 4 && got.dimAfterMin == 240,
         "after a rollback");
-  CHECK(loadStored(b, n, NULL, 0, &got) && equal(got, defaults()), "first start after the update");
-  CHECK(loadStored(NULL, 0, v3, 36, &got) && equal(got, v2), "only the new key");
+  CHECK(loadStored(b, n, NULL, 0, NULL, 0, &got) && equal(got, defaults()), "first start after the update");
+  CHECK(loadStored(NULL, 0, v3, 36, NULL, 0, &got) && equal(got, v2), "only the new key");
   got = v2;
-  CHECK(!loadStored(NULL, 0, NULL, 0, &got) && equal(got, v2), "neither key");
+  CHECK(!loadStored(NULL, 0, NULL, 0, NULL, 0, &got) && equal(got, v2), "neither key");
   v3[0] = 9;
-  CHECK(loadStored(old, 20, v3, 36, &got) && got.paletteStops == 0 && got.brightness == 8, "unknown v3 is ignored");
+  CHECK(loadStored(old, 20, v3, 36, NULL, 0, &got) && got.paletteStops == 0 && got.brightness == 8, "unknown v3 is ignored");
 
   gTest = "H1 mapping";
   Config c = toRendererConfig(v2);

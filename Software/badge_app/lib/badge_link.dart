@@ -670,6 +670,68 @@ class FakeBadgeLink implements BadgeLink {
               idleAnim: 0,
             );
 
+  /// The badge takes a write: it corrects the pad map and switches the lights on again (SPEC-PADS PM6, PM9).
+  void _store(BadgeSettings settings) {
+    settings.padMap = correctPadMap(settings.padMap, storedSettings.padMap);
+    _blob = settings.encode(settingsVersion);
+    _lightsOn();
+    _wake();
+  }
+
+  void _lightsOn() {
+    if (playerState.switchedOff) pushPlayerState(playerState.copyWith(switchedOff: false));
+  }
+
+  /// Someone uses a pad of the badge: the action of the stored map runs. Track changes and pairing are not simulated.
+  void usePad(int pad, {bool hold = false}) {
+    final settings = storedSettings, s = currentStatus, p = playerState;
+    final action = PadAction.of(hold ? settings.padHold(pad) : settings.padTap(pad));
+    final wasDark = p.switchedOff || p.lightsOff || p.sleepState == SleepState.fading || p.sleepState == SleepState.asleep;
+    final wasTimed = p.sleepState != SleepState.off;
+    _wake();
+    final music = s.a2dpConnected && s.playing;
+    int volume(int step) => (s.volume + step).clamp(0, maxVolume);
+    int light(int step) =>
+        (settings.brightness + step).clamp(SettingsLimits.brightness.min, SettingsLimits.brightness.max);
+    int mode(int step) => (settings.mode + step) % modeCount;
+    int idle(int step) => (settings.idleAnim + step) % (idleCycleAll + 1);
+    final change = switch (action) {
+      PadAction.nextMode => () => settings.mode = mode(1),
+      PadAction.previousMode => () => settings.mode = mode(-1),
+      PadAction.nextIdle => () => settings.idleAnim = idle(1),
+      PadAction.previousIdle => () => settings.idleAnim = idle(-1),
+      PadAction.nextLook => () => music ? settings.mode = mode(1) : settings.idleAnim = idle(1),
+      PadAction.previousLook => () => music ? settings.mode = mode(-1) : settings.idleAnim = idle(-1),
+      PadAction.brighter => () => settings.brightness = light(25),
+      PadAction.darker => () => settings.brightness = light(-25),
+      _ => null,
+    };
+    if (change != null) {
+      final brightness = settings.brightness;
+      change();
+      final steps = action == PadAction.brighter || action == PadAction.darker;
+      if (steps && settings.brightness == brightness) return; // PMA7
+      _blob = settings.encode(settingsVersion);
+      pushPlayerState(playerState.copyWith(padChanges: (playerState.padChanges + 1) & 0xFF));
+      return;
+    }
+    switch (action) {
+      case PadAction.playPause:
+        if (s.a2dpConnected) _pushPlayback(playing: !s.playing);
+      case PadAction.volumeUp:
+        _pushPlayback(muted: false, volume: volume(settings.volStep));
+      case PadAction.volumeDown:
+        _pushPlayback(muted: false, volume: volume(-settings.volStep));
+      case PadAction.mute:
+        _toggleMute();
+      case PadAction.lights:
+        pushPlayerState(playerState.copyWith(switchedOff: !wasDark));
+      case PadAction.sleepTimer:
+        wasTimed ? _setSleep(SleepState.off, 0) : _setSleep(SleepState.running, 30);
+      default:
+    }
+  }
+
   /// The settings currently stored in the fake badge.
   BadgeSettings get storedSettings => BadgeSettings.decode(_blob).settings!;
 
@@ -747,8 +809,7 @@ class FakeBadgeLink implements BadgeLink {
     if (!decoded.isOk || stored == null) {
       throw BadgeLinkException('Bad SETTINGS value: ${decoded.status}');
     }
-    _blob = stored.encode(settingsVersion);
-    _wake();
+    _store(stored);
     if (simulatedWriteDelay) {
       await Future<void>.delayed(rereadDelay);
     }
@@ -778,8 +839,7 @@ class FakeBadgeLink implements BadgeLink {
     await sendDelay?.call();
     final encoded = settings.encode(settingsVersion);
     settingsWrites.add(encoded);
-    _blob = BadgeSettings.decode(encoded).settings!.encode(settingsVersion);
-    _wake();
+    _store(BadgeSettings.decode(encoded).settings!);
   }
 
   /// Like the badge: reset restores the defaults, forget drops the link (P6).
@@ -792,7 +852,10 @@ class FakeBadgeLink implements BadgeLink {
     commandWrites.add(List<int>.unmodifiable(bytes));
     if (bytes.isEmpty) return;
     commands.add(bytes[0]);
-    if (bytes.length == 1 && bytes[0] == commandResetSettings) _blob = BadgeSettings.defaults().encode(settingsVersion);
+    if (bytes.length == 1 && bytes[0] == commandResetSettings) {
+      _blob = BadgeSettings.defaults().encode(settingsVersion);
+      _lightsOn();
+    }
     if (bytes.length == 1 && bytes[0] == commandForgetAllPhones) dropLink();
     if (playerState.capabilities != 0) _runPlayerCommand(bytes);
   }
@@ -865,18 +928,23 @@ class FakeBadgeLink implements BadgeLink {
       case commandPlayPause:
         if (s.a2dpConnected) _pushPlayback(playing: !s.playing);
       case commandMuteToggle:
-        if (s.muted) {
-          _pushPlayback(muted: false, volume: _volumeBeforeMute);
-        } else {
-          _volumeBeforeMute = s.volume;
-          _pushPlayback(muted: true, volume: 0);
-        }
+        _toggleMute();
       case commandSetVolume:
         _pushPlayback(muted: false, volume: bytes[1].clamp(0, maxVolume));
       case commandSleepStart:
         _setSleep(SleepState.running, bytes[1].clamp(1, maxSleepMinutes));
       case commandSleepCancel:
         _setSleep(SleepState.off, 0);
+    }
+  }
+
+  void _toggleMute() {
+    final s = currentStatus;
+    if (s.muted) {
+      _pushPlayback(muted: false, volume: _volumeBeforeMute);
+    } else {
+      _volumeBeforeMute = s.volume;
+      _pushPlayback(muted: true, volume: 0);
     }
   }
 
@@ -887,20 +955,15 @@ class FakeBadgeLink implements BadgeLink {
     if (sleepTimer && asleep) {
       _setSleep(SleepState.off, 0);
     } else if (p.lightsOff) {
-      pushPlayerState(PlayerState(
-        capabilities: p.capabilities,
-        sleepState: p.sleepState,
-        sleepSecondsLeft: p.sleepSecondsLeft,
-        sleepMinutesSet: p.sleepMinutesSet,
-      ));
+      pushPlayerState(p.copyWith(lightsOff: false));
     }
   }
 
-  void _setSleep(SleepState state, int minutes) => pushPlayerState(PlayerState(
-        capabilities: playerState.capabilities,
+  void _setSleep(SleepState state, int minutes) => pushPlayerState(playerState.copyWith(
         sleepState: state,
         sleepSecondsLeft: minutes * 60,
         sleepMinutesSet: minutes,
+        lightsOff: false,
       ));
 
   void _pushPlayback({bool? playing, bool? muted, int? volume}) {

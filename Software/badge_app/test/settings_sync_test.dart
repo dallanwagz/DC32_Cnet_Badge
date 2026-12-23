@@ -153,6 +153,22 @@ void main() {
         expect(r.badge.brightness, 90);
       }));
 
+  test('PA33, PMA2 the tap and hold of a pad are one value, also when one is chosen again during the write', () => _run((t, r) {
+        r.latency = const Duration(milliseconds: 50);
+        r.sync.edit((s) => s.setPad(1, tap: PadAction.playPause, hold: PadAction.mute));
+        ms(t, 20);
+        r.sync.edit((s) => s.setPad(1, tap: PadAction.nextTrack));
+        r.sync.edit((s) => s.brightness = 100);
+        r.sync.markStale(); // so the badge is read before the second write
+        ms(t, 40); // the first write is done
+        r.badge = r.badge.copy()
+          ..setPad(1, hold: PadAction.none) // another phone
+          ..setPad(2, hold: PadAction.lights);
+        ms(t, 2000);
+        expect(r.badge.padMap.sublist(0, 6), <int>[0x01, 0xFF, 0x02, 0x06, 0x02, 0x0F]);
+        expect(r.badge.brightness, 100);
+      }));
+
   test('M2 after 2 s of silence the next write reads first', () => _run((t, r) {
         ms(t, 2100);
         r.badge.volStep = 5; // another phone

@@ -9,8 +9,9 @@ namespace {
 struct FieldLimit { uint8_t min, max, def; };
 
 // byte 0 is the version, fixed at PROTO_VERSION. Bytes 16..19 are v2 (SPEC-IDLE Q1), 20..35 v3 (SPEC-V3 V1).
-const FieldLimit kLimits[SETTINGS_LEN] = {
-  { 3,   3,   3 },  // 0  version
+// The pad map after them has rules of its own (SPEC-PADS PM6).
+const FieldLimit kLimits[SETTINGS_LEN_V3] = {
+  { PROTO_VERSION, PROTO_VERSION, PROTO_VERSION },  // 0  version
   { 0,   ledfx::MODE_COUNT - 1, 0 },  // 1  mode
   { 8,   255, 255 },  // 2  brightness
   { 5,   100, 25 },   // 3  fallPxPerS
@@ -87,6 +88,7 @@ Settings defaults() {
   s.beatFlash = kLimits[33].def;
   s.dimAfterMin = kLimits[34].def;
   s.dimLevel = kLimits[35].def;
+  s.padMap = pads::defaultMap();
   return s;
 }
 
@@ -112,11 +114,12 @@ bool equal(const Settings &a, const Settings &b) {
   if (a.beatFlash != b.beatFlash) return false;
   if (a.dimAfterMin != b.dimAfterMin) return false;
   if (a.dimLevel != b.dimLevel) return false;
-  return true;
+  return pads::equal(a.padMap, b.padMap);
 }
 
 bool settingsLength(size_t len) {
-  return len == (size_t)SETTINGS_LEN || len == (size_t)SETTINGS_LEN_V2 || len == (size_t)SETTINGS_LEN_V1;
+  return len == (size_t)SETTINGS_LEN || len == (size_t)SETTINGS_LEN_V3 || len == (size_t)SETTINGS_LEN_V2 ||
+    len == (size_t)SETTINGS_LEN_V1;
 }
 
 DecodeResult decodeSettings(const uint8_t *data, size_t len, Settings *out) {
@@ -126,6 +129,7 @@ DecodeResult decodeSettings(const uint8_t *data, size_t len, Settings *out) {
 DecodeResult mergeSettings(const uint8_t *data, size_t len, const Settings &base, Settings *out) {
   if (data == NULL || !settingsLength(len)) return DECODE_BAD_LENGTH;
   const uint8_t version = len == (size_t)SETTINGS_LEN ? PROTO_VERSION
+                        : len == (size_t)SETTINGS_LEN_V3 ? PROTO_VERSION_V3
                         : len == (size_t)SETTINGS_LEN_V2 ? PROTO_VERSION_V2 : PROTO_VERSION_V1;
   if (data[0] != version) return DECODE_BAD_VERSION;
   if (out == NULL) return DECODE_OK;
@@ -149,7 +153,7 @@ DecodeResult mergeSettings(const uint8_t *data, size_t len, const Settings &base
     s.idleCycleMin = clampField(18, data[18]);
     s.idleBrightness = clampField(19, data[19]);
   }
-  if (version >= PROTO_VERSION) {
+  if (version >= PROTO_VERSION_V3) {
     s.paletteStops = clampField(20, data[20]);
     for (int i = 0; i < ledfx::MAX_STOPS; ++i) {
       s.palette[i].r = data[21 + 3 * i];
@@ -159,6 +163,14 @@ DecodeResult mergeSettings(const uint8_t *data, size_t len, const Settings &base
     s.beatFlash = clampField(33, data[33]);
     s.dimAfterMin = clampField(34, data[34]);
     s.dimLevel = data[35];
+  }
+  if (version >= PROTO_VERSION) {
+    pads::Map map;
+    for (int i = 0; i < pads::COUNT; ++i) {
+      map.pad[i].tap = data[36 + 2 * i];
+      map.pad[i].hold = data[37 + 2 * i];
+    }
+    s.padMap = pads::correct(map, base.padMap);
   }
   *out = s;
   return DECODE_OK;
@@ -191,6 +203,11 @@ void encodeSettings(const Settings &s, uint8_t out[SETTINGS_LEN]) {
   out[33] = clampField(33, s.beatFlash);
   out[34] = clampField(34, s.dimAfterMin);
   out[35] = s.dimLevel;
+  const pads::Map map = pads::correct(s.padMap, pads::defaultMap());
+  for (int i = 0; i < pads::COUNT; ++i) {
+    out[36 + 2 * i] = map.pad[i].tap;
+    out[37 + 2 * i] = map.pad[i].hold;
+  }
 }
 
 void encodeSettingsV2(const Settings &s, uint8_t out[SETTINGS_LEN_V2]) {
@@ -200,11 +217,20 @@ void encodeSettingsV2(const Settings &s, uint8_t out[SETTINGS_LEN_V2]) {
   out[0] = PROTO_VERSION_V2;
 }
 
-bool loadStored(const uint8_t *common, size_t commonLen, const uint8_t *v3, size_t v3Len, Settings *out) {
+void encodeSettingsV3(const Settings &s, uint8_t out[SETTINGS_LEN_V3]) {
+  uint8_t all[SETTINGS_LEN];
+  encodeSettings(s, all);
+  memcpy(out, all, SETTINGS_LEN_V3);
+  out[0] = PROTO_VERSION_V3;
+}
+
+bool loadStored(const uint8_t *common, size_t commonLen, const uint8_t *v3, size_t v3Len,
+    const uint8_t *v4, size_t v4Len, Settings *out) {
   Settings s = defaults();
+  const bool gotV4 = mergeSettings(v4, v4Len, s, &s) == DECODE_OK;
   const bool gotV3 = mergeSettings(v3, v3Len, s, &s) == DECODE_OK;
   const bool gotCommon = mergeSettings(common, commonLen, s, &s) == DECODE_OK;
-  if (!gotV3 && !gotCommon) return false;
+  if (!gotV4 && !gotV3 && !gotCommon) return false;
   *out = s;
   return true;
 }

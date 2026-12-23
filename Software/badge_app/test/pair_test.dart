@@ -61,7 +61,7 @@ void main() {
     });
 
     test('KV7 capabilities, KV8 command', () {
-      final p = PlayerState.decode(hex('01 FF 03 00 00 00 00 00 00 00'))!;
+      final p = PlayerState.decode(hex('01 FF 07 00 00 00 00 00 00 00 00'))!;
       expect(p.capabilities, PlayerState.allCapabilities);
       expect((p.hasAudioLink, p.hasAudioPage), (true, true));
       expect(const PlayerState(capabilities: 0xFF).hasAudioLink, isFalse);

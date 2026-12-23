@@ -5,6 +5,9 @@ kick, and lights that dim by themselves when nothing happens. SPEC.md, SPEC-BLE.
 true unless a rule here overrides them. STATUS, PADS, INFO, the OTA characteristics, the player characteristics' layouts
 and the mode numbers do not change.
 
+Amended 2026-12-22 by `SPEC-PADS.md`: SETTINGS v4 (48 bytes) replaces VV1 as the encoding of the defaults, a third stored blob (B32, VA8), and PLAYER
+has an eleventh byte (VA12).
+
 ## V. Protocol v3
 
 - V1 PROTO_VERSION = 3. SETTINGS is 36 bytes: bytes 1..19 as in v2 (Q1), byte 0 = 3, then:

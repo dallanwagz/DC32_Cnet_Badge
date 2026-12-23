@@ -7,6 +7,7 @@ ceiling, not a target.
 
 Amended 2026-12-22 by `SPEC-V3.md`: capability bits 5 palette, 6 beat flash, 7 dim when idle, and a tenth
 PLAYER byte that says the idle lights are off (VA12).
+Amended 2026-12-22 by `SPEC-PADS.md`: capability bit 10 pad map, bit 1 of the tenth PLAYER byte and an eleventh byte (PS4, PS5).
 
 ## Protocol
 
