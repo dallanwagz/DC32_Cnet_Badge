@@ -113,7 +113,7 @@ protected:
 		const esp_a2d_cb_param_t *a2d = (const esp_a2d_cb_param_t *)param;
 		if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED && is_connected() &&
 				memcmp(a2d->conn_stat.remote_bda, connectedPhone, ESP_BD_ADDR_LEN) != 0) {
-			Serial.println("[pair] a call came too late, another phone is connected");
+			pairsvc::callCameTooLate();
 			return;
 		}
 		if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
@@ -882,7 +882,9 @@ void runCommand(const player::Command &command, uint32_t now) {
 		case player::OP_SLEEP_CANCEL: playersvc::sleepTimer().cancel(); break;
 		case player::OP_AUDIO_PAGE: {  // SPEC-PAIR K10
 			esp_bd_addr_t phone;
-			if (pairsvc::pageRequested(now, command.connId, otasvc::active(), phone)) a2dp_sink.connect_to(phone);
+			otasvc::Gate gate;  // no update begins between the look and the call (K32)
+			if (pairsvc::pageRequested(now, command.connId, gate.updating(), phone)) a2dp_sink.connect_to(phone);
+			gate.setCalling(pairsvc::calling());
 			break;
 		}
 		default: break;
@@ -941,8 +943,10 @@ void startReconnect() {
 
 void reconnectLoop(uint32_t now) {
 	esp_bd_addr_t phone;
-	if (pairsvc::reconnectLoop(now, otasvc::active(), phone)) a2dp_sink.connect_to(phone);
-	if (!otasvc::active() && pairsvc::newAudioPhone(phone)) prefs.putBytes("lastphone", phone, sizeof(phone));  // K26
+	otasvc::Gate gate;  // no update begins between the look and the call or the flash write (K32)
+	if (pairsvc::reconnectLoop(now, gate.updating(), phone)) a2dp_sink.connect_to(phone);
+	gate.setCalling(pairsvc::calling());
+	if (!gate.updating() && pairsvc::newAudioPhone(phone)) prefs.putBytes("lastphone", phone, sizeof(phone));  // K26
 }
 
 void bleLoop(uint32_t now) {

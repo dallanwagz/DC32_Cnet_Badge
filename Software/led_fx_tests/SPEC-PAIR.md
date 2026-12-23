@@ -113,7 +113,14 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
   It can do the same today by calling the badge (F6). A phone that has forgotten the badge may show a pairing question once; after a refusal it is not called again before the next start, and not then either once the stack has deleted the key.
 
 - K31 A call that reaches the stack just after another phone connected is turned down with "disconnected" for the phone that was to be called (`btc_av_state_opened_handler`).
-  That event must not touch the live connection, so the badge drops a "disconnected" that is not about the connected phone.
+  That event must not touch the live connection, so the badge drops a "disconnected" that is not about the connected phone. The event handler only counts it; loop() prints it.
+- K32 An update and a call exclude each other. BEGIN is admitted in the OTA task, which can interrupt loop() anywhere, so "is an update running?" and what follows from
+  the answer are one step: loop() holds a lock (`otasvc::Gate`) while it looks and begins a call (K10, K25) or records the phone (K26), and the OTA task takes the same lock to
+  admit a BEGIN. Whoever comes first wins: either the call is known to the update, or the update to the call. The lock is held only to hand the call to the stack, or for one
+  small flash write, never for the call itself.
+  - BEGIN ends the calls of K25 for good (K27), and 27 is refused (4). The phone of K26 is recorded after the update, if it did not end in a restart.
+  - A call that is already running cannot be taken back: the stack ignores a disconnect while it connects (`btc_av_state_opening_handler`). So the update is admitted at once but waits in
+    PREPARING until the call has ended, however it ends, and at most 16 s (SPEC-OTA G16). No flash is erased and no data flows while the badge calls.
 
 ## App
 
@@ -161,6 +168,7 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
 - KV14 reconnect, nobody answers, each call 5.12 s: calls at 2.0, 10.1, 20.2, 35.4 and 55.5 s, then "gave up" at 60.6 s. Also across the wrap of the clock.
 - KV15 a call without any answer from the stack counts as failed after 15 s; no call begins after 75 s.
 - KV16 audio of any phone, an update, a refused key or a stop ends it, waiting or calling, and nothing follows; a pairing or a connection being made only delays the next call.
+- KV17 BEGIN during a call: SPEC-OTA G16.
 
 ## Review (2026-12-22, Gemma 4 31B through `harness`; GPT-6 was out of credit and Gemini out of quota)
 
@@ -186,3 +194,5 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
   part in it (F8). Hence K25 to K30.
 - KH6 K25 to K31 were reviewed by GPT-6 through `harness` before any hardware run. Taken: K31; command 27 ends the badge's own calls also when it is refused; a phone whose audio
   came and went at once is recorded too; the card no longer says "calling this phone" after the badge refused to.
+- KH7 Build 12-3305483: after the restart of an update and after a power cycle the badge called the phone, and audio connected on call 1 of 5, 4 to 6 s after the start. K25 works.
+  Not run yet: one tap after "gave up", the pairing window during the calls, and K32, which came later from a second review by GPT-6.

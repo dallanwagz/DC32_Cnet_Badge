@@ -13,6 +13,7 @@ const size_t STATUS_LEN = 6;             // T4
 const size_t INFO_LEN = 40;              // T1
 const uint32_t RECEIVE_TIMEOUT_MS = 60000;  // G3
 const uint32_t RESTART_DELAY_MS = 1500;     // G5
+const uint32_t HOLD_LIMIT_MS = 16000;       // G16: longer than any call
 const uint32_t NOTIFY_EVERY_CHUNKS = 4;     // G2
 
 enum State { IDLE = 0, RECEIVING = 1, VERIFYING = 2, DONE = 3, ERROR = 4, PREPARING = 5 };
@@ -85,8 +86,8 @@ public:
   // A link disconnected (G5: cancels an uncommitted transfer it owns).
   void linkDropped(const Link &link);
   // Runs the slow steps (PREPARING: flash.begin; VERIFYING: end, read-back hash, set boot) and the timeouts;
-  // `playing` aborts an uncommitted transfer (G6).
-  void tick(bool playing, uint32_t nowMs);
+  // `playing` aborts an uncommitted transfer (G6); `calling` keeps it in PREPARING for a while (G16).
+  void tick(bool playing, uint32_t nowMs, bool calling = false);
 
   Status status() const;
   bool active() const;                       // PREPARING, RECEIVING or VERIFYING

@@ -11,6 +11,7 @@
 #include "esp_gap_ble_api.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "badge_ota.h"
@@ -90,6 +91,9 @@ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t generations[MAX_CONN] = {};         // guarded by mux
 uint8_t addrs[MAX_CONN][6] = {};             // guarded by mux
 std::atomic<bool> playing(false);
+std::atomic<bool> calling(false);            // G16
+std::atomic<bool> updating(false);           // false -> true only with `gate` held (SPEC-PAIR K32)
+SemaphoreHandle_t gate = NULL;               // a mutex, so that loop() inherits the OTA task's priority
 std::atomic<bool> overflowPending(false);
 std::atomic<uint16_t> overflowConn(0);
 std::atomic<uint32_t> overflowGen(0);
@@ -157,7 +161,11 @@ void otaTask(void *) {
         Serial.printf("[ota] control cmd 0x%02x len %u conn %u gen %u playing %d\n", req.len ? req.buf[0] : 0,
           req.len, req.connId, req.generation, (int)playing.load());
         bool wasActive = updater.active();
+        xSemaphoreTake(gate, portMAX_DELAY);
         updater.control(link, req.buf, req.len, playing.load(), now);
+        if (updater.active()) updating = true;
+        xSemaphoreGive(gate);
+        if (!wasActive && updater.active() && calling) Serial.println("[ota] waits for the end of a call");
         if (!wasActive && updater.active()) {
           // G15: a long supervision timeout and a steady interval for the transfer, so short stalls while
           // flash is written do not drop the link (Apple's limits: interval >= 15 ms, timeout <= 6 s).
@@ -183,7 +191,8 @@ void otaTask(void *) {
       ota::Link link = { overflowConn.load(), overflowGen.load(), true };
       updater.overflow(link);
     }
-    updater.tick(playing.load(), millis());
+    updater.tick(playing.load(), millis(), calling.load());
+    if (!updater.active()) updating = false;
     ota::Link who;
     ota::Error err;
     while (updater.takeRejection(who, err)) {
@@ -291,6 +300,7 @@ void begin(BLEService *service) {
   dataChar->setCallbacks(new DataCallbacks());
 
   queue = xQueueCreate(QUEUE_DEPTH, sizeof(Req));
+  gate = xSemaphoreCreateMutex();
   publishStatus(false);
   xTaskCreatePinnedToCore(otaTask, "ota", 6144, NULL, 2, NULL, 1);
 }
@@ -318,10 +328,11 @@ void linkDown(uint16_t connId) {
 
 void setPlaying(bool p) { playing = p; }
 
-bool active() {
-  uint8_t s = otaStateNow.load();
-  return s == ota::PREPARING || s == ota::RECEIVING || s == ota::VERIFYING;
-}
+bool active() { return updating; }
+
+Gate::Gate() { xSemaphoreTake(gate, portMAX_DELAY); }
+Gate::~Gate() { xSemaphoreGive(gate); }
+void Gate::setCalling(bool c) { calling = c; }
 
 uint8_t otaState() { return otaStateNow.load(); }
 uint8_t imageState() { return imgState; }

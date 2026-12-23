@@ -64,6 +64,7 @@ std::atomic<bool> pageRunning(false);       // written by loop()
 std::atomic<bool> reconnectRunning(false);  // written by loop(): the badge calls the last phone by itself
 std::atomic<bool> classicRefused(false);    // a Classic authentication failed
 std::atomic<int> classicLinks(0);
+std::atomic<int> lateCalls(0);              // K31, not printed yet
 std::atomic<bool> bondsChanged(true);
 std::atomic<bool> wantConnectable(false);
 std::atomic<bool> forgetRuns(false);        // written by loop()
@@ -377,6 +378,8 @@ void windowOpened() {
 
 bool forgetting() { return forgetRuns; }
 bool classicClosed() { return forgetRuns || offered; }
+bool calling() { return pageRunning || reconnectRunning; }
+void callCameTooLate() { lateCalls++; }
 
 void startForget(uint32_t nowMs) {
   endReconnect("every phone is being forgotten");
@@ -564,6 +567,7 @@ void logClassicScan() {
 
 bool loop(uint32_t nowMs) {
   logClassicScan();
+  for (int n = lateCalls.exchange(0); n > 0; --n) Serial.println("[pair] a call came too late, another phone is connected");
   Link copy[MAX_LINKS];
   portENTER_CRITICAL(&mux);
   memcpy(copy, links, sizeof(copy));

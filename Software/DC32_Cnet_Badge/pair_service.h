@@ -23,6 +23,8 @@ bool usable();                                     // K4
 // Any task
 bool forgetting();                                 // K6: nobody may connect or pair
 bool classicClosed();                              // K5, K6: Classic must not answer now
+bool calling();                                    // K32: a call of the badge is under way
+void callCameTooLate();                            // K31: counted here, printed by loop()
 
 // From the Bluetooth tasks
 bool grantPairing(bool windowOpen);                               // onSecurityRequest(): the answer, and K2's offer
