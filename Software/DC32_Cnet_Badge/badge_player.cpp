@@ -59,7 +59,8 @@ void encodeState(const State &s, uint8_t out[STATE_LEN]) {
   out[6] = (uint8_t)s.secondsLeft;
   out[7] = (uint8_t)(s.secondsLeft >> 8);
   out[8] = s.minutesSet;
-  out[9] = s.lightsOff ? 1 : 0;
+  out[9] = (uint8_t)((s.lightsOff ? 1 : 0) | (s.switchedOff ? 2 : 0));
+  out[10] = s.padChanges;
 }
 
 bool parseCommand(const uint8_t *data, size_t len, Command *out) {

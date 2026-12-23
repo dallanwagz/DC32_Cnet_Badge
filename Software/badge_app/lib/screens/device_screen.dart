@@ -61,7 +61,7 @@ class DeviceScreen extends StatelessWidget {
             AppRow(
               key: const Key('row-pads'),
               label: 'Touch pads',
-              description: 'Live readings and calibration',
+              description: c.player.hasPadMap ? 'Choose what they do, and calibrate' : 'Live readings and calibration',
               onTap: () => openPage<void>(context, PadsPage(controller: c)),
             ),
             if (c.player.hasSleepTimer)

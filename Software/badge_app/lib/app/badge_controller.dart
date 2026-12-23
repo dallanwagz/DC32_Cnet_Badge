@@ -73,6 +73,7 @@ class BadgeController extends ChangeNotifier {
       onError: (e) {
         if (connected) _say(plainError(e));
       },
+      onPadChange: () => _sync.markStale(),
     );
     sound = SoundConnect(link: link, player: player, port: access.port, onChanged: _changed, say: _say);
     _linkSub = link.connectionChanges().listen((up) {
@@ -164,13 +165,13 @@ class BadgeController extends ChangeNotifier {
   /// The badge is showing its music mode now (L7).
   bool get musicShowing {
     final s = _status;
-    return connected && !player.asleep && s != null && s.a2dpConnected && s.playing && !s.muted;
+    return connected && !player.asleep && !player.switchedOff && s != null && s.a2dpConnected && s.playing && !s.muted;
   }
 
   /// The badge is showing an idle animation now (L7).
   bool get idleShowing {
     final s = _status;
-    return connected && !player.asleep && !player.lightsOff && s != null && _idlePicture(s);
+    return connected && !player.asleep && !player.lightsOff && !player.switchedOff && s != null && _idlePicture(s);
   }
 
   /// The badge's lights are dark on purpose: asleep, or dimmed to off while idle (SPEC-V3 VA13).
@@ -178,6 +179,9 @@ class BadgeController extends ChangeNotifier {
     final s = _status;
     return connected && s != null && (player.asleep || player.lightsOff && _idlePicture(s));
   }
+
+  /// A pad has switched the lights off, music or not. Asleep comes before it (SPEC-PADS PA39).
+  bool get lightsSwitchedOff => connected && !player.asleep && player.switchedOff;
 
   bool _soundKnown = false;
   bool _soundStep = false;

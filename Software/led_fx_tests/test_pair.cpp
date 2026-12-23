@@ -108,11 +108,11 @@ static void value() {
   CHECK(audioFor(true, false, false, me, me) == AUDIO_OTHER, "not known to be this one");
 
   gTest = "KV7/KV8 player";
-  const player::State st = { player::CAPABILITIES, player::SLEEP_OFF, 0, 0, false };
+  const player::State st = { player::CAPABILITIES, player::SLEEP_OFF, 0, 0, false, false, 0 };
   uint8_t p[player::STATE_LEN];
   player::encodeState(st, p);
-  CHECK(eqHex(p, sizeof(p), "01 FF 03 00 00 00 00 00 00 00"), "KV7");
-  CHECK((player::CAPABILITIES & ~player::CAP_PAIRING) == 0xFF, "K9 with the feature off");
+  CHECK(eqHex(p, sizeof(p), "01 FF 07 00 00 00 00 00 00 00 00"), "KV7");
+  CHECK((player::CAPABILITIES & ~player::CAP_PAIRING) == 0x4FF, "K9 with the feature off");
   player::Command c;
   const uint8_t page[] = { 0x27, 0 };
   CHECK(player::parseCommand(page, 1, &c) && c.op == player::OP_AUDIO_PAGE, "KV8 exact length");

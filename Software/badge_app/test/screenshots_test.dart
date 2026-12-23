@@ -100,6 +100,30 @@ void main() {
     await _shot(tester, '02e-live-older-firmware');
   });
 
+  testWidgets('live: lights switched off with a pad', (tester) async {
+    final l = link(settings: BadgeSettings(brightness: 158)..setPad(5, tap: PadAction.lights));
+    await pumpApp(tester, l);
+    l.usePad(5);
+    await settle(tester);
+    await _shot(tester, '02l-live-lights-off');
+  });
+
+  testWidgets('pad map', (tester) async {
+    await pumpApp(tester, link());
+    await tapKey(tester, 'tab-device');
+    await tapKey(tester, 'row-pads');
+    await tapKey(tester, 'pad-target-2');
+    await _toTop(tester);
+    await _shot(tester, '04h-pad-forward');
+    await tapKey(tester, 'pad-tap');
+    await _shot(tester, '04i-pad-tap-choices');
+    await tapKey(tester, 'action-brighter');
+    await _toTop(tester);
+    await _shot(tester, '04j-pad-changed');
+    await tapKey(tester, 'pads-restore');
+    await _shot(tester, '04k-pads-restore');
+  });
+
   testWidgets('live: lights resting', (tester) async {
     final l = link(now: status(playing: false, idleAnim: 5));
     await pumpApp(tester, l);

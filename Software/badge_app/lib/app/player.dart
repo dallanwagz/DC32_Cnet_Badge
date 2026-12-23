@@ -9,7 +9,8 @@ import '../protocol.dart';
 import '../ui/led_frame.dart';
 
 class PlayerSync {
-  PlayerSync({required this.link, required this.onChanged, required this.onError});
+  PlayerSync({required this.link, required this.onChanged, required this.onError,
+      required this.onPadChange});
 
   static const Duration volumeGap = Duration(milliseconds: 100);
   static const Duration volumeHold = Duration(milliseconds: 1500);
@@ -20,6 +21,9 @@ class PlayerSync {
   final BadgeLink link;
   final void Function() onChanged;
   final void Function(Object error) onError;
+
+  /// The settings may have been changed with the pads (SPEC-PADS PA38).
+  final void Function() onPadChange;
 
   /// Goes up on every attach and detach; results of older work are ignored.
   int _generation = 0;
@@ -38,6 +42,7 @@ class PlayerSync {
   bool get hasIdleDim => _state.hasIdleDim;
   bool get hasAudioLink => _state.hasAudioLink;
   bool get hasAudioPage => _state.hasAudioPage;
+  bool get hasPadMap => _state.hasPadMap;
   NowPlaying get track => _track;
   SleepState get sleepState => _state.sleepState;
   bool get asleep => _state.sleepState == SleepState.asleep;
@@ -46,6 +51,12 @@ class PlayerSync {
   /// The idle lights are dimmed to off (SPEC-V3 VA12).
   bool get lightsOff => _state.lightsOff;
 
+  /// A pad has switched the lights off (SPEC-PADS PM9).
+  bool get switchedOff => _state.switchedOff;
+
+  /// The count last seen on this link; null before the first one, which also leads to a read (PMA3).
+  int? _padChanges;
+
   // --- Link ----------------------------------------------------------------------------------------------------
 
   /// The badge is connected and paired (P1).
@@ -53,6 +64,7 @@ class PlayerSync {
     detach();
     final generation = _generation;
     _attached = true;
+    _padChanges = null;
     await _readState(generation, orElse: PlayerState.unsupported);
     if (generation != _generation) return;
     if (_state.capabilities != 0) {
@@ -235,6 +247,10 @@ class PlayerSync {
 
   void _onState(PlayerState state) {
     _state = state;
+    if (state.hasPadMap && state.padChanges != _padChanges) {
+      _padChanges = state.padChanges;
+      onPadChange();
+    }
     _sleepSeconds = state.sleepSecondsLeft;
     _countdown?.cancel();
     _countdown = null;

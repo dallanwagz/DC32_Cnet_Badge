@@ -32,8 +32,9 @@ const String badgeAdvertisedName = 'FONY BITMAN';
 // P2: version and command bytes
 // ---------------------------------------------------------------------------
 
-/// Version byte of SETTINGS (SPEC-V3 V1).
-const int protoVersion = 3;
+/// Version byte of SETTINGS (SPEC-PADS PS1).
+const int protoVersion = 4;
+const int protoVersionV3 = 3;
 const int protoVersionV2 = 2;
 const int protoVersionV1 = 1;
 
@@ -50,7 +51,8 @@ const int commandForgetAllPhones = 0x02;
 const int modeCount = 7;
 
 /// Size of a SETTINGS value in bytes.
-const int settingsLength = 36;
+const int settingsLength = 48;
+const int settingsLengthV3 = 36;
 const int settingsLengthV2 = 20;
 const int settingsLengthV1 = 16;
 
@@ -70,6 +72,60 @@ const int padsLength = 13;
 
 /// Number of pads, in pad order: Play, Rwd, Fwd, VDn, VUp, Mute.
 const int padCount = 6;
+
+/// The pad map's bytes in a SETTINGS value: for each pad its tap and its hold (SPEC-PADS PS1).
+const int padMapOffset = 36;
+
+/// What a touch pad can do (SPEC-PADS PM1). The index is the number on the wire: append only.
+enum PadAction {
+  none,
+  playPause,
+  nextTrack,
+  previousTrack,
+  volumeUp,
+  volumeDown,
+  mute,
+  nextMode,
+  previousMode,
+  nextIdle,
+  previousIdle,
+  nextLook,
+  previousLook,
+  brighter,
+  darker,
+  lights,
+  sleepTimer;
+
+  /// As a tap it runs again and again while the pad is held, so that pad has no hold action (PM3, PM4).
+  bool get repeats => this == volumeUp || this == volumeDown || this == brighter || this == darker;
+
+  /// Null for a number from newer firmware, and for [padActionPair].
+  static PadAction? of(int code) => code < values.length ? values[code] : null;
+}
+
+/// Opens the pairing window; always and only Play's hold (PM5).
+const int padActionPair = 0xFF;
+
+/// Tap and hold of each pad as the badge leaves the factory (PM2).
+const List<int> defaultPadMap = <int>[0x01, padActionPair, 0x03, 0x0C, 0x02, 0x0B, 0x05, 0x00, 0x04, 0x00, 0x06, 0x00];
+
+/// What the badge makes of a written map, given the one it has (PM6).
+List<int> correctPadMap(List<int> map, List<int> base) {
+  final out = List<int>.of(map);
+  bool repeats(int code) => PadAction.of(code)?.repeats ?? false;
+  for (var tap = 0; tap < out.length; tap += 2) {
+    final hold = tap + 1;
+    for (final i in <int>[tap, hold]) {
+      if (PadAction.of(out[i]) == null) out[i] = base[i];
+    }
+    if (tap == 0) {
+      if (repeats(out[tap])) out[tap] = base[tap];
+      out[hold] = padActionPair;
+    }
+    if (repeats(out[tap])) out[hold] = 0;
+  }
+  return out;
+}
 
 /// Names of idle animations (P-IDLE).
 const List<String> idleAnimationNames = [
@@ -178,7 +234,7 @@ enum DecodeStatus {
   /// The bytes were valid.
   ok,
 
-  /// The byte count was not 16, 20 or 36.
+  /// The byte count was not 16, 20, 36 or 48.
   badLength,
 
   /// Byte 0 was not the version that has this length.
@@ -201,7 +257,7 @@ class DecodeResult {
   bool get isOk => status == DecodeStatus.ok;
 }
 
-/// The SETTINGS value of the badge (P4, SPEC-IDLE Q1, SPEC-V3 V1).
+/// The SETTINGS value of the badge (P4, SPEC-IDLE Q1, SPEC-V3 V1, SPEC-PADS PS1).
 class BadgeSettings {
   int mode;
   int brightness;
@@ -233,6 +289,21 @@ class BadgeSettings {
   /// How bright they stay, of 255.
   int dimLevel;
 
+  /// For each pad its tap and its hold, as on the wire: numbers this app does not know stay as they are (PA32).
+  List<int> padMap;
+
+  int padTap(int pad) => padMap[2 * pad];
+  int padHold(int pad) => padMap[2 * pad + 1];
+
+  /// Chooses a pad's action. A tap that repeats takes the hold away (PM4).
+  void setPad(int pad, {PadAction? tap, PadAction? hold}) {
+    final map = List<int>.of(padMap);
+    if (tap != null) map[2 * pad] = tap.index;
+    if (hold != null) map[2 * pad + 1] = hold.index;
+    if (tap != null && tap.repeats) map[2 * pad + 1] = PadAction.none.index;
+    padMap = map;
+  }
+
   /// The stops in use. Setting them leaves the others alone (SPEC-V3 VA4).
   List<int> get activePalette => palette.sublist(0, paletteStops.clamp(0, maxPaletteStops));
   set activePalette(List<int> stops) {
@@ -260,10 +331,11 @@ class BadgeSettings {
     this.beatFlash = false,
     this.dimAfterMin = 0,
     this.dimLevel = 32,
+    this.padMap = defaultPadMap,
   }) : touchThreshold =
             touchThreshold ?? List<int>.filled(padCount, 20, growable: false);
 
-  /// The default settings (SPEC-V3 VV1).
+  /// The default settings (SPEC-PADS PV1).
   static BadgeSettings defaults() => BadgeSettings();
 
   /// A copy of this settings object.
@@ -287,12 +359,14 @@ class BadgeSettings {
         beatFlash: beatFlash,
         dimAfterMin: dimAfterMin,
         dimLevel: dimLevel,
+        padMap: padMap,
       );
 
   /// The length of a SETTINGS value by version (SPEC-V3 V2).
   static const Map<int, int> lengths = <int, int>{
     protoVersionV1: settingsLengthV1,
     protoVersionV2: settingsLengthV2,
+    protoVersionV3: settingsLengthV3,
     protoVersion: settingsLength,
   };
 
@@ -333,16 +407,17 @@ class BadgeSettings {
     out[33] = beatFlash ? 1 : 0;
     out[34] = _clamp(dimAfterMin, SettingsLimits.dimAfterMin);
     out[35] = _clamp(dimLevel, SettingsLimits.dimLevel);
+    out.setAll(padMapOffset, padMap);
     return out;
   }
 
-  /// Decodes a v1, v2 or v3 value (SPEC-V3 V2): another length -> badLength, a version that does not have this
+  /// Decodes a v1, v2, v3 or v4 value (SPEC-V3 V2): another length -> badLength, a version that does not have this
   /// length -> badVersion, otherwise every field is clamped to its limits, except mode which becomes 0 when out of
   /// range. Fields the value does not carry get their defaults.
   static DecodeResult decode(List<int> bytes) {
     if (!lengths.containsValue(bytes.length)) return const DecodeResult.badLength();
     if (lengths[bytes[0]] != bytes.length) return const DecodeResult.badVersion();
-    final v2 = bytes.length >= settingsLengthV2, v3 = bytes.length >= settingsLength;
+    final v2 = bytes.length >= settingsLengthV2, v3 = bytes.length >= settingsLengthV3;
     final thresholds = <int>[
       for (var i = 0; i < padCount; i++)
         _clamp(bytes[9 + i] & 0xFF, SettingsLimits.touchThreshold),
@@ -382,6 +457,7 @@ class BadgeSettings {
         ..dimAfterMin = _clamp(bytes[34], SettingsLimits.dimAfterMin)
         ..dimLevel = _clamp(bytes[35], SettingsLimits.dimLevel);
     }
+    if (bytes.length >= settingsLength) settings.padMap = List<int>.unmodifiable(bytes.sublist(padMapOffset));
     return DecodeResult.ok(settings);
   }
 
@@ -720,19 +796,45 @@ class PlayerState {
   /// "Dim lights when idle" has faded the idle lights to off (SPEC-V3 VA12). Older firmware does not say.
   final bool lightsOff;
 
+  /// A pad has switched the lights off (SPEC-PADS PS5).
+  final bool switchedOff;
+
+  /// How often a pad changed a setting since the badge started, modulo 256 (PS5).
+  final int padChanges;
+
   const PlayerState({
     required this.capabilities,
     this.sleepState = SleepState.off,
     this.sleepSecondsLeft = 0,
     this.sleepMinutesSet = 0,
     this.lightsOff = false,
+    this.switchedOff = false,
+    this.padChanges = 0,
   });
+
+  PlayerState copyWith({
+    SleepState? sleepState,
+    int? sleepSecondsLeft,
+    int? sleepMinutesSet,
+    bool? lightsOff,
+    bool? switchedOff,
+    int? padChanges,
+  }) =>
+      PlayerState(
+        capabilities: capabilities,
+        sleepState: sleepState ?? this.sleepState,
+        sleepSecondsLeft: sleepSecondsLeft ?? this.sleepSecondsLeft,
+        sleepMinutesSet: sleepMinutesSet ?? this.sleepMinutesSet,
+        lightsOff: lightsOff ?? this.lightsOff,
+        switchedOff: switchedOff ?? this.switchedOff,
+        padChanges: padChanges ?? this.padChanges,
+      );
 
   /// A badge without the PLAYER characteristic: none of these features (N3).
   static const PlayerState unsupported = PlayerState(capabilities: 0);
 
   /// Every capability this app knows.
-  static const int allCapabilities = 0x3FF;
+  static const int allCapabilities = 0x7FF;
 
   bool get hasTransport => capabilities & 0x01 != 0;
   bool get hasVolume => capabilities & 0x02 != 0;
@@ -749,15 +851,19 @@ class PlayerState {
   bool get hasAudioLink => capabilities & 0x100 != 0;
   bool get hasAudioPage => capabilities & 0x200 != 0;
 
+  // SPEC-PADS PS4
+  bool get hasPadMap => capabilities & 0x400 != 0;
+
   Uint8List encode() {
-    final out = Uint8List(10);
+    final out = Uint8List(11);
     out[0] = 1;
     _putU32(out, 1, capabilities);
     out[5] = sleepState.index;
     out[6] = sleepSecondsLeft & 0xFF;
     out[7] = (sleepSecondsLeft >> 8) & 0xFF;
     out[8] = sleepMinutesSet;
-    out[9] = lightsOff ? 1 : 0;
+    out[9] = (lightsOff ? 1 : 0) | (switchedOff ? 2 : 0);
+    out[10] = padChanges;
     return out;
   }
 
@@ -770,6 +876,8 @@ class PlayerState {
       sleepSecondsLeft: bytes[6] | bytes[7] << 8,
       sleepMinutesSet: bytes[8],
       lightsOff: bytes.length > 9 && bytes[9] & 1 != 0,
+      switchedOff: bytes.length > 9 && bytes[9] & 2 != 0,
+      padChanges: bytes.length > 10 ? bytes[10] : 0,
     );
   }
 

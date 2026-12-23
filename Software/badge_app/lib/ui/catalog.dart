@@ -66,6 +66,36 @@ String shownIdleName(int anim) =>
 /// The six touch pads, in pad order (P4).
 const List<String> padLabels = <String>['Play', 'Rewind', 'Forward', 'Volume down', 'Volume up', 'Mute'];
 
+/// What a pad can do (SPEC-PADS PM1), in the order of the choices.
+const List<(PadAction, String, String?)> padActions = <(PadAction, String, String?)>[
+  (PadAction.none, 'Nothing', null),
+  (PadAction.playPause, 'Play or pause', null),
+  (PadAction.nextTrack, 'Next song', null),
+  (PadAction.previousTrack, 'Previous song', null),
+  (PadAction.volumeUp, 'Volume up', null),
+  (PadAction.volumeDown, 'Volume down', null),
+  (PadAction.mute, 'Mute', 'And again for sound'),
+  (PadAction.nextLook, 'Next look', 'Music mode while music plays, else idle animation'),
+  (PadAction.previousLook, 'Previous look', 'Music mode while music plays, else idle animation'),
+  (PadAction.nextMode, 'Next music mode', null),
+  (PadAction.previousMode, 'Previous music mode', null),
+  (PadAction.nextIdle, 'Next idle animation', null),
+  (PadAction.previousIdle, 'Previous idle animation', null),
+  (PadAction.brighter, 'Brighter', null),
+  (PadAction.darker, 'Dimmer', null),
+  (PadAction.lights, 'Lights off or on', null),
+  (PadAction.sleepTimer, 'Sleep timer', '30 minutes, and again to cancel'),
+];
+
+/// A number of the pad map in words; newer firmware may have more of them (PA32).
+String padActionName(int code) {
+  if (code == padActionPair) return 'Open pairing';
+  for (final (action, name, _) in padActions) {
+    if (action.index == code) return name;
+  }
+  return 'Another action';
+}
+
 // Human-readable slider values.
 
 /// 8-bit scale as a percentage, never 0 % (the badge's floor is 8 of 255).

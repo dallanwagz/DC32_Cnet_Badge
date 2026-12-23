@@ -65,7 +65,8 @@ Nothing smaller than 12. Section labels are mono eyebrows (`MODE`, `PALETTE`, `F
   `#C9CCD1`, cassette `#D7B539`. Both sticks show the same 8 pixels: pixel 0 at the top, a bar grows upward, lit ones glow,
   unlit ones are `surface2`. They animate at 60 fps from a Dart preview of the selected mode, and from the badge's own
   frames when the firmware provides them. The reels turn while music plays. Pads: touched is `text`, the one to use
-  next is `accent` with a ring. A compact version without fine lines is used where it is small. Mock-ups:
+  next is `accent` with a ring that runs outward, the one being edited is `accent` with a still ring. The pad editor shows
+  the pads close up from the same drawing, each one sixth of the width. A compact version without fine lines is used where it is small. Mock-ups:
   `05-live-badge-hero.jpg`, `05-badge-illustration.jpg`; rules: SPEC-APP BI1..BI9.
 - **LED strip.** The same 8 pixels laid out horizontally, used in Studio and the palette editor as the preview.
 - **Mode card.** 112 × 92, radius 18, a 4-dot mini preview and the name. Selected: `accent` fill, black
@@ -125,5 +126,5 @@ the connected badge does not report support, never show a dead control.
 - **Studio / Music:** palette choice and custom colours (fw), fall speed, peak hold, comet speed, beat
   sensitivity, beat flash (fw). Presets saved in the app.
 - **Studio / Idle:** the same palette choice (fw), idle animation grid with previews, speed, cycle time, idle brightness.
-- **Device:** firmware update card and progress, touch pads (live readings, guided calibration), sleep
+- **Device:** firmware update card and progress, touch pads (what each does (fw), live readings, guided calibration), sleep
   timer (fw), dim when idle (fw), paired phones, volume pad step, reset, about.

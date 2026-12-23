@@ -22,6 +22,8 @@ class BadgeIllustration extends StatefulWidget {
     this.highlight,
     this.playing = false,
     this.compact = false,
+    this.selected,
+    this.closeUp = false,
   });
 
   final String semanticLabel;
@@ -41,9 +43,18 @@ class BadgeIllustration extends StatefulWidget {
   /// Leaves out what is too fine to see when the picture is small.
   final bool compact;
 
+  /// The pad being edited; it is lit and does not move (SPEC-PADS PA34).
+  final int? selected;
+
+  /// Shows only [padArea].
+  final bool closeUp;
+
   /// In board millimetres.
   static const Size board = Size(230, 140);
   static const double aspect = 230 / 140;
+
+  /// The part of the board with the pads, one sixth of the width for each.
+  static const Rect padArea = Rect.fromLTRB(67, 30, 163, 66);
 
   /// Where a pad is, in board millimetres.
   static Offset padCenter(int pad) => Offset(75 + pad * 16, 46.3);
@@ -88,37 +99,99 @@ class _BadgeIllustrationState extends State<BadgeIllustration> with TickerProvid
   }
 
   @override
-  Widget build(BuildContext context) => Semantics(
-        image: true,
-        label: widget.semanticLabel,
-        excludeSemantics: true,
-        child: AspectRatio(
-          aspectRatio: BadgeIllustration.aspect,
-          child: FittedBox(
-            child: SizedBox.fromSize(
-              size: BadgeIllustration.board,
-              child: Stack(clipBehavior: Clip.none, fit: StackFit.expand, children: <Widget>[
-                RepaintBoundary(child: CustomPaint(painter: _BoardPainter(compact: widget.compact))),
-                RepaintBoundary(
-                  child: CustomPaint(painter: _ReelsPainter(_reels, playing: widget.playing, compact: widget.compact)),
-                ),
-                RepaintBoundary(
-                  child: CustomPaint(
-                    painter: _PadsPainter(
-                      _pulse,
-                      touched: List<bool>.generate(padCount, (i) => i < widget.touched.length && widget.touched[i]),
-                      highlight: widget.highlight,
-                      still: reduceMotion(context),
-                    ),
-                  ),
-                ),
-                if (widget.leds case final leds?)
-                  LedCanvas(source: leds, size: BadgeIllustration.board, rects: _leds, pixelRadius: 1.5, blurSigma: 3.2),
-              ]),
+  Widget build(BuildContext context) {
+    const board = BadgeIllustration.board, area = BadgeIllustration.padArea;
+    final picture = SizedBox.fromSize(
+      size: board,
+      child: Stack(clipBehavior: Clip.none, fit: StackFit.expand, children: <Widget>[
+        RepaintBoundary(child: CustomPaint(painter: _BoardPainter(compact: widget.compact))),
+        RepaintBoundary(
+          child: CustomPaint(painter: _ReelsPainter(_reels, playing: widget.playing, compact: widget.compact)),
+        ),
+        RepaintBoundary(
+          child: CustomPaint(
+            painter: _PadsPainter(
+              _pulse,
+              touched: List<bool>.generate(padCount, (i) => i < widget.touched.length && widget.touched[i]),
+              highlight: widget.highlight,
+              selected: widget.selected,
+              still: reduceMotion(context),
             ),
           ),
         ),
-      );
+        if (widget.leds case final leds?)
+          LedCanvas(source: leds, size: board, rects: _leds, pixelRadius: 1.5, blurSigma: 3.2),
+      ]),
+    );
+    return Semantics(
+      image: true,
+      label: widget.semanticLabel,
+      excludeSemantics: true,
+      child: AspectRatio(
+        aspectRatio: widget.closeUp ? area.width / area.height : BadgeIllustration.aspect,
+        child: FittedBox(
+          child: widget.closeUp
+              ? ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: SizedBox.fromSize(
+                    size: area.size,
+                    child: OverflowBox(
+                      alignment: Alignment.topLeft,
+                      minWidth: board.width,
+                      maxWidth: board.width,
+                      minHeight: board.height,
+                      maxHeight: board.height,
+                      child: Transform.translate(offset: -area.topLeft, child: picture),
+                    ),
+                  ),
+                )
+              : picture,
+        ),
+      ),
+    );
+  }
+}
+
+/// The pads close up; tapping one selects it (SPEC-PADS PA34).
+class PadPicker extends StatelessWidget {
+  const PadPicker({
+    super.key,
+    required this.selected,
+    required this.touched,
+    required this.labelOf,
+    required this.onSelect,
+  });
+
+  final int selected;
+  final List<bool> touched;
+
+  /// What a screen reader says for a pad.
+  final String Function(int pad) labelOf;
+  final void Function(int pad) onSelect;
+
+  @override
+  Widget build(BuildContext context) => Stack(children: <Widget>[
+        ExcludeSemantics(
+          child: BadgeIllustration(semanticLabel: '', closeUp: true, touched: touched, selected: selected),
+        ),
+        Positioned.fill(
+          child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
+            for (var i = 0; i < padCount; i++)
+              Expanded(
+                child: Semantics(
+                  key: Key('pad-target-$i'),
+                  container: true,
+                  button: true,
+                  selected: i == selected,
+                  label: labelOf(i),
+                  onTap: () => onSelect(i),
+                  child: GestureDetector(
+                      behavior: HitTestBehavior.opaque, excludeFromSemantics: true, onTap: () => onSelect(i)),
+                ),
+              ),
+          ]),
+        ),
+      ]);
 }
 
 /// Pixel 0 at the top of both sticks (BI2).
@@ -446,12 +519,14 @@ class _ReelsPainter extends CustomPainter {
 
 /// The six touch pads in their real order: Play, Rwd, Fwd, Vol-, Vol+, Mute (BI4).
 class _PadsPainter extends CustomPainter {
-  _PadsPainter(this.pulse, {required this.touched, required this.highlight, required this.still})
+  _PadsPainter(this.pulse,
+      {required this.touched, required this.highlight, required this.selected, required this.still})
       : super(repaint: pulse);
 
   final Animation<double> pulse;
   final List<bool> touched;
   final int? highlight;
+  final int? selected;
   final bool still;
 
   static const double _radius = 5.6;
@@ -505,7 +580,7 @@ class _PadsPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     for (var i = 0; i < padCount; i++) {
       final center = BadgeIllustration.padCenter(i);
-      final active = touched[i], next = highlight == i;
+      final active = touched[i], next = highlight == i, chosen = selected == i, lit = next || chosen;
       if (next) {
         // A ring runs outward and fades; without motion it stands still.
         final t = still ? 0.45 : pulse.value;
@@ -513,20 +588,21 @@ class _PadsPainter extends CustomPainter {
             center, _radius + 1 + 8 * t, _halo..color = AppColors.accent.withValues(alpha: 0.5 * (1 - t)));
       }
       if (active) canvas.drawCircle(center, _radius + 3, _touchGlow);
+      if (chosen) canvas.drawCircle(center, _radius + 1.9, _litRing);
       canvas
-        ..drawCircle(center, _radius, active ? _touch : (next ? _lit : _base))
-        ..drawCircle(center, _radius, next ? _litRing : _ring)
+        ..drawCircle(center, _radius, active ? _touch : (lit ? _lit : _base))
+        ..drawCircle(center, _radius, lit ? _litRing : _ring)
         ..save()
         ..translate(center.dx, center.dy)
-        ..drawPath(_symbols[i].$1, active || next ? _inkFill : _symbolFill)
-        ..drawPath(_symbols[i].$2, active || next ? _inkLine : _symbolLine)
+        ..drawPath(_symbols[i].$1, active || lit ? _inkFill : _symbolFill)
+        ..drawPath(_symbols[i].$2, active || lit ? _inkLine : _symbolLine)
         ..restore();
     }
   }
 
   @override
   bool shouldRepaint(_PadsPainter old) {
-    if (old.pulse != pulse || old.highlight != highlight || old.still != still) return true;
+    if (old.pulse != pulse || old.highlight != highlight || old.selected != selected || old.still != still) return true;
     for (var i = 0; i < padCount; i++) {
       if (old.touched[i] != touched[i]) return true;
     }

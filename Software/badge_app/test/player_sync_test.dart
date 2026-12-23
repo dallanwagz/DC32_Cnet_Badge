@@ -24,7 +24,7 @@ class _SlowLink extends FakeBadgeLink {
 
 void _run(void Function(FakeAsync time, _SlowLink link, PlayerSync player) body) => fakeAsync((time) {
       final link = _SlowLink(time);
-      final player = PlayerSync(link: link, onChanged: () {}, onError: (_) {});
+      final player = PlayerSync(link: link, onChanged: () {}, onError: (_) {}, onPadChange: () {});
       player.attach();
       time.flushMicrotasks();
       body(time, link, player);

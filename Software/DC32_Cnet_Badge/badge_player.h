@@ -8,7 +8,7 @@
 namespace player {
 
 // N2, N3
-const int STATE_LEN = 10;
+const int STATE_LEN = 11;
 const uint32_t CAP_TRANSPORT = 1u << 0;
 const uint32_t CAP_VOLUME = 1u << 1;
 const uint32_t CAP_NOW_PLAYING = 1u << 2;
@@ -19,9 +19,10 @@ const uint32_t CAP_BEAT_FLASH = 1u << 6;
 const uint32_t CAP_DIM_IDLE = 1u << 7;
 const uint32_t CAP_AUDIO_LINK = 1u << 8;  // SPEC-PAIR K9: one-step audio pairing
 const uint32_t CAP_AUDIO_PAGE = 1u << 9;
+const uint32_t CAP_PAD_MAP = 1u << 10;    // SPEC-PADS PS4
 const uint32_t CAP_PAIRING = CAP_AUDIO_LINK | CAP_AUDIO_PAGE;  // left out when the SDK is not the pinned one (K4)
 const uint32_t CAPABILITIES = CAP_TRANSPORT | CAP_VOLUME | CAP_NOW_PLAYING | CAP_LED_FRAMES | CAP_SLEEP_TIMER |
-  CAP_PALETTE | CAP_BEAT_FLASH | CAP_DIM_IDLE | CAP_PAIRING;
+  CAP_PALETTE | CAP_BEAT_FLASH | CAP_DIM_IDLE | CAP_PAIRING | CAP_PAD_MAP;
 
 enum SleepState { SLEEP_OFF = 0, SLEEP_RUNNING, SLEEP_FADING, SLEEP_ASLEEP };
 
@@ -31,6 +32,8 @@ struct State {
   uint16_t secondsLeft;
   uint8_t minutesSet;
   bool lightsOff;       // SPEC-V3 VA12: the idle dimming has the lights off
+  bool switchedOff;     // SPEC-PADS PS5: a pad has switched them off
+  uint8_t padChanges;   // PS5: settings changed with a pad since the start
 };
 void encodeState(const State &s, uint8_t out[STATE_LEN]);
 

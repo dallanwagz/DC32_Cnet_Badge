@@ -58,6 +58,13 @@ void smallScreenTests(Size size) {
       ('Studio, name a preset', <String>['tab-studio', 'preset-save']),
       ('Device', <String>['tab-device']),
       ('Touch pads', <String>['tab-device', 'row-pads']),
+      ('Pad, another', <String>['tab-device', 'row-pads', 'pad-target-2']),
+      ('Pad, its tap', <String>['tab-device', 'row-pads', 'pad-target-2', 'pad-tap']),
+      ('Pad, its hold', <String>['tab-device', 'row-pads', 'pad-target-2', 'pad-hold']),
+      ('Pad that repeats', <String>['tab-device', 'row-pads', 'pad-target-2', 'pad-tap', 'action-brighter']),
+      ('Pads, restore', <String>[
+        'tab-device', 'row-pads', 'pad-target-2', 'pad-hold', 'action-previousIdle', 'pads-restore',
+      ]),
       ('Calibration', <String>['tab-device', 'row-pads', 'calibrate-button']),
       ('Volume step', <String>['tab-device', 'row-volume-step']),
       ('Sleep timer', <String>['tab-device', 'row-sleep']),
@@ -115,6 +122,25 @@ void smallScreenTests(Size size) {
       await settle(tester);
       expect(find.text('Lights resting'), findsOneWidget);
       await _lookThrough(tester, 'resting');
+    });
+
+    testWidgets('Live, lights switched off, $on', (tester) async {
+      final link = FakeBadgeLink(badges: const <FoundBadge>[badgeA], status: status());
+      await pumpApp(tester, link, size: size, textScale: scale);
+      link.pushPlayerState(const PlayerState(capabilities: PlayerState.allCapabilities, switchedOff: true));
+      await settle(tester);
+      expect(find.text('Lights off'), findsOneWidget);
+      await _lookThrough(tester, 'switched off');
+    });
+
+    testWidgets('Pads are big enough to tap, $on', (tester) async {
+      await pumpApp(tester, _badge(), store: _store(), size: size, textScale: scale);
+      await tapKey(tester, 'tab-device');
+      await tapKey(tester, 'row-pads');
+      for (var i = 0; i < padCount; i++) {
+        final target = tester.getSize(find.byKey(Key('pad-target-$i')));
+        expect(target.shortestSide, greaterThanOrEqualTo(44), reason: 'pad $i: $target');
+      }
     });
 
     for (final android in const <bool>[true, false]) {

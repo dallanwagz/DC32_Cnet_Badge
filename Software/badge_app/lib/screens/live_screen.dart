@@ -82,6 +82,7 @@ class _LiveScreenState extends State<LiveScreen> {
   String _eyebrow(BadgeStatus? s, {required bool idle}) {
     final c = widget.controller;
     if (!c.connected || s == null) return 'Not connected';
+    if (c.lightsSwitchedOff) return 'Switched off';
     if (c.lightsResting) return 'Resting';
     if (idle) return 'Live · Idle';
     if (!s.a2dpConnected) return 'No music';
@@ -113,11 +114,16 @@ class _LiveScreenState extends State<LiveScreen> {
     final mode = modeInfo(settings.mode);
     // P7: with the badge's own frames the words follow what the lights show
     final idle = player.framesLive && c.idleShowing && status != null;
-    final resting = c.lightsResting;
-    final title = resting ? 'Lights resting' : (idle ? shownIdleName(status.idleAnim) : mode.name);
-    final note = resting
-        ? 'Touch a pad or play music to wake them.'
-        : (idle ? 'Your lights while nothing is playing.' : null);
+    final off = c.lightsSwitchedOff;
+    final dark = off || c.lightsResting;
+    final title = off
+        ? 'Lights off'
+        : (dark ? 'Lights resting' : (idle ? shownIdleName(status.idleAnim) : mode.name));
+    final note = off
+        ? 'Use the same pad again to bring them back, or change a setting here.'
+        : (dark
+            ? 'Touch a pad or play music to wake them.'
+            : (idle ? 'Your lights while nothing is playing.' : null));
     final audio = status != null && status.a2dpConnected;
     final prompt = status != null && !audio;
     final narrow = _narrow(context);
@@ -153,10 +159,10 @@ class _LiveScreenState extends State<LiveScreen> {
               curve: kEase,
               constraints: BoxConstraints(maxWidth: prompt ? _promptWidth(context) : 520),
               child: BadgeIllustration(
-                leds: resting ? _dark : (player.framesLive ? player.frames : _preview),
+                leds: dark ? _dark : (player.framesLive ? player.frames : _preview),
                 playing: c.connected && audio && status.playing,
                 compact: prompt,
-                semanticLabel: resting
+                semanticLabel: dark
                     ? 'Your badge. The badge lights are off'
                     : 'Your badge. $title on its lights. ${idle ? '' : mode.description}',
               ),

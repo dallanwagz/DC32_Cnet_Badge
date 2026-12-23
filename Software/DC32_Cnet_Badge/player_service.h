@@ -23,7 +23,9 @@ void sourceConnected();
 // From loop() only
 bool nextCommand(uint32_t nowMs, player::Command *out); // N9
 player::SleepTimer &sleepTimer();
-void loop(uint32_t nowMs, bool sourceConnected, bool lightsOff);  // publishes PLAYER and NOW_PLAYING
+// What loop() knows and PLAYER reports (SPEC-V3 VA12, SPEC-PADS PS5)
+struct Lights { bool dimmedOff, switchedOff; uint8_t padChanges; };
+void loop(uint32_t nowMs, bool sourceConnected, const Lights &lights);  // publishes PLAYER and NOW_PLAYING
 void frameShown(uint32_t nowMs, const ledfx::Rgb frame[ledfx::NUM_LEDS], bool paused);  // N13
 
 }  // namespace playersvc

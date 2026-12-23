@@ -645,6 +645,14 @@ void Renderer::drawOverlay(const Inputs &in, Rgb out[NUM_LEDS]) const {
     for (int i = 0; i <= last && i < NUM_LEDS; ++i) out[i] = c;
     return;
   }
+  if (overlayEvent_ == EVENT_SLEEP_ON || overlayEvent_ == EVENT_SLEEP_OFF) {
+    fillOff(out);
+    const int gone = (int)(8u * (uint32_t)(in.nowMs - overlayStart_) / OVERLAY_MS);  // 0..7 while it shows
+    const int n = overlayEvent_ == EVENT_SLEEP_ON ? NUM_LEDS - gone : 1 + gone;
+    Rgb c = { 120, 60, 0 };
+    for (int i = 0; i < n && i < NUM_LEDS; ++i) out[i] = c;
+    return;
+  }
   // EVENT_VOLUME and EVENT_MUTE
   fillOff(out);
   if (in.muted) {

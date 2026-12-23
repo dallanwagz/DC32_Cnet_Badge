@@ -611,7 +611,8 @@ void main() {
       await tapKey(tester, 'preset-name-save');
       expect(store.values['presets'], contains('Party'));
 
-      link.setStoredSettings(BadgeSettings(mode: 1, volStep: 3, touchHysteresis: 9));
+      final map = <int>[0x02, 0xFF, 0x0F, 0x09, ...defaultPadMap.skip(4)];
+      link.setStoredSettings(BadgeSettings(mode: 1, volStep: 3, touchHysteresis: 9, padMap: map));
       link.pushStatus(status(mode: 1));
       await settle(tester, 1000);
       await tapKey(tester, 'preset-Party');
@@ -619,6 +620,7 @@ void main() {
       expect(link.storedSettings.brightness, 80);
       expect(link.storedSettings.volStep, 3);
       expect(link.storedSettings.touchHysteresis, 9);
+      expect(link.storedSettings.padMap, map); // SPEC-PADS PA37
 
       await tapKey(tester, 'presets-edit');
       await tapKey(tester, 'preset-delete-Party');
@@ -689,6 +691,8 @@ void main() {
       ]) {
         final before = link.storedSettings.encode()[byte];
         await tester.scrollUntilVisible(find.byKey(Key(key)), 100, scrollable: find.byType(Scrollable).last);
+        await tester.ensureVisible(find.byKey(Key(key)));
+        await tester.pump();
         await tester.drag(find.byKey(Key(key)), const Offset(60, 0));
         await settle(tester);
         expect(link.storedSettings.encode()[byte], greaterThan(before), reason: key);

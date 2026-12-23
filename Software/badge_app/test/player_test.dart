@@ -13,12 +13,12 @@ const String nv6 = '08 00 00 00 01 02 03 02 04 06 03 06 09 04 08 0C 05 0A 0F 06 
 void main() {
   group('vectors', () {
     test('NV1..NV3 PLAYER', () {
-      expect(const PlayerState(capabilities: 0x1F).encode(), <int>[...hex(nv1), 0]);
-      for (final input in <List<int>>[hex(nv2), <int>[...hex(nv2), 0xAA]]) {
+      expect(const PlayerState(capabilities: 0x1F).encode(), <int>[...hex(nv1), 0, 0]);
+      for (final input in <List<int>>[hex(nv2), <int>[...hex(nv2), 0xA8]]) {
         final s = PlayerState.decode(input)!;
         expect((s.capabilities, s.sleepState, s.sleepSecondsLeft, s.sleepMinutesSet),
             (0x1F, SleepState.running, 1800, 30));
-        expect(s.encode(), <int>[...hex(nv2), 0]); // the tenth byte: SPEC-V3 VA12
+        expect(s.encode(), <int>[...hex(nv2), 0, 0]); // SPEC-V3 VA12, SPEC-PADS PS5
       }
       expect(PlayerState.decode(hex(nv1).sublist(0, 8)), isNull);
       expect(PlayerState.decode(<int>[0, ...hex(nv1).sublist(1)]), isNull);

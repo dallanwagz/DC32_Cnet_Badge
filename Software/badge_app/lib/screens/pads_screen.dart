@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -9,11 +10,12 @@ import '../protocol.dart';
 import '../ui/badge_illustration.dart';
 import '../ui/catalog.dart';
 import '../ui/components.dart';
+import '../ui/icons.dart';
 import '../ui/sliders.dart';
 import '../ui/tokens.dart';
 import 'home_shell.dart';
 
-/// Live pad readings, thresholds and guided calibration (U7, U8).
+/// What the pads do (SPEC-PADS PA31..PA36), live readings, thresholds and guided calibration (U7, U8).
 class PadsPage extends StatefulWidget {
   const PadsPage({super.key, required this.controller});
 
@@ -27,6 +29,9 @@ class _PadsPageState extends State<PadsPage> {
   StreamSubscription<PadReadings>? _sub;
   int _subGeneration = -1;
   PadReadings? _pads;
+
+  /// The pad whose actions are shown.
+  int _chosen = 0;
 
   /// Pad being calibrated, or null.
   int? _pad;
@@ -169,17 +174,135 @@ class _PadsPageState extends State<PadsPage> {
     );
   }
 
+  static bool _repeats(int code) => PadAction.of(code)?.repeats ?? false;
+
+  /// The pads to choose from, and the actions of the chosen one (PA34..PA36).
+  List<Widget> _editor(BuildContext context) {
+    final s = _c.settings, pad = _chosen;
+    final tap = s.padTap(pad), hold = s.padHold(pad), repeats = _repeats(tap);
+    return <Widget>[
+      PadPicker(
+        selected: pad,
+        touched: _pads?.pressed ?? const <bool>[],
+        labelOf: (i) => _repeats(s.padTap(i))
+            ? '${padLabels[i]} pad. Tap or hold: ${padActionName(s.padTap(i))}'
+            : '${padLabels[i]} pad. Tap: ${padActionName(s.padTap(i))}. Hold: ${padActionName(s.padHold(i))}',
+        onSelect: (i) {
+          HapticFeedback.selectionClick();
+          setState(() => _chosen = i);
+        },
+      ),
+      const SizedBox(height: 20),
+      Semantics(
+          header: true, child: Text('${padLabels[pad]} pad', key: const Key('pad-name'), style: AppText.cardTitle)),
+      AppRow(
+        key: const Key('pad-tap'),
+        label: 'Tap',
+        description: hold == 0 || pad == 0 ? null : 'Acts when you let go',
+        value: padActionName(tap),
+        onTap: () => _choose(context, pad, hold: false),
+      ),
+      if (pad == 0)
+        AppRow(
+          key: const Key('pad-hold-locked'),
+          label: 'Hold for 3 seconds',
+          description: 'Cannot be changed. It is the only way to pair a phone, or to get back in when none works.',
+          value: padActionName(padActionPair),
+          trailing: const Padding(
+              padding: EdgeInsets.only(left: 6), child: AppIconView(AppIcon.lock, size: 20, color: AppColors.muted)),
+        )
+      else if (repeats)
+        const AppRow(
+          key: Key('pad-hold-repeats'),
+          label: 'Hold',
+          description: 'This tap repeats while you hold the pad',
+          value: 'Repeats',
+        )
+      else
+        AppRow(
+          key: const Key('pad-hold'),
+          label: 'Hold',
+          value: padActionName(hold),
+          onTap: () => _choose(context, pad, hold: true),
+        ),
+      if (!listEquals(s.padMap, defaultPadMap))
+        QuietButton(key: const Key('pads-restore'), label: 'Restore default pads', onTap: () => _restore(context)),
+      const SizedBox(height: 32),
+      Semantics(header: true, child: const Text('Touch', style: AppText.cardTitle)),
+      const SizedBox(height: 8),
+      Text('If a pad misses taps or fires by itself, calibrate.', style: AppText.body.copyWith(color: AppColors.muted)),
+    ];
+  }
+
+  Future<void> _restore(BuildContext context) async {
+    final yes = await confirmSheet(
+      context,
+      title: 'Restore default pads?',
+      message: 'Every pad does again what is printed on it. Your calibration stays.',
+      confirmLabel: 'Restore',
+    );
+    if (yes) _c.edit((s) => s.padMap = defaultPadMap);
+  }
+
+  void _choose(BuildContext context, int pad, {required bool hold}) {
+    final now = hold ? _c.settings.padHold(pad) : _c.settings.padTap(pad);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(kSide, 0, kSide, 16),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Semantics(
+                header: true,
+                child: Text('${hold ? 'Hold' : 'Tap'}: ${padLabels[pad]} pad', style: AppText.cardTitle)),
+            if (PadAction.of(now) == null) _action(context, padActionName(now), null, chosen: true),
+            for (final (action, name, detail) in padActions)
+              // Play has to be free for its hold (PM5)
+              if (hold || pad != 0 || !action.repeats)
+                _action(
+                  context,
+                  name,
+                  action.repeats && !hold ? 'Repeats while you hold the pad' : detail,
+                  key: Key('action-${action.name}'),
+                  chosen: action.index == now,
+                  onTap: () => _c.edit((s) => hold ? s.setPad(pad, hold: action) : s.setPad(pad, tap: action)),
+                ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  static Widget _action(BuildContext context, String name, String? detail,
+          {Key? key, required bool chosen, VoidCallback? onTap}) =>
+      AppRow(
+        key: key,
+        label: name,
+        description: detail,
+        trailing: chosen
+            ? const AppIconView(AppIcon.check, size: 20, color: AppColors.accent)
+            : const SizedBox.square(dimension: 20),
+        onTap: () {
+          onTap?.call();
+          Navigator.of(context).pop();
+        },
+      );
+
   Widget _overview(BuildContext context) {
     final s = _c.settings;
+    final map = _c.player.hasPadMap;
     return SubPage(
       title: 'Touch pads',
-      intro: 'Touch a pad and watch it react. If one misses taps or fires by itself, calibrate.',
+      intro: map
+          ? 'Pick a pad and choose what it does. A pad you touch on the badge lights up here.'
+          : 'Touch a pad and watch it react. If one misses taps or fires by itself, calibrate.',
       children: <Widget>[
         LinkGate(
           controller: _c,
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
             const SizedBox(height: 20),
-            _badge(),
+            if (map) ..._editor(context) else _badge(),
             const SizedBox(height: 20),
             PrimaryButton(key: const Key('calibrate-button'), label: 'Calibrate', onTap: () => _calibrate(0)),
             const SizedBox(height: 12),
