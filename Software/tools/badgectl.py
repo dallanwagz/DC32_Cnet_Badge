@@ -501,7 +501,7 @@ def selftest():
         badge = LossyBadge(error)
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                asyncio.run(send_image(badge, bytes(6000), bytes(32), 2, lambda: None))
+                asyncio.run(send_image(badge, bytes(6000), bytes(32), 2, set()))
         except LinkLost:
             return badge.commands, "start over"
         except SystemExit:
@@ -509,11 +509,132 @@ def selftest():
 
     check("OV5, OV7", all(outcome(e) == ([0x12, 0x10], "start over" if e in (5, 12, 14) else "failed")
                           for e in range(1, 15)))
+    # SPEC-OTA OV8, OV10: two badges in range, both named alike; the wrong one is always heard first after the start
+    class Badge:
+        def __init__(self, address):
+            self.address, self.name, self.on = address, "FONY BITMAN", True
+            self.build, self.image, self.status, self.data, self.log = 15, 0, (0, 0, 0), b"", []
+            self.drop_at = self.end_error = self.restart = None
+            self.bad_reads = 0      # reads of an error that lose the link
+
+    class Client:
+        mtu_size = 517
+
+        def __init__(self, badge):
+            self.badge, self.address, self.is_connected = badge, badge.address, False
+
+        async def connect(self):
+            b = self.badge
+            self.is_connected = True
+            b.log.append("connect")
+            if b.restart:
+                b.build, b.image, b.status, b.restart = b.restart, 1, (0, 0, 0), None
+
+        async def disconnect(self):
+            self.is_connected = False
+
+        async def start_notify(self, *_):
+            pass
+
+        def need_link(self):
+            if not self.is_connected:
+                raise OSError("not connected")
+
+        async def read_gatt_char(self, uuid):
+            self.need_link()
+            b = self.badge
+            if uuid == SETTINGS:
+                return encode(defaults())
+            if uuid == INFO:
+                return struct.pack("<BIBBB32s", 2, b.build, 0, b.image, b.status[0], b"test")
+            if b.status[0] == 4 and b.bad_reads:
+                b.bad_reads -= 1
+                self.is_connected = False
+                raise OSError("link lost")
+            return struct.pack("<BBI", *b.status)
+
+        async def write_gatt_char(self, uuid, data, response):
+            self.need_link()
+            b = self.badge
+            if uuid == OTA_DATA:
+                b.data += data[4:]
+                b.status = (1, 0, len(b.data))
+                if b.drop_at and len(b.data) >= b.drop_at:
+                    b.drop_at, b.status, self.is_connected = None, (0, 0, 0), False
+                return
+            b.log.append(data[0])
+            if data[0] == 0x10:
+                b.data, b.status = b"", (1, 0, 0)
+            elif data[0] == 0x11 and b.end_error:
+                b.status, b.end_error, self.is_connected = (4, b.end_error, len(b.data)), None, False
+            elif data[0] == 0x11:
+                b.status, b.restart = (3, 0, len(b.data)), 16
+            elif data[0] == 0x13:
+                b.image = 0
+
+    def update(leave=False, **faults):
+        """Updates badge A with badge B next to it; returns both and the message of a failure."""
+        import argparse, contextlib, hashlib, io, json, os, tempfile, types
+        from unittest import mock
+        a, b = Badge("A"), Badge("B")
+        for name, value in faults.items():
+            setattr(a, name, value)
+        order = [a, b]
+
+        class Scanner:
+            def __init__(self, detection_callback, service_uuids):
+                self.seen = detection_callback
+
+            async def __aenter__(self):
+                for badge in order:
+                    if badge.on:
+                        self.seen(badge, types.SimpleNamespace(service_uuids=[SERVICE], rssi=-40))
+                order[:] = [b, a]
+                a.on = not leave
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+        real_sleep = asyncio.sleep
+        image = bytes(range(256)) * 40
+        failure = None
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "new.bin")
+            with open(path, "wb") as f:
+                f.write(image)
+            with open(os.path.join(folder, "new.json"), "w") as f:
+                json.dump(dict(sha256=hashlib.sha256(image).hexdigest(), size=len(image), build=16), f)
+            with mock.patch.dict(sys.modules, bleak=types.SimpleNamespace(BleakScanner=Scanner, BleakClient=Client)), \
+                    mock.patch.object(asyncio, "sleep", lambda _: real_sleep(0)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    asyncio.run(run_ota(argparse.Namespace(values=[path], name=None, timeout=0.01)))
+                except SystemExit as e:
+                    failure = str(e)
+        return a, b, failure, a.data == image
+
+    a, b, failure, whole = update(drop_at=3000)
+    check("OV10 the same badge", failure is None and whole and (a.build, a.image) == (16, 0) and not b.log
+          and a.log == ["connect", 0x10, "connect", 0x10, 0x11, "connect", 0x13])
+    a, b, failure, _ = update(drop_at=3000, leave=True)
+    check("OV10 only another badge", "did not come back" in (failure or "") and not b.log and a.log == ["connect", 0x10])
+    for error in (3, 5, 6, 7, 8, 12, 14):
+        a, b, failure, _ = update(end_error=error)
+        again = error in OTA_TRANSFER_ERRORS
+        check(f"OV8 error {error}", a.log.count(0x10) == (2 if again else 1) and not b.log
+              and (failure is None and a.build == 16 if again else OTA_ERRORS[error] in (failure or "") and a.build == 15))
+    a, b, failure, _ = update(end_error=7, bad_reads=2)
+    check("OV8 the link drops again", OTA_ERRORS[7] in (failure or "") and a.log.count("connect") == 4 and not b.log)
+    a, b, failure, _ = update(end_error=7, bad_reads=99)
+    check("OV8 it keeps dropping", "keeps dropping" in (failure or "") and a.log.count(0x10) == 1)
     # SPEC-OTA OV2
     check("OV2", all(after_drop(end, n, dict(build=b, image=img, ota=ota), 16) == want for end, n, b, img, ota, want in (
         (False, 0, 15, 0, 0, "start over"), (False, 2, 15, 0, 0, "start over"), (False, 3, 15, 0, 0, "give up"),
         (True, 0, 15, 0, 0, "start over"), (True, 3, 15, 0, 0, "give up"), (True, 0, 16, 0, 0, "start over"),
         (True, 3, 16, 1, 0, "confirm"), (True, 3, 15, 0, 3, "wait for restart"), (False, 0, 15, 0, 3, "start over"))))
+    check("OV2 errors", [after_drop(True, n, dict(build=15, image=0, ota=4), 16, e) for n, e in ((0, 7), (3, 7), (0, 5), (3, 5))]
+          == ["fail", "fail", "start over", "give up"])
     v = defaults()
     notes = apply_pads(v, parse_pads(["vup.hold", "none", "mute.hold", "lights", "mute.tap", "sleep", "rwd.tap", "Darker"]))
     check("pads set", bytes(v[36:]) == h("01 FF 0E 00 02 0B 05 00 04 00 10 0F") and len(notes) == 1)
@@ -540,9 +661,9 @@ STALE_HINT = ("This computer still remembers an old pairing that the badge has f
               "and run the command again.")
 
 
-async def find_badge(timeout, name, first=False):
+async def find_badge(timeout, name, first=False, address=None):
     """Badges heard within `timeout` seconds, strongest first. With first=True, stop at the first one heard:
-    the badge advertises only every 500 ms (to leave the radio to audio), so a scan can take a few seconds."""
+    the badge advertises only every 500 ms (to leave the radio to audio), so a scan can take a few seconds. With `address` only that very badge counts, whatever its name."""
     from bleak import BleakScanner
     badges = {}
     heard = asyncio.Event()
@@ -550,7 +671,10 @@ async def find_badge(timeout, name, first=False):
     def seen(d, a):
         if SERVICE not in [u.lower() for u in a.service_uuids]:
             return
-        if name and (d.name or "").lower() != name.lower() and d.address != name:
+        if address is not None:
+            if d.address != address:
+                return
+        elif name and (d.name or "").lower() != name.lower() and d.address != name:
             return
         badges[d.address] = (d, a)
         heard.set()
@@ -566,9 +690,10 @@ async def find_badge(timeout, name, first=False):
     return sorted(badges.values(), key=lambda da: -da[1].rssi)
 
 
-async def connect(args):
+async def connect(args, address=None):
+    """The first badge heard that fits `--name`; with `address`, that badge and no other (SPEC-OTA G20)."""
     from bleak import BleakClient
-    badges = await find_badge(args.timeout, args.name, first=True)
+    badges = await find_badge(args.timeout, args.name, first=True, address=address)
     if not badges:
         raise SystemExit("No badge found. Is it on and in range? (Try `scan`, or a longer --timeout.)")
     client = BleakClient(badges[0][0])
@@ -621,17 +746,19 @@ def in_time(call):
     return asyncio.wait_for(call, OTA_CALL_LIMIT)
 
 
-def after_drop(end_sent, restarts, info, build):
-    """What follows once the badge answers again after a lost link (G18)."""
+def after_drop(end_sent, restarts, info, build, error=0):
+    """What follows once the badge answers again after a lost link (G18). `error`: what ended this transfer, or 0."""
     if end_sent and info["ota"] == 3:
         return "wait for restart"
     if end_sent and build in (0, info["build"]) and info["image"] == 1:  # 0: no manifest
         return "confirm"
+    if error and error not in OTA_TRANSFER_ERRORS:
+        return "fail"
     return "start over" if restarts < OTA_RESTARTS else "give up"
 
 
-async def send_image(client, image, digest, build, sent_end):
-    """One transfer from the first byte to the commit (G2..G5)."""
+async def send_image(client, image, digest, build, said):
+    """One transfer from the first byte to the commit (G2..G5). Adds "begin" and "end" to the set `said`."""
     import time
     status = {"s": (0, 0, 0)}
 
@@ -660,6 +787,8 @@ async def send_image(client, image, digest, build, sent_end):
             raise LinkLost()
 
     t0 = time.time()
+    if "end" in said and (await fresh())[0] == 3:
+        return
     # A transfer still runs. ABORT ends an older one of this link; the badge drops another link's with that link (G4)
     if (await fresh())[0] in (1, 2, 5):
         await in_time(client.write_gatt_char(OTA_CONTROL, bytes([0x12]), response=True))
@@ -669,6 +798,7 @@ async def send_image(client, image, digest, build, sent_end):
         await asyncio.sleep(0.5)
     await in_time(client.start_notify(OTA_CONTROL, on_status))
     begin = bytes([0x10]) + struct.pack("<I", len(image)) + digest + struct.pack("<I", build)
+    said.add("begin")
     await in_time(client.write_gatt_char(OTA_CONTROL, begin, response=True))
     print(f"Erasing the inactive slot for {len(image)} bytes...")
     t0 = time.time()
@@ -715,7 +845,7 @@ async def send_image(client, image, digest, build, sent_end):
             raise LinkLost(f"no progress for {OTA_STALL_LIMIT} s")
         await asyncio.sleep(0.2)
     print(f"Sent {len(image)} bytes in {time.time() - t0:.0f} s; verifying...")
-    sent_end()
+    said.add("end")
     await in_time(client.write_gatt_char(OTA_CONTROL, bytes([0x11]), response=True))
     t1 = time.time()
     while True:
@@ -727,13 +857,13 @@ async def send_image(client, image, digest, build, sent_end):
         await asyncio.sleep(0.3)
 
 
-async def come_back(args, end_sent):
-    """A new, encrypted link after a lost one, and the badge's INFO (G18)."""
+async def come_back(args, address, end_sent):
+    """A new, encrypted link to the same badge after a lost one, and the badge's INFO (G18)."""
     for n in range(OTA_COME_BACK):
         client = None
         await asyncio.sleep(1)
         try:
-            client = await connect(args)
+            client = await connect(args, address)
             await in_time(read_settings(client))
             return client, decode_info(await in_time(client.read_gatt_char(INFO)))
         except (Exception, SystemExit) as e:
@@ -767,39 +897,51 @@ async def run_ota(args):
             raise SystemExit(f"{manifest_path} does not describe {args.values[0]} (size or SHA-256 differ)")
         build = int(m["build"])
     client = await connect(args)
-    end_sent, restarts, restarted = False, 0, False
-
-    def sent_end():
-        nonlocal end_sent
-        end_sent = True
+    address = client.address                   # G20: from here on this badge and no other
+    print(f"Updating the badge {address}")
+    said, restarts, restarted = set(), 0, False    # said is never cleared: the badge may have committed after all
 
     try:
         await read_settings(client)            # pairs and encrypts first if needed
         show_info(decode_info(await client.read_gatt_char(INFO)))
         while True:
             try:
-                await send_image(client, image, digest, build, sent_end)
+                await send_image(client, image, digest, build, said)
                 break
             except Exception as e:             # refusals by the badge are SystemExit
                 print(f"The transfer broke off ({type(e).__name__} {e}); connecting again...", flush=True)
             await hang_up(client)
-            client, info = await come_back(args, end_sent)
-            for _ in range(60):
-                if not end_sent or info["ota"] != 2:
-                    break
-                await asyncio.sleep(0.5)       # it still checks the image
+            client, info = await come_back(args, address, "end" in said)
+            error, polls, breaks = 0, 0, 0
+            while True:
                 try:
-                    info = decode_info(await in_time(client.read_gatt_char(INFO)))
+                    if "end" in said and info["ota"] in (1, 2, 5) and polls < 60:   # END may still wait in its queue
+                        polls += 1
+                        await asyncio.sleep(0.5)
+                        info = decode_info(await in_time(client.read_gatt_char(INFO)))
+                        continue
+                    if "begin" in said and info["ota"] == 4:   # INFO does not say which error
+                        st = decode_ota_status(await in_time(client.read_gatt_char(OTA_CONTROL)))
+                        error = st[1] if st and st[0] == 4 else 0
+                    break
                 except Exception:
+                    breaks += 1
+                    if breaks == OTA_COME_BACK:
+                        raise SystemExit("The connection keeps dropping. Run `info` to see which firmware the badge runs.")
                     await hang_up(client)
-                    client, info = await come_back(args, end_sent)
-            then = after_drop(end_sent, restarts, info, build)
+                    client, info = await come_back(args, address, "end" in said)
+            if "end" in said and info["ota"] in (1, 2, 5):
+                raise SystemExit("The badge is still busy with the new firmware. Run `info` later to see which one it runs.")
+            then = after_drop("end" in said, restarts, info, build, error)
+            if then == "fail":
+                raise SystemExit(f"Update failed: {OTA_ERRORS[error] if error < len(OTA_ERRORS) else error}. "
+                                 "The badge keeps its current firmware.")
             if then == "give up":
                 raise SystemExit(f"The connection was interrupted {OTA_RESTARTS + 1} times. The badge keeps its current firmware.")
             if then != "start over":
                 restarted = then == "confirm"
                 break
-            restarts += 1                      # end_sent stays: the badge may have committed after all
+            restarts += 1
             print(f"The update starts over, try {restarts + 1} of {OTA_RESTARTS + 1}.")
         print("Verified and committed" + ("." if restarted else "; the badge is restarting."))
     finally:
@@ -811,7 +953,7 @@ async def run_ota(args):
         t0 = time.time()
         while True:
             try:
-                client = await connect(args)
+                client = await connect(args, address)
                 break
             except SystemExit:
                 if time.time() - t0 > 120:

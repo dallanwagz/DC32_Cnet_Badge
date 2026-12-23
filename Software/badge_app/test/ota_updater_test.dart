@@ -176,6 +176,111 @@ void main() {
       expect(begins(link), 1);
     });
 
+    for (final (error, sent) in <(int, int)>[(5, 2), (12, 2), (14, 2), (3, 1), (6, 1), (7, 1), (8, 1)]) {
+      test('OV8: the badge failed with error $error at END and the link dropped', () async {
+        final (link, updater, _) = await start();
+        link.otaErrorAtEnd = error;
+        final run = updater.run((_) {});
+        if (sent == 2) {
+          expect((await run).build, 2);
+        } else {
+          await expectLater(run, throwsA(isA<OtaFailure>()
+              .having((f) => f.code, 'code', error)
+              .having((f) => f.message, 'message', contains(otaErrorMessage(error)))));
+          expect(link.infoBuild, 1);
+        }
+        expect(begins(link), sent);
+      });
+    }
+
+    test('OV8: an error left from before this update does not end it', () async {
+      final (link, updater, _) = await start();
+      link.otaStatus = const OtaStatus(otaStateError, 7, 0);
+      link.dropLink(); // before BEGIN
+      await expectLater(updater.run((_) {}), throwsA(isA<OtaFailure>())); // not connected at all
+      await link.connect('badge-1');
+      link.otaDropAt.add(1000);
+      expect((await updater.run((_) {})).build, 2);
+      expect(begins(link), 2);
+    });
+
+    test('OV9: Cancel after END sends no ABORT and the update runs on to CONFIRM', () async {
+      final (link, updater, _) = await start();
+      final could = <String, bool>{};
+      final info = await updater.run((p) {
+        could[p.phase] = updater.canCancel;
+        if (p.phase == 'Verifying on the badge') updater.cancel();
+      });
+      expect(info.build, 2);
+      expect(info.imageState, 0);
+      expect(link.otaControlWrites.map((w) => w.first), <int>[otaCommandBegin, otaCommandEnd, otaCommandConfirm]);
+      expect(could['Sending'], isTrue);
+      expect(could['Verifying on the badge'], isFalse);
+      expect(could['Restarting the badge'], isFalse);
+    });
+
+    test('OV9: Cancel after END, and the image is bad: the real error, not "cancelled"', () async {
+      final (link, updater, _) = await start();
+      link.otaExpectedImage = _image(19999);
+      await expectLater(
+          updater.run((p) {
+            if (p.phase == 'Verifying on the badge') updater.cancel();
+          }),
+          throwsA(isA<OtaFailure>().having((f) => f.code, 'code', 7)));
+      expect(link.otaControlWrites.map((w) => w.first), isNot(contains(otaCommandAbort)));
+    });
+
+    test('OV9: Cancel works again once the update has started over', () async {
+      final (link, updater, _) = await start();
+      link.otaDropAtEnd = 'before';
+      await expectLater(
+          updater.run((p) {
+            if (p.attempt == 2 && p.phase == 'Sending') {
+              expect(updater.canCancel, isTrue);
+              updater.cancel();
+            }
+          }),
+          throwsA(isA<OtaFailure>().having((f) => f.message, 'message', contains('cancelled'))));
+      expect(link.otaControlWrites.last, <int>[otaCommandAbort]);
+      expect(link.infoBuild, 1);
+    });
+
+    test('OV9: Cancel, and the badge never says what became of END: no claim about its firmware', () async {
+      final (link, updater, _) = await start();
+      link.otaDropAtEnd = 'stuck';
+      await expectLater(
+          updater.run((p) {
+            if (p.phase == 'Trying again') updater.cancel();
+          }),
+          throwsA(isA<OtaFailure>().having((f) => f.message, 'message', contains('still busy with the new firmware'))));
+      expect(begins(link), 1);
+    });
+
+    test('OV9: Cancel while the second transfer connects again, with the badge out of reach', () async {
+      final (link, updater, _) = await start();
+      link.otaDropAtEnd = 'before';
+      await expectLater(
+          updater.run((p) {
+            if (p.attempt == 2 && p.phase == 'Preparing the badge') link.otaDropAt.add(15000);
+            if (p.attempt == 2 && p.phase == 'Trying again') {
+              expect(updater.canCancel, isTrue);
+              link.connectError = const BadgeLinkException('gone');
+              updater.cancel();
+            }
+          }),
+          throwsA(isA<OtaFailure>().having((f) => f.message, 'message', contains('cancelled'))));
+      expect(link.connectCount, 2); // no further tries
+    });
+
+    test('OV10: every connection of an update goes to the badge it began with', () async {
+      final (link, updater, _) = await start();
+      link.otaDropAt.addAll(<int>[12000, 5000]);
+      link.otaDropAtEnd = 'done';
+      await updater.run((_) {});
+      expect(link.connectIds.length, greaterThan(3));
+      expect(link.connectIds.toSet(), <String>{'badge-1'});
+    });
+
     for (final (drop, commits) in <(String, bool)>[('before', false), ('verifying', true)]) {
       test('Cancel after a drop at END waits for what the badge did: $drop', () async {
         final (link, updater, _) = await start();
@@ -228,7 +333,7 @@ void main() {
       }
     });
 
-    for (final (drop, sent) in <(String, int)>[('before', 2), ('after', 1), ('done', 1), ('verifying', 1)]) {
+    for (final (drop, sent) in <(String, int)>[('before', 2), ('after', 1), ('done', 1), ('verifying', 1), ('late', 1)]) {
       test('OV3: a drop at END, $drop', () async {
         final (link, updater, _) = await start();
         link.otaDropAtEnd = drop;

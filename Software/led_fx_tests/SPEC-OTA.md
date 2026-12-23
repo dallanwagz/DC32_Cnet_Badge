@@ -204,15 +204,22 @@ Rules:
 
 - G18 (amends V3, G4, G9) A link lost before the commit does not end the update. The client closes the link, waits 1 s and connects again, at most 5 times with 15 s each, reads
   SETTINGS (encrypts) and INFO, and then:
-  1. END was sent, in this transfer or an earlier one. While INFO says VERIFYING, ask again every 0.5 s, 30 s at most. OTA state DONE: the badge is about to restart; go on with G8.
+  1. END was sent, in this transfer or an earlier one. While INFO says that a transfer still runs, ask again every 0.5 s, 30 s at most: VERIFYING, or RECEIVING with END still in the badge's queue. OTA state DONE: the badge is about to restart; go on with G8.
   2. END was sent, INFO has the new build and image state 1: the badge already runs the new image; go on with CONFIRM.
-  3. Otherwise the update starts over with BEGIN at offset 0, at most 3 times (4 transfers). After that it ends with a message that says so and that the badge keeps its firmware.
+  3. INFO says ERROR: INFO has no error code, so the client reads the OTA status. If the error is not one of the three below, the update ends with it. It is this update's error: BEGIN is sent only after an
+     older one was cleared, and an ERROR found before the first BEGIN does not count.
+  4. Otherwise the update starts over with BEGIN at offset 0, at most 3 times (4 transfers). After that it ends with a message that says so and that the badge keeps its firmware.
   A lost link is: reported by the phone, a call that fails or takes longer than 8 s, or status IDLE during the transfer. With the link up these count the same, and the client closes the link
   itself: no progress for 10 s (H2 recovered after 7), and the errors that say chunks got lost or late: 5 (offset), 12 (timeout), 14 (overflow). Every other error ends the update as before.
   If the badge reports a running transfer before BEGIN, the client sends ABORT once, which ends an older transfer of the same link (H8) and is refused for another link's (G4). Then it waits up
   to 10 s for the badge to notice the end of the old link, and reports E_BUSY after that.
-  Cancel works at every moment; after END it first waits for INFO, because only that tells which firmware the badge keeps, and an image that was committed is confirmed. The app shows "Trying again" while it connects and then "The connection was interrupted, so the update started over. This is try 2 of 4."
+  Still running after 30 s: the update ends, says that the badge is still busy, and does not say which firmware it keeps.
+  Cancel works until END is sent. From then on the badge may commit before the client hears of it, so the app takes the Cancel button away, sends no ABORT and claims nothing: the update runs on to CONFIRM or
+  to the badge's own error. If the transfer starts over, Cancel is back; one that was asked for in between stops it there. (An abort that says "may restart into the new firmware" was rejected: the badge would
+  run an image nobody confirms and roll back 10 minutes later.) The app shows "Trying again" while it connects and then "The connection was interrupted, so the update started over. This is try 2 of 4."
   On the badge nothing changes: it discards the partial image with the link, and verify, commit, confirm and rollback are as before.
+- G20 An update stays with the badge it began with. Every later connection, after a lost link and after the restart, goes to the same device id (iOS and macOS: the identifier of CoreBluetooth; Android and others:
+  the address, which is public and fixed). Another badge is never taken instead, whatever its name; if the first one stays away, the update ends. The app connects by id and does not scan.
 - G19 Serial diagnostics, printed only by loop(). While RECEIVING without a chunk for 1 s, and every further second: one "[ota] quiet for ..." line, one extra status notification
   (the probe) and one question for the RSSI; the RSSI is also read every 5 s. At the end or the loss of a transfer one summary line. How to read a silence:
   - "encrypted 0" (-1: not known): the badge refuses the phone's requests and drops its chunks (H7).
@@ -228,10 +235,14 @@ Vectors:
   while the old one still owns a transfer is E_BUSY; after the drop the state is IDLE with 0 bytes, and the new BEGIN starts at 0.
 - OV2 (END sent, restarts so far, INFO build, image state, OTA state; the update installs build 16): (no,0,15,0,0) and (no,2,15,0,0) start over; (no,3,15,0,0) gives up;
   (yes,0,15,0,0) starts over; (yes,3,15,0,0) gives up; (yes,0,16,0,0) starts over (a reinstall: still the old image); (yes,3,16,1,0) confirms; (yes,3,15,0,3) waits for the
-  restart; (no,0,15,0,3) starts over.
+  restart; (no,0,15,0,3) starts over. With OTA state ERROR after END: error 7 fails with 0 or 3 restarts; error 5 starts over with 0 and gives up with 3.
 - OV3 The link drops at END: before the commit, 2 BEGINs; after it, seen while the badge verifies, before or after the restart, 1 BEGIN. All four end with CONFIRM.
 - OV4 Quiet since t: a line at t+1000 and t+2000, none at t+999, t+1001 and t+1999; a chunk starts the count again; a look at t+6100 after a gap gives one line, not six; the same
   across the wrap of millis().
 - OV5 Of the errors 1 to 14 only 5, 12 and 14 start over. Chunk 3 of the first transfer is lost: error 5, a new link, 2 BEGINs, the update succeeds.
 - OV6 From some chunk on none arrives, the link stays up and status reads work: "Trying again" 10 to 14 s after the start of the stall, 2 BEGINs, the update succeeds. The same at the last chunk.
 - OV7 RECEIVING with 10100 bytes from an older transfer of the same link: ABORT, then BEGIN, and it succeeds at once.
+- OV8 The badge ends the transfer with an error at END and the link drops before the client has read it: 3, 6, 7 and 8 end the update with that error after 1 BEGIN; 5, 12 and 14 give 2 BEGINs and success. An error 7
+  from before the update does not end it. If the link drops again while the error is read, the client connects again, 5 times at most.
+- OV9 Cancel right after END: BEGIN, END, CONFIRM and no ABORT, and the update succeeds; with a bad image it ends with error 7. A drop at END before the commit, then Cancel in the second transfer: ABORT; and Cancel after that one lost its link too, with the badge out of reach: it ends at once.
+- OV10 Two badges with the same name, the wrong one heard first after the start; a drop at 3000 bytes: only the first badge gets connections and writes. If it is gone, the update ends and the other one is untouched.

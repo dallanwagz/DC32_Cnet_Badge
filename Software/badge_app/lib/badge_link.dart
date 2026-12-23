@@ -638,6 +638,9 @@ class FakeBadgeLink implements BadgeLink {
   /// Number of times [connect] was called.
   int connectCount = 0;
 
+  /// The id of every [connect].
+  final List<String> connectIds = <String>[];
+
   /// Number of times [disconnect] was called.
   int disconnectCount = 0;
 
@@ -776,12 +779,13 @@ class FakeBadgeLink implements BadgeLink {
   @override
   Future<void> connect(String id, {bool withSound = false}) async {
     connectCount++;
+    connectIds.add(id);
     connectedWithSound.add(withSound);
     if (connectError case final error?) throw error;
     connectedId = id;
     _connectionController.add(true);
     _stalled = false;
-    if (otaStatus.state == otaStateReceiving) otaStatus = const OtaStatus(otaStateIdle, 0, 0); // it went with its link
+    if (otaStatus.state == otaStateReceiving && _verifyingReads == 0) otaStatus = const OtaStatus(otaStateIdle, 0, 0); // it went with its link
     if (!refusePairing) _wake(sleepTimer: false);
     if (_stillDone) {
       _stillDone = false;
@@ -1081,8 +1085,11 @@ class FakeBadgeLink implements BadgeLink {
   final List<int> otaDropAt = <int>[];
 
   /// Loses the link once at END: 'before' the commit, 'after' the restart into the new image, or in between ('done').
-  /// 'verifying': the badge still checks the image during the next three reads of INFO.
+  /// 'verifying': the badge still checks the image during the next three reads of INFO; 'late': it has not even begun; 'stuck': nor ever will.
   String? otaDropAtEnd;
+
+  /// At END, once: this error ends the transfer, and the link drops before the app can read it.
+  int? otaErrorAtEnd;
   bool _stillDone = false;
   int _verifyingReads = 0;
 
@@ -1170,14 +1177,22 @@ class FakeBadgeLink implements BadgeLink {
       return;
     }
     if (cmd == otaCommandEnd) {
+      if (otaErrorAtEnd case final error?) {
+        otaErrorAtEnd = null;
+        otaStatus = OtaStatus(otaStateError, error, _otaBuffer.length);
+        return dropLink();
+      }
       final drop = otaDropAtEnd;
       otaDropAtEnd = null;
       if (drop == 'before') return _loseTransfer();
       if (drop != null) {
         _restartPending = true;
         _stillDone = drop != 'after';
-        _verifyingReads = drop == 'verifying' ? 3 : 0;
-        otaStatus = OtaStatus(_verifyingReads > 0 ? otaStateVerifying : otaStateDone, 0, _otaBuffer.length);
+        _verifyingReads = switch (drop) { 'verifying' || 'late' => 3, 'stuck' => 1000, _ => 0 };
+        otaStatus = OtaStatus(
+            drop == 'late' || drop == 'stuck' ? otaStateReceiving : (_verifyingReads > 0 ? otaStateVerifying : otaStateDone),
+            0,
+            _otaBuffer.length);
         return dropLink();
       }
       if (otaStatus.state != otaStateReceiving || _otaBuffer.length != _otaSize) {

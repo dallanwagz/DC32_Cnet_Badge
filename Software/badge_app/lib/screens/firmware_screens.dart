@@ -275,7 +275,7 @@ class _OtaScreenState extends State<OtaScreen> {
                         ),
                         if (_running)
                           Visibility(
-                            visible: !_updater.committed,
+                            visible: _updater.canCancel,
                             maintainSize: true,
                             maintainAnimation: true,
                             maintainState: true,
