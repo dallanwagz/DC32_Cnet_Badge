@@ -11,6 +11,10 @@
 // Not in a public header, so takeOverClassicEvents() checks its content before anything writes to it (K4).
 extern "C" uint8_t bte_appl_cfg[pairing::SDK_CONFIG_LEN];
 
+// What the stack last told the controller about answering Classic calls and searches (btm_inq.c). Only read, for the log.
+extern "C" uint16_t BTM_ReadConnectability(uint16_t *window, uint16_t *interval);
+extern "C" uint16_t BTM_ReadDiscoverability(uint16_t *window, uint16_t *interval);
+
 namespace pairsvc {
 
 namespace {
@@ -21,6 +25,7 @@ const int MAX_BONDS = 16;
 const uint32_t OFFER_LIMIT_MS = 35000;   // K5; SMP itself gives up after 30 s
 const uint32_t LOOK_AGAIN_MS = 500;      // the stack stores some bonds just after it reports them
 const uint32_t SEND_RETRY_MS = 100;
+const uint32_t FORGET_LOOK_MS = 50;
 
 struct Link {
   bool used;
@@ -58,12 +63,14 @@ std::atomic<bool> pageRunning(false);       // written by loop()
 std::atomic<int> classicLinks(0);
 std::atomic<bool> bondsChanged(true);
 std::atomic<bool> wantConnectable(false);
+std::atomic<bool> forgetRuns(false);        // written by loop()
 
 esp_bt_gap_cb_t nextClassic = NULL;
 BLECharacteristic *chr = NULL;
 BLE2902 *cccd = NULL;
 Identity identities[MAX_LINKS] = {};
 pairing::Pager pager;
+pairing::Forgetter forgetter;               // loop() only
 
 #define ADDR "%02x:%02x:%02x:%02x:%02x:%02x"
 #define ADDR_ARGS(a) (a)[0], (a)[1], (a)[2], (a)[3], (a)[4], (a)[5]
@@ -144,6 +151,7 @@ class AudioLinkCallbacks : public BLECharacteristicCallbacks {
 void lookUpIdentities(const Link copy[MAX_LINKS]) {
   static esp_ble_bond_dev_t le[MAX_BONDS];
   static esp_bd_addr_t classic[MAX_BONDS];
+  memset(le, 0, sizeof(le));  // the stack only adds bits to key_mask
   int leCount = MAX_BONDS, classicCount = MAX_BONDS;
   if (esp_ble_get_bond_device_num() <= 0 || esp_ble_get_bond_device_list(&leCount, le) != ESP_OK) leCount = 0;
   if (esp_bt_gap_get_bond_device_num() <= 0 || esp_bt_gap_get_bond_device_list(&classicCount, classic) != ESP_OK) {
@@ -195,6 +203,7 @@ uint8_t begin(BLEService *service) {
 bool usable() { return sdkKnown; }
 
 bool grantPairing(bool windowOpen) {
+  windowOpen = windowOpen && !forgetRuns;  // K6
   pairing::OfferInputs in;
   // Bluedroid runs one pairing at a time. Should a request still come in the middle of an offered one, it gets no key,
   // and the first keeps its protection (K5).
@@ -249,6 +258,11 @@ void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
   if (event == ESP_GAP_BLE_SEC_REQ_EVT && offerIsNew) {  // grantPairing() has just answered it, without an address
     memcpy(offeredTo, param->ble_security.ble_req.bd_addr, 6);
     offerIsNew = false;
+  }
+  if (event == ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT) {
+    Serial.printf("[pair] LE bond removed, " ADDR ", status %d\n",
+      ADDR_ARGS(param->remove_bond_dev_cmpl.bd_addr), (int)param->remove_bond_dev_cmpl.status);
+    bondsChanged = true;
   }
   if (event != ESP_GAP_BLE_KEY_EVT) return;
   const esp_ble_key_t &key = param->ble_security.ble_key;
@@ -333,12 +347,74 @@ void badgeReconnects() {
 
 void windowOpened() { failedInWindow = false; }
 
-void forgetClassicBonds() {
+bool forgetting() { return forgetRuns; }
+bool classicClosed() { return forgetRuns || offered; }
+
+void startForget(uint32_t nowMs) {
+  forgetRuns = true;
+  forgetter.start(nowMs);
+  Serial.printf("[pair] forgetting %d LE and %d Classic bonds\n", esp_ble_get_bond_device_num(),
+    esp_bt_gap_get_bond_device_num());
+}
+
+namespace {
+
+void closeLeLinks() {
+  Link copy[MAX_LINKS];
+  portENTER_CRITICAL(&mux);
+  memcpy(copy, links, sizeof(copy));
+  const esp_gatt_if_t gattsIf = gatts;
+  portEXIT_CRITICAL(&mux);
+  for (int i = 0; i < MAX_LINKS; ++i) {
+    if (copy[i].used) esp_ble_gatts_close(gattsIf, copy[i].connId);
+  }
+}
+
+void removeLeBonds() {
+  static esp_ble_bond_dev_t list[MAX_BONDS];
+  int count = MAX_BONDS;
+  if (esp_ble_get_bond_device_num() <= 0 || esp_ble_get_bond_device_list(&count, list) != ESP_OK) return;
+  for (int i = 0; i < count; ++i) esp_ble_remove_bond_device(list[i].bd_addr);
+}
+
+void removeClassicBonds() {
   static esp_bd_addr_t list[MAX_BONDS];
   int count = MAX_BONDS;
-  if (esp_bt_gap_get_bond_device_num() <= 0 || esp_bt_gap_get_bond_device_list(&count, list) != ESP_OK) count = 0;
-  Serial.printf("[pair] forgetting %d Classic and %d LE bonds\n", count, esp_ble_get_bond_device_num());
+  if (esp_bt_gap_get_bond_device_num() <= 0 || esp_bt_gap_get_bond_device_list(&count, list) != ESP_OK) return;
   for (int i = 0; i < count; ++i) esp_bt_gap_remove_bond_device(list[i]);
+}
+
+}  // namespace
+
+pairing::ForgetStep forgetLoop(uint32_t nowMs) {
+  static uint32_t lookedAt = 0;
+  if (!forgetter.running() || (uint32_t)(nowMs - lookedAt) < FORGET_LOOK_MS) return pairing::FORGET_NOTHING;
+  lookedAt = nowMs;
+  pairing::ForgetInputs in = {};
+  portENTER_CRITICAL(&mux);
+  for (int i = 0; i < MAX_LINKS; ++i) in.leLinks += links[i].used;
+  in.audioIdle = audio == ESP_A2D_CONNECTION_STATE_DISCONNECTED;
+  portEXIT_CRITICAL(&mux);
+  in.classicLinks = classicLinks;
+  in.leBonds = esp_ble_get_bond_device_num();
+  in.classicBonds = esp_bt_gap_get_bond_device_num();
+  const pairing::ForgetStep step = forgetter.tick(nowMs, in);
+  switch (step) {
+    case pairing::FORGET_CLOSE: closeLeLinks(); break;
+    case pairing::FORGET_REMOVE_LE: removeLeBonds(); break;
+    case pairing::FORGET_REMOVE_CLASSIC: removeClassicBonds(); break;
+    case pairing::FORGET_DONE:
+      Serial.println("[pair] every phone is forgotten: 0 LE and 0 Classic bonds");
+      forgetRuns = false;
+      break;
+    case pairing::FORGET_GAVE_UP:
+      Serial.printf("[pair] FORGETTING FAILED: %d LE and %d Classic bonds, %d LE and %d Classic links are left\n",
+        in.leBonds, in.classicBonds, in.leLinks, in.classicLinks);
+      forgetRuns = false;
+      break;
+    default: break;
+  }
+  return step;
 }
 
 bool pageRequested(uint32_t nowMs, uint16_t connId, bool updating, uint8_t out[6]) {
@@ -364,7 +440,17 @@ bool pageRequested(uint32_t nowMs, uint16_t connId, bool updating, uint8_t out[6
   return true;
 }
 
+// Which phones could reach the badge's audio side now: what the stack really set, whoever asked for it (K14)
+void logClassicScan() {
+  static int before = -1;
+  const int now = ((BTM_ReadConnectability(NULL, NULL) & 0xFF) ? 1 : 0) | ((BTM_ReadDiscoverability(NULL, NULL) & 0xFF) ? 2 : 0);
+  if (now == before) return;
+  before = now;
+  Serial.printf("[pair] Classic page scan %s, discoverable %s\n", now & 1 ? "on" : "off", now & 2 ? "yes" : "no");
+}
+
 bool loop(uint32_t nowMs) {
+  logClassicScan();
   Link copy[MAX_LINKS];
   portENTER_CRITICAL(&mux);
   memcpy(copy, links, sizeof(copy));
@@ -443,6 +529,7 @@ bool loop(uint32_t nowMs) {
     }
   }
 
+  if (forgetRuns) return false;  // whoever ends the forget opens Classic again
   return wantConnectable.exchange(false) && state == ESP_A2D_CONNECTION_STATE_DISCONNECTED;
 }
 

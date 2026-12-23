@@ -1,5 +1,6 @@
 import Flutter
 import UIKit
+import reactive_ble_mobile
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -31,6 +32,11 @@ import UIKit
           return result(false)
         }
         self.soundBridge.connect(id: uuid) { result($0) }
+      case "bridgeSound":
+        // For the connections flutter_reactive_ble makes from now on; no id: none of them (SPEC-PAIR K18)
+        let id = (call.arguments as? [String: Any])?["id"] as? String
+        TransportBridging.peripheral = id.flatMap(UUID.init(uuidString:))
+        result(nil)
       case "endSound":
         self?.soundBridge.end()
         result(nil)

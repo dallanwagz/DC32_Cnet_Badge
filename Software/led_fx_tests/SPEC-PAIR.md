@@ -2,8 +2,8 @@
 
 2026-12-22. Pairing in the app makes a Bluetooth LE bond. Music needs a second one, Classic Bluetooth (BR/EDR, A2DP),
 which until now only the phone's Bluetooth settings could make. Cross-transport key derivation (CTKD) makes the Classic
-key out of the LE pairing, so one pairing can serve both. **None of this has run on this stack**: it is an experiment
-that must be harmless when it does nothing. Amends SPEC-BLE.md (I11, I18), SPEC-PLAYER.md (N1, N3, N4) and SPEC-APP.md
+key out of the LE pairing, so one pairing can serve both. **The first runs on hardware (2026-12-22) are at the end**: the key is derived, the
+iPhone has not yet connected the sound with it. It must be harmless when it does nothing. Amends SPEC-BLE.md (I11, I18), SPEC-PLAYER.md (N1, N3, N4) and SPEC-APP.md
 (AC1, AC4, AC5). Facts about the stack below were read in the ESP-IDF v4.4.5 source that Arduino core 2.0.12 is built from.
 
 ## Stack facts the rules rest on
@@ -42,8 +42,17 @@ that must be harmless when it does nothing. Amends SPEC-BLE.md (I11, I18), SPEC-
   grant; a known phone that comes back meanwhile does not end this, and a second request during it gets no audio key; the badge logs a Classic key that was stored in between. Changing the Classic scan mode does not touch LE advertising in this SDK.
 - K6 "Forget all phones" (0x02) also removes every Classic bond, ends the audio connection and clears the address the A2DP library
   reconnects to. Otherwise a derived key would outlive the bond it came from. Phones paired in Settings must pair again.
+  Order: stop advertising and Classic scans, end audio and every link, and wait until they are down (8 s at most, asked again every second)
+  and 0.3 s more; remove the LE bonds; then the Classic ones; then look. With a bond or link left it starts over, three rounds in all.
+  Until the end nobody may connect or pair. The reasons: Bluedroid deletes the bond of a connected phone only after its link is down, and it
+  keeps one record for the LE and the Classic bond of one phone.
 - K7 LE keys can also arrive without a grant: Bluedroid accepts key derivation in the other direction, from a Classic pairing with Secure
   Connections, and never asks the window. This was so before and is not changed here; the badge logs it.
+
+- K23 Nothing that can wait for another task runs inside a critical section: no printing, no queue. A `Serial.printf` there crashed the badge in
+  the middle of a forget and left the phone's LE bond in flash.
+- K24 The start of a forget is noted in flash and the note is removed when no bond is left. A badge that restarts in between goes on with it
+  before it advertises, at three starts at most. *Cost:* after a forget that failed, a phone paired since then is forgotten at the next start.
 
 ## Protocol
 
@@ -72,6 +81,7 @@ that must be harmless when it does nothing. Amends SPEC-BLE.md (I11, I18), SPEC-
   Everything else in the advertisement stays.
 - K14 Log lines, prefix `[pair]`, on the debug serial: feature on or off; request granted (with or without the audio key, and why not) or refused; each key type received;
   identity address and type; LE pairing done or failed with its reason; Classic key stored, derived or paired; Classic links and authentication;
+  Classic page scan and discoverable on or off, as the stack last set them; the result of each LE bond removal; the reset reason at start (`[boot]`);
   A2DP state with the address and who started it (`badge page`, `badge reconnect`, `phone`); page started, refused, failed; bonds removed. Addresses are printed, never keys.
 - K15 Callbacks only hand over (I14); decisions, bond lookups and pages run in loop(). The exception is the grant: it is answered in the callback, so
   it uses values loop() prepared, plus the count of Classic bonds, read there.
@@ -80,10 +90,15 @@ that must be harmless when it does nothing. Amends SPEC-BLE.md (I11, I18), SPEC-
 
 - K16 (AC1, AC5) With bit 8 the sound step and the Live prompt first try by themselves, once, right after a pairing the person made in the app. The wait is
   shown ("Connecting sound…") for at most 12 s; STATUS audio ends it with success (AC3). Then the instructions of AC1/AC4 appear, unchanged.
-  With key 0 or 1 on an iPhone there is no wait: nothing could come of it.
+  With key 0 or 1 on an iPhone there is no wait: nothing could come of it. Should AUDIO_LINK then say key 2 while there is no audio, the one try
+  by itself is made at that moment, unless the person skipped the step or tried something else.
 - K17 It does not try by itself on later connections: that would pull the sound from headphones in use. The Live prompt then has a
   "Connect sound" button, which tries the same way; after a failed try the instructions show, with "Try again".
-- K18 iPhone: the app asks iOS through its own `CBCentralManager`, with `CBConnectPeripheralOptionEnableTransportBridgingKey`, for the badge that is already
+- K18 iPhone: the connection that pairs is already made with `CBConnectPeripheralOptionEnableTransportBridgingKey`: every connection from the
+  Connect screen to a badge that is new to the app, or that the person chose. flutter_reactive_ble cannot pass connect options, so its iOS half is vendored with
+  that one change (`badge_app/third_party`). Connections to the remembered badge do not carry it (K17). *Cost:* an iPhone that still has a Classic key
+  for a badge the app does not remember may connect its sound as soon as the Connect screen looks at it.
+  As a second chance, and for "Connect sound", the app asks iOS through its own `CBCentralManager`, with `CBConnectPeripheralOptionEnableTransportBridgingKey`, for the badge that is already
   connected. That connection is given back when audio is there, when the app lets the badge go (SR12), before a firmware update, on forget, and when the prompt goes.
 - K19 Android: with key 2 the phone is given 6 s to connect by itself. After that, or at once without a key, only a tap goes on, because system
   questions follow (SR8): on API 37+ associate through the Companion Device Manager (needed for `connect()`), `createBond(TRANSPORT_BREDR)` if there is no
@@ -104,6 +119,10 @@ that must be harmless when it does nothing. Amends SPEC-BLE.md (I11, I18), SPEC-
 - KV7 PLAYER of this firmware, timer off = `01 FF 03 00 00 00 00 00 00 00`.
 - KV8 command `27` is accepted, `27 00` is not.
 - KV9 page at t: a second at t+29999 is refused (3), at t+30000 allowed; no connection by t+15000 = failed (5). Both also across the wrap of the clock.
+- KV10 forget with 2 LE and 4 Classic bonds and links that close after 0.4 s: close, LE, Classic, once each and in that order, done within 1.5 s.
+- KV11 a link that needs 6 s is waited for and asked again; one that never closes: gave up within 40 s, the bonds removed all the same.
+- KV12 a bond that stays, or a count that cannot be read: three rounds, then "failed", never "done"; the other kind is still removed.
+- KV13 a link that appears between the removal and the look starts another round.
 
 ## Review (2026-12-22, Gemma 4 31B through `harness`; GPT-6 was out of credit and Gemini out of quota)
 
@@ -114,3 +133,12 @@ that must be harmless when it does nothing. Amends SPEC-BLE.md (I11, I18), SPEC-
 - KA4 Not taken: a countdown for byte 5. The app only needs to know that a page was refused.
 - KA5 The finished code went through the same reviewer. Nothing in it held against the sources; the author's own reading found that an offer was
   not tied to its phone (K5, the known phone that comes back).
+
+## Hardware runs (2026-12-22, firmware 9-42757f5, iPhone 17 Pro Max, iOS 27)
+
+- KH1 Forget: the four Classic bonds and one of two LE bonds went; the badge crashed as the iPhone's link went down (`LoadProhibited`, the serial print
+  inside the lock of `onDisconnect`, older than this feature), so the iPhone's LE bond stayed. Hence K23, K24 and the order in K6.
+- KH2 Pairing: the audio key was derived and stored for the iPhone's public identity address. No Classic link followed, so the iPhone never called.
+  The option was then only on a second connection, made after pairing. Hence K18 and the later try in K16. Whether that is enough is not known yet.
+- KH3 The fix was reviewed by GPT-6 through `harness`. Taken: Classic could be opened by one task in the instant another closed it (K5); the
+  badge now looks again after opening.

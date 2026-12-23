@@ -130,6 +130,61 @@ void main() {
       }
     });
 
+    testWidgets('iPhone: the key comes a moment later: it tries then, once', (tester) async {
+      for (final first in <AudioLinkState>[_noKey, const AudioLinkState()]) {
+        final link = _badge(first);
+        final phone = _iPhone();
+        await _pairNew(tester, link, phone);
+        expect(_path, findsOneWidget);
+        link.pushAudioLink(_withKey);
+        await settle(tester);
+        expect(_waiting, findsOneWidget);
+        expect(phone.calls, <String>['connect sound A with key']);
+        await settle(tester, 13000);
+        expect(_path, findsOneWidget);
+        link
+          ..pushAudioLink(first)
+          ..pushAudioLink(_withKey);
+        await settle(tester);
+        expect(_waiting, findsNothing);
+        expect(phone.calls, <String>['connect sound A with key', 'end sound']);
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
+
+    testWidgets('iPhone: a key that comes with the sound, or after skipping, starts nothing', (tester) async {
+      final link = _badge(_noKey);
+      final phone = _iPhone();
+      await _pairNew(tester, link, phone);
+      link.pushAudioLink(const AudioLinkState(key: AudioKey.stored, audio: AudioConnection.connecting));
+      await settle(tester);
+      expect(_waiting, findsNothing);
+      expect(phone.calls, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+
+      final other = _badge(_noKey);
+      await _pairNew(tester, other, phone);
+      await tapKey(tester, 'skip-sound-button');
+      other.pushAudioLink(_withKey);
+      await settle(tester);
+      expect(phone.calls, isEmpty);
+    });
+
+    testWidgets('the connection that pairs asks for the sound, later ones do not (K17, K18)', (tester) async {
+      final link = _badge();
+      final store = MemoryStore();
+      await _pairNew(tester, link, _iPhone(), store: store);
+      expect(link.connectCount, 1); // the look at the badge is the connection that pairs
+      expect(link.connectedWithSound, <bool>[true]);
+      await tester.pumpWidget(const SizedBox());
+      final again = _badge();
+      await pumpApp(tester, again, store: store, phone: _iPhone());
+      await settle(tester, 1000);
+      expect(find.byType(HomeShell), findsOneWidget);
+      expect(again.connectedWithSound, isNotEmpty);
+      expect(again.connectedWithSound, everyElement(isFalse));
+    });
+
     testWidgets('iPhone: iOS says no: the steps at once', (tester) async {
       await _pairNew(tester, _badge(), _iPhone()..soundStarts = false);
       expect(_path, findsOneWidget);

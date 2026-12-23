@@ -85,6 +85,46 @@ private:
   PageResult result_;
 };
 
+// K6, "Forget all phones": in which order, and how long to wait. Links go first, because the stack deletes the bond of a
+// connected phone only when its link is down, and keeps one record for both kinds of bond of one phone.
+const uint32_t FORGET_CLOSE_LIMIT_MS = 8000;    // a phone that went away takes up to its supervision timeout
+const uint32_t FORGET_CLOSE_AGAIN_MS = 1000;
+const uint32_t FORGET_SETTLE_MS = 300;          // the stack cleans up just after it reports the last link gone
+const uint32_t FORGET_REMOVE_LIMIT_MS = 2000;
+const int FORGET_ROUNDS = 3;
+enum ForgetStep {
+  FORGET_NOTHING = 0,     // wait, or not running
+  FORGET_CLOSE,           // end every link and answer nobody
+  FORGET_REMOVE_LE,
+  FORGET_REMOVE_CLASSIC,
+  FORGET_DONE,            // no link and no bond is left
+  FORGET_GAVE_UP
+};
+struct ForgetInputs {
+  int leLinks;
+  int classicLinks;
+  bool audioIdle;
+  int leBonds;            // negative: could not be read
+  int classicBonds;
+};
+class Forgetter {
+public:
+  Forgetter();
+  void start(uint32_t nowMs);
+  bool running() const { return phase_ != IDLE; }
+  ForgetStep tick(uint32_t nowMs, const ForgetInputs &in);  // each step is returned once per time it is to be done
+private:
+  enum Phase { IDLE, CLOSING, REMOVING_LE, REMOVING_CLASSIC };
+  void enter(Phase phase, uint32_t nowMs);
+  Phase phase_;
+  uint32_t since_;        // when this phase began
+  uint32_t closeAt_;      // the last FORGET_CLOSE
+  bool asked_;            // this phase's step was returned
+  bool quiet_;
+  uint32_t quietAt_;      // no link since then
+  int round_;
+};
+
 // K14: who started an audio connection. The stack does not say, so it is worked out from what the badge did.
 const uint32_t RECONNECT_CREDIT_MS = 12000;  // the A2DP library gives a reconnect 10 s
 const char *startedBy(bool paging, bool reconnected, uint32_t sinceReconnectMs);

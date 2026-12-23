@@ -1,9 +1,10 @@
 import CoreBluetooth
 
 /// Asks iOS to connect the badge's sound as well (SPEC-PAIR K18). A badge that was paired over Bluetooth LE with an audio
-/// key can be bridged to its Classic side, but only for a connection made with this option, which flutter_reactive_ble
-/// has no way to pass. So the app makes a second connection to the same badge, beside the library's own. Both share one
-/// radio link; ending this one leaves the library's alone.
+/// key can be bridged to its Classic side, for a connection made with this option. The connection that pairs has it already
+/// (TransportBridging); this is the second chance, and "Connect sound" for a badge the library is connected to without it.
+/// It is a second connection to the same badge, beside the library's own. Both share one radio link; ending this one leaves
+/// the library's alone.
 final class SoundBridge: NSObject, CBCentralManagerDelegate {
   private var central: CBCentralManager?
   private var badge: CBPeripheral?

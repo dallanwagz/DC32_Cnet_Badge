@@ -123,4 +123,64 @@ bool endsOffer(const uint8_t event[6], const uint8_t offeredTo[6], bool eventIsA
   return !eventIsAnotherLink || memcmp(event, offeredTo, 6) == 0;
 }
 
+Forgetter::Forgetter() : phase_(IDLE), since_(0), closeAt_(0), asked_(false), quiet_(false), quietAt_(0), round_(0) {}
+
+void Forgetter::enter(Phase phase, uint32_t nowMs) {
+  phase_ = phase;
+  since_ = nowMs;
+  asked_ = quiet_ = false;
+}
+
+void Forgetter::start(uint32_t nowMs) {
+  round_ = 1;
+  enter(CLOSING, nowMs);
+}
+
+ForgetStep Forgetter::tick(uint32_t nowMs, const ForgetInputs &in) {
+  const bool closed = in.leLinks == 0 && in.classicLinks == 0 && in.audioIdle;
+  if (phase_ == CLOSING) {
+    if (!asked_ || (!closed && (uint32_t)(nowMs - closeAt_) >= FORGET_CLOSE_AGAIN_MS)) {
+      asked_ = true;
+      closeAt_ = nowMs;
+      quiet_ = false;
+      return FORGET_CLOSE;
+    }
+    if (closed && !quiet_) quietAt_ = nowMs;
+    quiet_ = closed;
+    const bool settled = quiet_ && (uint32_t)(nowMs - quietAt_) >= FORGET_SETTLE_MS;
+    if (!settled && (uint32_t)(nowMs - since_) < FORGET_CLOSE_LIMIT_MS) return FORGET_NOTHING;
+    enter(REMOVING_LE, nowMs);
+  }
+  if (phase_ == REMOVING_LE) {
+    if (in.leBonds != 0) {
+      if (!asked_) {
+        asked_ = true;
+        return FORGET_REMOVE_LE;
+      }
+      if ((uint32_t)(nowMs - since_) < FORGET_REMOVE_LIMIT_MS) return FORGET_NOTHING;
+    }
+    enter(REMOVING_CLASSIC, nowMs);
+  }
+  if (phase_ == REMOVING_CLASSIC) {
+    if (in.classicBonds != 0) {
+      if (!asked_) {
+        asked_ = true;
+        return FORGET_REMOVE_CLASSIC;
+      }
+      if ((uint32_t)(nowMs - since_) < FORGET_REMOVE_LIMIT_MS) return FORGET_NOTHING;
+    }
+    if (closed && in.leBonds == 0 && in.classicBonds == 0) {
+      phase_ = IDLE;
+      return FORGET_DONE;
+    }
+    if (round_ >= FORGET_ROUNDS) {
+      phase_ = IDLE;
+      return FORGET_GAVE_UP;
+    }
+    ++round_;
+    enter(CLOSING, nowMs);
+  }
+  return FORGET_NOTHING;
+}
+
 }  // namespace pairing

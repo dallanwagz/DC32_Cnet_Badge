@@ -425,8 +425,8 @@ class BadgeController extends ChangeNotifier {
   }
 
   /// Connects and reads STATUS, which needs no pairing. Returns false when another generation took over.
-  Future<bool> _open(String id, int generation) async {
-    await _guard(link.connect(id), connectLimit);
+  Future<bool> _open(String id, int generation, {bool withSound = false}) async {
+    await _guard(link.connect(id, withSound: withSound), connectLimit);
     final status = await _guard(link.readStatus());
     if (generation != _generation) return false;
     _status = status;
@@ -589,6 +589,7 @@ class BadgeController extends ChangeNotifier {
   /// The person picked a badge or tapped Pair since the screen opened (N10).
   bool _personActed = false;
   bool _probed = false;
+  bool _probedWithSound = false;
   int _pairingSeconds = 0;
 
   /// Badges nearby, strongest first.
@@ -697,6 +698,10 @@ class BadgeController extends ChangeNotifier {
     unawaited(_probe());
   }
 
+  /// Pairing this badge brings its sound along, so its connection asks for that from the start (SPEC-PAIR K18). Not for
+  /// the remembered badge coming back by itself: that would pull the sound from headphones in use (K17).
+  bool _isNew(FoundBadge badge) => _personActed || badge.id != _badge?.id;
+
   /// Connects to the selected badge to show whether it is ready to pair.
   Future<void> _probe() async {
     final badge = _selected;
@@ -706,8 +711,10 @@ class BadgeController extends ChangeNotifier {
     _probed = false;
     final generation = _newGeneration();
     try {
-      if (!await _open(badge.id, generation)) return;
+      final withSound = _isNew(badge);
+      if (!await _open(badge.id, generation, withSound: withSound)) return;
       _probed = true;
+      _probedWithSound = withSound;
       _pairingSeconds = _status!.pairingSecondsLeft;
       _changed();
     } catch (_) {
@@ -734,15 +741,16 @@ class BadgeController extends ChangeNotifier {
     _autoPaired = true;
     _stage = ConnectStage.pairing;
     _changed();
-    final reuse = _probed && link.deviceId == badge.id;
+    final withSound = _isNew(badge);
+    final reuse = _probed && link.deviceId == badge.id && _probedWithSound == withSound;
     final generation = reuse ? _generation : _newGeneration();
     _probed = false;
     try {
-      if (!reuse && !await _open(badge.id, generation)) throw const LinkLostException();
+      if (!reuse && !await _open(badge.id, generation, withSound: withSound)) throw const LinkLostException();
       final settings = await _guard(link.readSettings(), pairLimit);
       if (generation != _generation) throw const LinkLostException();
       unawaited(HapticFeedback.successNotification());
-      _ready(RememberedBadge(badge.id, badge.name), settings, pairedNow: _personActed || badge.id != _badge?.id);
+      _ready(RememberedBadge(badge.id, badge.name), settings, pairedNow: withSound);
       _stage = ConnectStage.ready;
     } catch (error) {
       if (_disposed || _phase != AppPhase.connect) return;

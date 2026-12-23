@@ -11,6 +11,7 @@ ESP32-A2DP 1.7.x (see Software/Notes.txt and Docs/programming.md).
 */
 
 #include <esp_bt.h>
+#include <esp_system.h>
 #include <esp_gap_ble_api.h>
 #include <math.h>
 #include <string.h>
@@ -76,6 +77,7 @@ const uint32_t LED_HOLD_MS         = 800;  // hold Fwd/Rwd this long to change m
 const uint32_t PAIR_HOLD_MS        = 3000; // hold Play this long to open the pairing window
 const uint32_t STATUS_REFRESH_MS   = 200;  // STATUS and PADS refresh period
 const uint32_t SETTINGS_SAVE_MS    = 2000; // save settings this long after the last change
+const uint8_t FORGET_BOOTS          = 3;     // starts that may finish an interrupted "forget all phones"
 const uint32_t LINK_ENCRYPT_MS     = 30000; // a link must be encrypted this long after connecting
 
 // A2DP volume is 0..127 (AVRCP absolute volume)
@@ -110,6 +112,13 @@ public:
 	bool reconnect() override {
 		pairsvc::badgeReconnects();
 		return BluetoothA2DPSink::reconnect();
+	}
+protected:
+	// The library opens Classic again whenever audio ends, also in the middle of a pairing or a forget (SPEC-PAIR K5, K6)
+	void set_scan_mode_connectable(bool connectable) override {
+		BluetoothA2DPSink::set_scan_mode_connectable(connectable && !pairsvc::classicClosed());
+		// Closed by another task just now: its request may have gone out before this one
+		if (connectable && pairsvc::classicClosed()) BluetoothA2DPSink::set_scan_mode_connectable(false);
 	}
 };
 BadgeSink a2dp_sink;
@@ -306,10 +315,10 @@ void audioStateChanged(esp_a2d_audio_state_t, void *) {
 
 class BadgeServerCallbacks : public BLEServerCallbacks {
 	void onConnect(BLEServer *, esp_ble_gatts_cb_param_t *param) {
+		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda);
 		portENTER_CRITICAL(&bleMux);
 		bleConnectPending = true;
 		bleConnectConnId = param->connect.conn_id;
-		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda);
 		memcpy(bleConnectAddr, param->connect.remote_bda, ESP_BD_ADDR_LEN);
 		portEXIT_CRITICAL(&bleMux);
 	}
@@ -318,9 +327,10 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 		portENTER_CRITICAL(&bleMux);
 		bleDisconnectPending = true;
 		bleDisconnectConnId = param->disconnect.conn_id;
+		portEXIT_CRITICAL(&bleMux);
+		// Never inside the lock: both can wait for another task, and that crashed the badge (SPEC-PAIR K23)
 		otasvc::linkDown(param->disconnect.conn_id);
 		Serial.printf("[ble] link %u down, reason 0x%02x\n", param->disconnect.conn_id, (unsigned)param->disconnect.reason);
-		portEXIT_CRITICAL(&bleMux);
 	}
 };
 
@@ -648,6 +658,7 @@ void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
 // supported", and a phone that believes it has no reason to look for the audio side (SPEC-PAIR K13). Everything else is
 // what the library sends.
 void advertiseBle() {
+	if (pairsvc::forgetting()) return;  // forgetLoop() starts it again (SPEC-PAIR K6)
 	BLEUUID uuid(BLE_SERVICE_UUID);
 	esp_ble_adv_data_t data = {};
 	data.include_txpower = false;
@@ -776,24 +787,6 @@ int freeBleLink() {
 	return -1;
 }
 
-void forgetBleBonds() {
-	int count = esp_ble_get_bond_device_num();
-	if (count <= 0) return;
-	if (count > 16) count = 16;
-	esp_ble_bond_dev_t list[16];
-	int num = count;
-	if (esp_ble_get_bond_device_list(&num, list) != ESP_OK) return;
-	for (int i = 0; i < num; i++) esp_ble_remove_bond_device(list[i].bd_addr);
-}
-
-// Ends the audio connection and forgets every Classic phone, also the one the library would call (SPEC-PAIR K6)
-void forgetAudio() {
-	a2dp_sink.disconnect();  // the last phone; also ends reconnecting
-	if (a2dp_sink.is_connected()) esp_a2d_sink_disconnect(*a2dp_sink.get_current_peer_address());
-	a2dp_sink.clean_last_connection();
-	pairsvc::forgetClassicBonds();
-}
-
 void dropBleLink(int index) {
 	uint16_t connId = bleLinks[index].connId;
 	bleLinks[index].used = false;
@@ -816,11 +809,9 @@ void runCommand(const player::Command &command, uint32_t now) {
 		}
 		case player::OP_FORGET_BONDS:
 			if (otasvc::active()) break;  // refused during an update (G6)
-			forgetAudio();
-			forgetBleBonds();
-			for (int i = 0; i < MAX_BLE_LINKS; i++) {
-				if (bleLinks[i].used) dropBleLink(i);
-			}
+			if (pairsvc::forgetting()) break;
+			prefs.putUChar("forget", FORGET_BOOTS);  // first, so that a power cut does not leave a phone behind (K24)
+			pairsvc::startForget(now);
 			break;
 		case player::OP_PLAY_PAUSE: onButtonRelease(BTN_PLAY); break;
 		case player::OP_NEXT:
@@ -851,6 +842,39 @@ void playerLoop(uint32_t now) {
 
 	if (playersvc::sleepTimer().tick(now, isPlaying()) && a2dp_sink.is_connected()) a2dp_sink.pause();  // N14
 	playersvc::loop(now, a2dp_sink.is_connected(), renderer.dimmedOff());
+}
+
+// "Forget all phones" (SPEC-PAIR K6): no link, then no bond, and only then may anybody connect again
+void forgetLoop(uint32_t now) {
+	switch (pairsvc::forgetLoop(now)) {
+		case pairing::FORGET_CLOSE:
+			esp_ble_gap_stop_advertising();
+			a2dp_sink.set_connectable(false);
+			a2dp_sink.disconnect();  // the last phone; also ends reconnecting
+			if (a2dp_sink.is_connected()) esp_a2d_sink_disconnect(*a2dp_sink.get_current_peer_address());
+			a2dp_sink.clean_last_connection();
+			for (int i = 0; i < MAX_BLE_LINKS; i++) bleLinks[i].used = false;
+			break;
+		case pairing::FORGET_DONE:
+			prefs.remove("forget");
+			a2dp_sink.set_connectable(true);
+			advertiseBle();
+			break;
+		case pairing::FORGET_GAVE_UP:  // the note stays, so the next start tries again
+			a2dp_sink.set_connectable(true);
+			advertiseBle();
+			break;
+		default: break;
+	}
+}
+
+// A forget that a restart cut short goes on, but not for ever (SPEC-PAIR K24)
+void resumeForget() {
+	const uint8_t left = prefs.isKey("forget") ? prefs.getUChar("forget") : 0;
+	if (left == 0) return;
+	if (left == 1) prefs.remove("forget");
+	else prefs.putUChar("forget", left - 1);
+	pairsvc::startForget(millis());
 }
 
 void bleLoop(uint32_t now) {
@@ -1186,6 +1210,8 @@ void debug(uint32_t now) {
 
 void setup() {
 	Serial.begin(921600);
+	// 1 power on, 3 restart by the firmware, 4 crash, 5..7 watchdogs, 9 brownout (esp_reset_reason_t)
+	Serial.printf("\n[boot] %s, reset reason %d\n", FW_VERSION, (int)esp_reset_reason());
 	randomSeed(esp_random());
 
 	pixels.begin();
@@ -1226,6 +1252,8 @@ void setup() {
 	a2dp_sink.start(BT_DEVICE_NAME);
 	pairsvc::takeOverClassicEvents(ccall_app_gap_callback);
 
+	resumeForget();
+
 	// The BLE control channel comes up after the A2DP sink (I10)
 	startBle();
 }
@@ -1248,6 +1276,7 @@ void loop() {
 
 	bleLoop(now);
 	playerLoop(now);
+	forgetLoop(now);
 	if (pairsvc::loop(now)) a2dp_sink.set_connectable(true);  // SPEC-PAIR K5, K12
 	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
 	otasvc::healthLoop(now);

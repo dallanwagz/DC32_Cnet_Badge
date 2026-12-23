@@ -185,7 +185,96 @@ static void page() {
   CHECK(!strcmp(startedBy(false, true, 12000), "phone") && !strcmp(startedBy(false, false, 0), "phone"), "phone");
 }
 
+// A badge whose bonds go away when they are told to, unless `stuck`; the links close `closeMs` after they are told to
+struct Badge {
+  ForgetInputs in;
+  uint32_t closeMs;
+  bool stuckLe, stuckClassic;
+  int closes, le, classic;
+  bool closedBeforeLe, leBeforeClassic;
+  uint32_t endedAfter;
+};
+static ForgetStep runForget(Badge &b, uint32_t t0, uint32_t limit = 60000) {
+  Forgetter f;
+  f.start(t0);
+  bool closing = false;
+  uint32_t closeAt = 0, quietSince = 0;
+  for (uint32_t t = 0; t <= limit; t += 50) {
+    if (closing && t - closeAt >= b.closeMs && (b.in.leLinks || b.in.classicLinks || !b.in.audioIdle)) {
+      b.in.leLinks = b.in.classicLinks = 0;
+      b.in.audioIdle = true;
+      quietSince = t;
+    }
+    const ForgetStep s = f.tick(t0 + t, b.in);
+    if (s == FORGET_CLOSE) {
+      ++b.closes;
+      if (!closing) closeAt = t;
+      closing = true;
+    } else if (s == FORGET_REMOVE_LE) {
+      ++b.le;
+      b.closedBeforeLe = b.in.leLinks == 0 && b.in.classicLinks == 0 && b.in.audioIdle && t - quietSince >= FORGET_SETTLE_MS;
+      if (!b.stuckLe) b.in.leBonds = 0;
+    } else if (s == FORGET_REMOVE_CLASSIC) {
+      ++b.classic;
+      b.leBeforeClassic = b.in.leBonds == 0;
+      if (!b.stuckClassic) b.in.classicBonds = 0;
+    } else if (s != FORGET_NOTHING) {
+      b.endedAfter = t;
+      CHECK(!f.running(), "over");
+      CHECK(f.tick(t0 + t + 50, b.in) == FORGET_NOTHING, "nothing after the end");
+      return s;
+    }
+  }
+  return FORGET_NOTHING;
+}
+
+static void forget() {
+  gTest = "KV10 forget";
+  const uint32_t starts[] = { 0, 1000, 0xFFFFFFFFu - 200u };  // also across the wrap
+  for (uint32_t t0 : starts) {
+    Badge b = { { 1, 1, false, 2, 4 }, 400, false, false, 0, 0, 0, false, false, 0 };
+    CHECK(runForget(b, t0) == FORGET_DONE, "done");
+    CHECK(b.closes == 1 && b.le == 1 && b.classic == 1, "each step once");
+    CHECK(b.closedBeforeLe && b.leBeforeClassic, "links, then LE, then Classic");
+    CHECK(b.endedAfter < 1500, "quick");
+  }
+  gTest = "KV10 nothing to forget";
+  Badge none = { { 0, 0, true, 0, 0 }, 0, false, false, 0, 0, 0, false, false, 0 };
+  CHECK(runForget(none, 5) == FORGET_DONE && none.closes == 1 && none.le == 0 && none.classic == 0, "only closes");
+
+  gTest = "KV11 slow link";
+  Badge slow = { { 1, 0, true, 1, 0 }, 6000, false, false, 0, 0, 0, false, false, 0 };
+  CHECK(runForget(slow, 0) == FORGET_DONE && slow.closes >= 6 && slow.closedBeforeLe, "waits and asks again");
+
+  gTest = "KV11 link that never ends";
+  Badge never = { { 1, 0, true, 1, 1 }, 1000000, false, false, 0, 0, 0, false, false, 0 };
+  CHECK(runForget(never, 0) == FORGET_GAVE_UP, "gives up");
+  CHECK(never.in.leBonds == 0 && never.in.classicBonds == 0, "but the bonds are gone");
+  CHECK(never.endedAfter <= 40000, "in time for the update's health check");
+
+  gTest = "KV12 bonds that stay";
+  for (int which = 0; which < 2; ++which) {
+    Badge b = { { 0, 0, true, 1, 1 }, 0, which == 0, which == 1, 0, 0, 0, false, false, 0 };
+    CHECK(runForget(b, 0) == FORGET_GAVE_UP, "never says done");
+    CHECK((which == 0 ? b.le : b.classic) == FORGET_ROUNDS, "three tries");
+    CHECK((which == 0 ? b.in.classicBonds : b.in.leBonds) == 0, "the other kind is still removed");
+  }
+  Badge unread = { { 0, 0, true, -1, 0 }, 0, true, false, 0, 0, 0, false, false, 0 };
+  CHECK(runForget(unread, 0) == FORGET_GAVE_UP, "a count that cannot be read is not zero");
+
+  gTest = "KV13 a phone comes back in between";
+  Forgetter f;
+  ForgetInputs in = { 0, 0, true, 1, 0 };
+  f.start(0);
+  CHECK(f.tick(0, in) == FORGET_CLOSE && f.tick(50, in) == FORGET_NOTHING && f.tick(400, in) == FORGET_REMOVE_LE, "up to the removal");
+  in.leLinks = 1;
+  in.leBonds = 0;
+  CHECK(f.tick(450, in) == FORGET_NOTHING && f.running(), "a new round, not done");
+  CHECK(f.tick(500, in) == FORGET_CLOSE, "and it is closed");
+}
+
 int main() {
+  forget();
   offer();
   offerEnds();
   value();

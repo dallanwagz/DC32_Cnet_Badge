@@ -20,6 +20,10 @@ void takeOverClassicEvents(esp_bt_gap_cb_t next);
 uint8_t begin(BLEService *service);                // before service->start(); returns the keys to ask the public API for
 bool usable();                                     // K4
 
+// Any task
+bool forgetting();                                 // K6: nobody may connect or pair
+bool classicClosed();                              // K5, K6: Classic must not answer now
+
 // From the Bluetooth tasks
 bool grantPairing(bool windowOpen);                               // onSecurityRequest(): the answer, and K2's offer
 void pairingEnded(const esp_ble_auth_cmpl_t &info);               // onAuthenticationComplete()
@@ -30,7 +34,10 @@ void badgeReconnects();                                           // the A2DP li
 
 // From loop() only
 void windowOpened();                                              // K3
-void forgetClassicBonds();                                        // K6
+void startForget(uint32_t nowMs);                                 // K6: every phone, both kinds of bond
+// Runs a started forget. The caller does FORGET_CLOSE (audio and advertising; the LE links are closed here), DONE and
+// GAVE_UP; the bonds are removed here.
+pairing::ForgetStep forgetLoop(uint32_t nowMs);
 // COMMAND 27 from connection `connId` (K10). True: call `out` now.
 bool pageRequested(uint32_t nowMs, uint16_t connId, bool updating, uint8_t out[6]);
 // True: make the badge connectable on Classic again (K5, K12)

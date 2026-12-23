@@ -55,6 +55,9 @@ class SoundConnect {
   bool _canTry = false;
   bool _tried = false;
 
+  /// Just paired, but the badge had no key yet when it was asked: the try by itself comes when it has one (K16).
+  bool _tryWithKey = false;
+
   /// "Try again" has something to try.
   bool get canRetry => _phase == SoundPhase.instructions && _canTry;
 
@@ -111,6 +114,7 @@ class SoundConnect {
       unawaited(_try(byTap: false));
     } else {
       _stop(_canTry && !_tried ? SoundPhase.offer : SoundPhase.instructions);
+      _tryWithKey = pairedNow && _state != null;
     }
   }
 
@@ -118,6 +122,14 @@ class SoundConnect {
     _state = now;
     if (!port.isAndroid) _canTry = now.key == AudioKey.stored;
     if (_calling && now.page == AudioPage.failed) return _callFailed(now);
+    if (_tryWithKey && now.key == AudioKey.stored) {
+      _tryWithKey = false;
+      if (_phase != SoundPhase.trying && now.audio == AudioConnection.none) {
+        _canTry = true;
+        unawaited(_try(byTap: false));
+        return;
+      }
+    }
     onChanged();
   }
 
@@ -146,6 +158,7 @@ class SoundConnect {
   }
 
   int _start(Duration? limit) {
+    _tryWithKey = false;
     _end();
     _phase = SoundPhase.trying;
     _wait(limit);
@@ -197,11 +210,12 @@ class SoundConnect {
   /// Audio is there, or the person skipped the step.
   void finished() {
     final next = _canTry ? SoundPhase.offer : SoundPhase.instructions; // for when the audio goes again
-    _tried = false;
+    _tried = _tryWithKey = false;
     if (_phase != next) _stop(next);
   }
 
   void _stop(SoundPhase next) {
+    _tryWithKey = false;
     _end();
     _phase = next;
     onChanged();
@@ -221,6 +235,7 @@ class SoundConnect {
   /// The link is gone (K22).
   void detach() {
     _generation++;
+    _tryWithKey = false;
     unawaited(_sub?.cancel());
     _sub = null;
     if (_phase == SoundPhase.trying) {

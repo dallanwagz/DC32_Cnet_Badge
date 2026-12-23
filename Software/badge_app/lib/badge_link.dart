@@ -7,8 +7,9 @@
 library;
 
 import 'dart:async';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 
 import 'protocol.dart';
@@ -103,8 +104,9 @@ abstract class BadgeLink {
   /// Each event is the list of badges found so far, in discovery order.
   Stream<List<FoundBadge>> scan();
 
-  /// Connects to the badge with the given device [id].
-  Future<void> connect(String id);
+  /// Connects to the badge with the given device [id]. [withSound]: an iPhone is asked to connect the badge's sound as
+  /// well, as soon as it has a key for it (SPEC-PAIR K18). Android has nothing like it.
+  Future<void> connect(String id, {bool withSound = false});
 
   /// Reads and decodes STATUS (P3).
   Future<BadgeStatus> readStatus();
@@ -222,6 +224,9 @@ class OtaUnavailableException implements Exception {
 
 /// [BadgeLink] over `flutter_reactive_ble`.
 class ReactiveBleBadgeLink implements BadgeLink {
+  /// The app's own native side (phone_access.dart)
+  static const MethodChannel _phone = MethodChannel('fony_bitman/phone');
+
   /// Delay between a SETTINGS write and the re-read, per A4.
   static const Duration rereadDelay = Duration(milliseconds: 400);
 
@@ -356,9 +361,16 @@ class ReactiveBleBadgeLink implements BadgeLink {
   }
 
   @override
-  Future<void> connect(String id) async {
+  Future<void> connect(String id, {bool withSound = false}) async {
     final call = ++_calls;
     await _drop();
+    if (defaultTargetPlatform == TargetPlatform.iOS && call == _calls) {
+      try {
+        await _phone.invokeMethod<void>('bridgeSound', <String, Object?>{'id': withSound ? id : null});
+      } catch (_) {
+        // the badge matters more than its sound
+      }
+    }
     if (call != _calls) throw const BadgeLinkException('Not wanted any more');
     final completer = Completer<void>();
     _connectionSub = _ble
@@ -696,9 +708,13 @@ class FakeBadgeLink implements BadgeLink {
         out.onCancel = () => unawaited(waiting.cancel());
       });
 
+  /// Whether each connection asked for the sound too.
+  final List<bool> connectedWithSound = <bool>[];
+
   @override
-  Future<void> connect(String id) async {
+  Future<void> connect(String id, {bool withSound = false}) async {
     connectCount++;
+    connectedWithSound.add(withSound);
     if (connectError case final error?) throw error;
     connectedId = id;
     _connectionController.add(true);
