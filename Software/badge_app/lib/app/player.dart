@@ -189,7 +189,7 @@ class PlayerSync {
   void previous() => _send(const <int>[commandPreviousTrack]);
   void toggleMute() => _send(const <int>[commandMuteToggle]);
 
-  /// The badge calls this phone to connect the sound (SPEC-PAIR K20).
+  /// The badge calls this phone to connect the sound (SPEC-PAIR K29).
   void callPhone() => _send(const <int>[commandAudioPage]);
 
   /// Minutes, or 0 to switch the timer off or wake the badge.

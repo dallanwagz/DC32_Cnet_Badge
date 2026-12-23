@@ -1,4 +1,4 @@
-/// Bringing the sound along after pairing (SPEC-PAIR K16..K22).
+/// Bringing the sound along after pairing (SPEC-PAIR K16..K22, K29, K30).
 library;
 
 import 'dart:async';
@@ -16,6 +16,15 @@ enum SoundPhase {
   /// One tap can try it.
   offer,
   trying,
+}
+
+/// Who makes the connection in the running try (K29).
+enum SoundWay {
+  phone,
+  badge,
+
+  /// Neither: the badge would not call, because a sound connection is being made already.
+  wait,
 }
 
 class SoundConnect {
@@ -52,7 +61,13 @@ class SoundConnect {
   SoundPhase get phase => _phase;
 
   AudioLinkState? _state;
-  bool _canTry = false;
+
+  /// The phone's own way can do something (K18, K19).
+  bool _canAsk = false;
+
+  /// The badge can call this phone (K10).
+  bool get _canCall => _state?.key == AudioKey.stored && player.hasAudioPage;
+  bool get _canTry => _state != null && (_canAsk || _canCall);
   bool _tried = false;
 
   /// Just paired, but the badge had no key yet when it was asked: the try by itself comes when it has one (K16).
@@ -61,9 +76,14 @@ class SoundConnect {
   /// "Try again" has something to try.
   bool get canRetry => _phase == SoundPhase.instructions && _canTry;
 
-  /// "Let the badge call this phone" (K20).
-  bool get canCall =>
-      _phase == SoundPhase.instructions && _tried && player.hasAudioPage && _state?.key == AudioKey.stored;
+  SoundWay _way = SoundWay.phone;
+  SoundWay get way => _way;
+
+  /// The badge is calling this phone by itself, as it does after a start (K25).
+  bool get badgeCalling => _state?.reconnecting ?? false;
+
+  /// A sound connection is being made, whoever began it.
+  bool get connecting => _state?.audio == AudioConnection.connecting;
 
   /// How long the running wait can take; null while the phone asks the person something.
   Duration? get limit => _limit;
@@ -77,7 +97,6 @@ class SoundConnect {
   int _generation = 0;
   Timer? _timer;
   StreamSubscription<AudioLinkState>? _sub;
-  bool _calling = false;
 
   /// The phone may hold something open for us (K18).
   bool _asked = false;
@@ -97,48 +116,50 @@ class SoundConnect {
     _sub = null;
     _id = id;
     _state = null;
-    _canTry = false;
+    _canAsk = false;
     try {
       if (player.hasAudioLink) _state = await link.readAudioLink().timeout(PlayerSync.callLimit);
       if (generation != _generation) return;
       if (_state case final state?) {
         final can = port.isAndroid ? await port.canConnectSound(id) : state.key == AudioKey.stored;
         if (generation != _generation) return;
-        _canTry = can;
+        _canAsk = can;
         _sub = link.audioLinkUpdates().listen(_onState, onError: (Object _) {});
       }
     } catch (_) {
       if (generation != _generation) return;
     }
     if (pairedNow && _state?.key == AudioKey.stored) {
-      unawaited(_try(byTap: false));
+      unawaited(_ask(byTap: false));
     } else {
-      _stop(_canTry && !_tried ? SoundPhase.offer : SoundPhase.instructions);
+      _stop(_canTry && (!_tried || badgeCalling) ? SoundPhase.offer : SoundPhase.instructions);
       _tryWithKey = pairedNow && _state != null;
     }
   }
 
   void _onState(AudioLinkState now) {
     _state = now;
-    if (!port.isAndroid) _canTry = now.key == AudioKey.stored;
-    if (_calling && now.page == AudioPage.failed) return _callFailed(now);
+    if (!port.isAndroid) _canAsk = now.key == AudioKey.stored;
+    if (_phase == SoundPhase.trying && _way != SoundWay.phone && now.page == AudioPage.failed) return _callFailed(now);
     if (_tryWithKey && now.key == AudioKey.stored) {
       _tryWithKey = false;
       if (_phase != SoundPhase.trying && now.audio == AudioConnection.none) {
-        _canTry = true;
-        unawaited(_try(byTap: false));
+        _canAsk = true;
+        unawaited(_ask(byTap: false));
         return;
       }
     }
     onChanged();
   }
 
-  /// "Connect sound" and "Try again".
+  /// "Connect sound" and "Try again": every way there is, one after the other (K29).
   void tryNow() {
-    if (_phase != SoundPhase.trying && _canTry) unawaited(_try(byTap: true));
+    if (_phase == SoundPhase.trying || !_canTry) return;
+    unawaited(_canCall ? _callPhone() : _ask(byTap: true));
   }
 
-  Future<void> _try({required bool byTap}) async {
+  /// The phone's own way: iOS or Android makes the connection (K18, K19).
+  Future<void> _ask({required bool byTap}) async {
     final id = _id!;
     final waiting = port.isAndroid && !byTap;
     // Android asks the person first, so its wait starts later
@@ -157,9 +178,10 @@ class SoundConnect {
     }
   }
 
-  int _start(Duration? limit) {
+  int _start(Duration? limit, [SoundWay way = SoundWay.phone]) {
     _tryWithKey = false;
     _end();
+    _way = way;
     _phase = SoundPhase.trying;
     _wait(limit);
     return _run;
@@ -168,7 +190,7 @@ class SoundConnect {
   void _wait(Duration? limit) {
     _timer?.cancel();
     _limit = limit;
-    if (limit != null) _timer = Timer(limit, _failed);
+    if (limit != null) _timer = Timer(limit, _way == SoundWay.badge ? _askOrFail : _failed);
     onChanged();
   }
 
@@ -179,11 +201,9 @@ class SoundConnect {
     _stop(more ? SoundPhase.offer : SoundPhase.instructions);
   }
 
-  /// The badge calls this phone (K20). Only for a tap.
-  Future<void> callPhone() async {
-    if (!canCall) return;
-    final run = _start(callLimit);
-    _calling = true;
+  /// The badge calls this phone (K29). Only for a tap.
+  Future<void> _callPhone() async {
+    final run = _start(callLimit, SoundWay.badge);
     player.callPhone();
     // A refusal can leave the value as it was, and then nothing is notified: look.
     await Future<void>.delayed(answerAfter);
@@ -198,13 +218,25 @@ class SoundConnect {
   }
 
   void _callFailed(AudioLinkState now) {
-    say(switch (now.result) {
-      AudioPageResult.tooSoon => 'The badge just tried. Wait ${now.waitSeconds} seconds, then try again.',
-      AudioPageResult.audioBusy => 'The badge is already connected for sound.',
-      AudioPageResult.updating => 'The badge is updating. Try again afterwards.',
-      _ => 'This phone did not take the call from your badge.',
-    });
-    _stop(SoundPhase.instructions);
+    switch (now.result) {
+      case AudioPageResult.updating:
+        say('The badge is updating. Try again afterwards.');
+        _failed();
+      case AudioPageResult.audioBusy when now.audio != AudioConnection.none:
+        _way = SoundWay.wait;
+        onChanged(); // somebody is connecting: that, or the time limit, ends the wait
+      default:
+        _askOrFail();
+    }
+  }
+
+  /// The badge's call came to nothing: the phone's own way is next, for the same tap.
+  void _askOrFail() {
+    if (_canAsk) {
+      unawaited(_ask(byTap: true));
+    } else {
+      _failed();
+    }
   }
 
   /// Audio is there, or the person skipped the step.
@@ -229,7 +261,6 @@ class SoundConnect {
     _timer?.cancel();
     _timer = null;
     _limit = null;
-    _calling = false;
   }
 
   /// The link is gone (K22).
@@ -243,14 +274,14 @@ class SoundConnect {
       _end();
       _phase = SoundPhase.instructions;
     }
-    _canTry = false;
+    _state = null;
+    _canAsk = false;
   }
 
   /// Nothing is known about the next badge.
   void forget() {
     detach();
     _phase = SoundPhase.instructions;
-    _state = null;
     _tried = false;
   }
 }

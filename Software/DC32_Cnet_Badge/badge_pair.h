@@ -35,7 +35,8 @@ const size_t SDK_INIT_KEYS = 2, SDK_RESP_KEYS = 3;
 bool knownSdkConfig(const uint8_t config[SDK_CONFIG_LEN]);
 
 // K8
-const int AUDIO_LINK_LEN = 6;
+const int AUDIO_LINK_LEN = 7;
+const int AUDIO_LINK_MIN = 6;                   // firmware before K25
 enum Key { KEY_UNKNOWN = 0, KEY_NONE, KEY_STORED };
 enum Audio { AUDIO_NONE = 0, AUDIO_CONNECTING, AUDIO_THIS_PHONE, AUDIO_OTHER };
 enum Page { PAGE_NONE = 0, PAGE_CALLING, PAGE_CONNECTED, PAGE_FAILED };
@@ -45,6 +46,7 @@ enum PageResult {
 };
 struct AudioLink {
   uint8_t key, audio, page, result, waitSeconds;
+  uint8_t reconnecting;                         // 1: the badge calls this phone by itself (K25)
 };
 void encodeAudioLink(const AudioLink &a, uint8_t out[AUDIO_LINK_LEN]);
 bool decodeAudioLink(const uint8_t *data, size_t len, AudioLink *out);
@@ -125,8 +127,46 @@ private:
   int round_;
 };
 
+// K25..K27: after a start the badge calls the phone that had audio last
+const int RECONNECT_CALLS = 5;
+const uint32_t RECONNECT_FIRST_MS = 2000;       // the Bluetooth stack comes up in other tasks
+const uint32_t RECONNECT_WINDOW_MS = 75000;     // no call begins later
+enum ReconnectStep {
+  RECONNECT_NOTHING = 0,
+  RECONNECT_CALL,         // call the phone now
+  RECONNECT_NO_ANSWER,    // that call failed; another one follows
+  RECONNECT_CONNECTED,    // the rest are the end of it
+  RECONNECT_GAVE_UP,
+  RECONNECT_UPDATING,
+  RECONNECT_REFUSED
+};
+struct ReconnectInputs {
+  bool updating;
+  bool pairing;           // a pairing was offered the audio key (K5)
+  bool audioIdle;         // no audio connection, and none being made
+  bool cameUp;            // audio is connected, or was since the last tick
+  bool wentDown;          // "disconnected" was reported since the last tick
+  bool refused;           // Classic authentication failed since the last tick
+};
+class Reconnector {
+public:
+  Reconnector();
+  void start(uint32_t nowMs);
+  void stop() { state_ = IDLE; }
+  bool running() const { return state_ != IDLE; }
+  bool calling() const { return state_ == CALLING; }
+  int call() const { return calls_; }           // the number of the latest call, 1..RECONNECT_CALLS
+  uint32_t pauseMs() const;                     // from its end to the next one
+  ReconnectStep tick(uint32_t nowMs, const ReconnectInputs &in);
+private:
+  enum State { IDLE, WAITING, CALLING };
+  State state_;
+  int calls_;
+  uint32_t startedAt_;
+  uint32_t at_;           // when the pause or the call began
+};
+
 // K14: who started an audio connection. The stack does not say, so it is worked out from what the badge did.
-const uint32_t RECONNECT_CREDIT_MS = 12000;  // the A2DP library gives a reconnect 10 s
-const char *startedBy(bool paging, bool reconnected, uint32_t sinceReconnectMs);
+const char *startedBy(bool paging, bool reconnecting);
 
 }  // namespace pairing

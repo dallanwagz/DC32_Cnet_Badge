@@ -168,3 +168,7 @@ SPEC-IDLE.md stay true unless a rule here overrides them.
   6 s supervision timeout (Apple's accessory limits), and logs the result. Found on the badge: one of three full
   transfers lost its link at about 88%; flash writes can briefly stall Bluetooth, and the default iOS supervision
   timeout left too little margin.
+- G16 (amends G3, G6) While the badge calls a phone over Classic (SPEC-PAIR K32), an admitted BEGIN stays in PREPARING: esp_ota_begin runs
+  when the call has ended, or 16 s after BEGIN at the latest. An unanswered call takes about 5 s; both clients wait 60 s for RECEIVING. ABORT, a
+  dropped link and starting audio end the update as always. Admission (BEGIN to PREPARING) happens under the lock that loop() holds while it
+  begins a call. Vectors: held at +0 and at +15999 ms, no flash call; released, or +16000 ms: begin, RECEIVING; held in RECEIVING: no effect.

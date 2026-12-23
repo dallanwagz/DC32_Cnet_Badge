@@ -1090,6 +1090,45 @@ void test_large_transfer() {
   endTest();
 }
 
+void test_waits_for_a_call() {
+  beginTest("G16_waits_for_the_end_of_a_call");
+  const uint32_t starts[] = {100u, 0xFFFFF000u};  // the second one wraps during the wait
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t base = starts[i];
+    for (int ends = 0; ends < 2; ++ends) {  // 1: the call ends; 0: it never does
+      FakeFlash f;
+      ota::Updater u(f);
+      sendBegin(u, 3, base);
+      u.takeNotify();
+      u.tick(false, base, true);
+      u.tick(false, base + 15999u, true);
+      checkStatus(u, ota::PREPARING, ota::E_NONE, 0);
+      CHECK(u.active() && f.beginCalls == 0 && !u.takeNotify());
+      u.tick(false, base + (ends ? 5000u : 16000u), !ends);
+      checkStatus(u, ota::RECEIVING, ota::E_NONE, 0);
+      checkNotify(u);
+      CHECK(f.beginCalls == 1);
+      u.tick(false, base + 16001u, true);  // only PREPARING waits
+      const uint8_t x = 'x';
+      sendData(u, 0, &x, 1, base + 16002u);
+      checkStatus(u, ota::RECEIVING, ota::E_NONE, 1);
+    }
+    for (int what = 0; what < 3; ++what) {  // nothing is lost while it waits
+      FakeFlash f;
+      ota::Updater u(f);
+      sendBegin(u, 3, base);
+      u.tick(false, base, true);
+      if (what == 0) command(u, 0x12, base + 1u);
+      if (what == 1) u.linkDropped(OWNER);
+      if (what == 2) u.tick(true, base + 1u, true);
+      checkStatus(u, what == 2 ? ota::ERROR : ota::IDLE, what == 2 ? ota::E_PLAYING : ota::E_NONE, 0);
+      u.tick(false, base + 2u, false);
+      CHECK(!u.active() && f.beginCalls == 0 && f.abortCalls == 0);
+    }
+  }
+  endTest();
+}
+
 } // namespace
 
 int main() {
@@ -1109,6 +1148,7 @@ int main() {
   test_notifications();
   test_large_transfer();
   test_last_chunk_notifies();
+  test_waits_for_a_call();
 
   printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed > 0 ? 1 : 0;

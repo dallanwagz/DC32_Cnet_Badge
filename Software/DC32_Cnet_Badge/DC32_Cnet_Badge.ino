@@ -104,20 +104,34 @@ const uint32_t CASSETTE_REWIND_MS = 75;
 
 Adafruit_NeoPixel pixels(NUMPIXELS, LEDPIN, NEO_GRB + NEO_KHZ800);
 
-// Tells the pairing log when the library calls the last phone by itself (SPEC-PAIR K14)
+// The library's own reconnect stays off (SPEC-PAIR F7, K26); reconnectLoop() does it.
 class BadgeSink : public BluetoothA2DPSink {
-public:
-	bool reconnect() override {
-		pairsvc::badgeReconnects();
-		return BluetoothA2DPSink::reconnect();
-	}
 protected:
+	// The stack turns down a call that comes too late, because another phone has just connected, by reporting
+	// "disconnected" for the phone it did not call. The library would end the live audio for it (SPEC-PAIR K31).
+	void handle_connection_state(uint16_t event, void *param) override {
+		const esp_a2d_cb_param_t *a2d = (const esp_a2d_cb_param_t *)param;
+		if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED && is_connected() &&
+				memcmp(a2d->conn_stat.remote_bda, connectedPhone, ESP_BD_ADDR_LEN) != 0) {
+			pairsvc::callCameTooLate();
+			return;
+		}
+		if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+			memcpy(connectedPhone, a2d->conn_stat.remote_bda, ESP_BD_ADDR_LEN);
+		}
+		BluetoothA2DPSink::handle_connection_state(event, param);
+	}
+
 	// The library opens Classic again whenever audio ends, also in the middle of a pairing or a forget (SPEC-PAIR K5, K6)
 	void set_scan_mode_connectable(bool connectable) override {
 		BluetoothA2DPSink::set_scan_mode_connectable(connectable && !pairsvc::classicClosed());
 		// Closed by another task just now: its request may have gone out before this one
 		if (connectable && pairsvc::classicClosed()) BluetoothA2DPSink::set_scan_mode_connectable(false);
 	}
+
+private:
+	// Not the library's peer_bd_addr: a pairing request from anybody overwrites that
+	esp_bd_addr_t connectedPhone = {};
 };
 BadgeSink a2dp_sink;
 
@@ -850,6 +864,7 @@ void runCommand(const player::Command &command, uint32_t now) {
 			if (otasvc::active()) break;  // refused during an update (G6)
 			if (pairsvc::forgetting()) break;
 			prefs.putUChar("forget", FORGET_BOOTS);  // first, so that a power cut does not leave a phone behind (K24)
+			prefs.remove("lastphone");
 			pairsvc::startForget(now);
 			break;
 		case player::OP_PLAY_PAUSE: playPause(); break;
@@ -867,7 +882,9 @@ void runCommand(const player::Command &command, uint32_t now) {
 		case player::OP_SLEEP_CANCEL: playersvc::sleepTimer().cancel(); break;
 		case player::OP_AUDIO_PAGE: {  // SPEC-PAIR K10
 			esp_bd_addr_t phone;
-			if (pairsvc::pageRequested(now, command.connId, otasvc::active(), phone)) a2dp_sink.connect_to(phone);
+			otasvc::Gate gate;  // no update begins between the look and the call (K32)
+			if (pairsvc::pageRequested(now, command.connId, gate.updating(), phone)) a2dp_sink.connect_to(phone);
+			gate.setCalling(pairsvc::calling());
 			break;
 		}
 		default: break;
@@ -915,6 +932,21 @@ void resumeForget() {
 	if (left == 1) prefs.remove("forget");
 	else prefs.putUChar("forget", left - 1);
 	pairsvc::startForget(millis());
+}
+
+// After a start the badge calls the phone that had audio last, as a speaker does (SPEC-PAIR K25)
+void startReconnect() {
+	esp_bd_addr_t phone;
+	const bool known = prefs.isKey("lastphone") && prefs.getBytes("lastphone", phone, sizeof(phone)) == sizeof(phone);
+	pairsvc::startReconnect(millis(), known ? phone : nullptr);
+}
+
+void reconnectLoop(uint32_t now) {
+	esp_bd_addr_t phone;
+	otasvc::Gate gate;  // no update begins between the look and the call or the flash write (K32)
+	if (pairsvc::reconnectLoop(now, gate.updating(), phone)) a2dp_sink.connect_to(phone);
+	gate.setCalling(pairsvc::calling());
+	if (!gate.updating() && pairsvc::newAudioPhone(phone)) prefs.putBytes("lastphone", phone, sizeof(phone));  // K26
 }
 
 void bleLoop(uint32_t now) {
@@ -1298,6 +1330,7 @@ void setup() {
 
 	// The BLE control channel comes up after the A2DP sink (I10)
 	startBle();
+	startReconnect();
 }
 
 void loop() {
@@ -1319,6 +1352,7 @@ void loop() {
 	bleLoop(now);
 	playerLoop(now);
 	forgetLoop(now);
+	reconnectLoop(now);
 	if (pairsvc::loop(now)) a2dp_sink.set_connectable(true);  // SPEC-PAIR K5, K12
 	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
 	otasvc::healthLoop(now);

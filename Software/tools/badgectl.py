@@ -203,11 +203,11 @@ def decode_player(data):
 
 
 def decode_audio_link(data):
-    """SPEC-PAIR K8 -> (key, audio, page, page result, seconds to the next page), or None. Unknown values read as 0."""
+    """SPEC-PAIR K8 -> (key, audio, page, page result, seconds to the next page, reconnecting), or None. Unknown values read as 0."""
     if len(data) < 6 or data[0] == 0:
         return None
     sizes = (len(AUDIO_KEYS), len(AUDIO_STATES), len(AUDIO_PAGES), len(AUDIO_RESULTS))
-    return (*(v if v < n else 0 for v, n in zip(data[1:5], sizes)), data[5])
+    return (*(v if v < n else 0 for v, n in zip(data[1:5], sizes)), data[5], len(data) > 6 and data[6] == 1)
 
 
 def decode_now_playing(data):
@@ -249,8 +249,10 @@ def show_player(p):
 
 
 def show_audio_link(a):
-    key, audio, page, result, wait = a
+    key, audio, page, result, wait, reconnecting = a
     print(f"audio key    {AUDIO_KEYS[key]}\nsound        {AUDIO_STATES[audio]}")
+    if reconnecting:
+        print("reconnect    the badge is calling this device by itself")
     if page:
         print(f"page         {AUDIO_PAGES[page]}" + (f": {AUDIO_RESULTS[result]}" if page == 3 else "")
               + (f" (next one in {wait} s)" if wait else ""))
@@ -458,10 +460,11 @@ def selftest():
           ("vol", 200), ("sleep", 30), ("sleep", 999), ("sleep", "off"))] ==
           ["20", "21", "22", "23", "2440", "247f", "251e", "25f0", "26"])
     # SPEC-PAIR KV3..KV8
-    check("KV3..KV5", [decode_audio_link(h(v)) for v in ("01 02 00 00 00 00", "01 02 01 01 00 1E", "01 01 00 03 06 00")] ==
-          [(2, 0, 0, 0, 0), (2, 1, 1, 0, 30), (1, 0, 3, 6, 0)])
-    check("KV6", decode_audio_link(h("01 02 00 03 05 0F AA")) == (2, 0, 3, 5, 15)
-          and decode_audio_link(h("01 09 09 09 09 00")) == (0, 0, 0, 0, 0)
+    check("KV3..KV5", [decode_audio_link(h(v)) for v in ("01 02 00 00 00 00 00", "01 02 01 01 00 1E 00", "01 01 00 03 06 00 00")] ==
+          [(2, 0, 0, 0, 0, False), (2, 1, 1, 0, 30, False), (1, 0, 3, 6, 0, False)])
+    check("KV6", decode_audio_link(h("01 02 00 03 05 0F")) == (2, 0, 3, 5, 15, False)
+          and decode_audio_link(h("01 09 09 09 09 00")) == (0, 0, 0, 0, 0, False)
+          and decode_audio_link(h("01 02 00 00 00 00 01 77")) == (2, 0, 0, 0, 0, True)
           and decode_audio_link(h("00 02 00 00 00 00")) is None and decode_audio_link(h("01 02 00 00 00")) is None)
     check("KV7", decode_player(h("01 FF 07 00 00 00 00 00 00 00 00")) == (0x7FF, 0, 0, 0, False, False, 0))
     check("KV8", AUDIO_PAGE == 0x27)

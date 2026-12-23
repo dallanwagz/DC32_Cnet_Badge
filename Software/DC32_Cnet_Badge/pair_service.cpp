@@ -51,16 +51,20 @@ uint8_t audioPeer[6] = {};                  // guarded by mux
 uint32_t offeredAt = 0;                     // guarded by mux
 uint8_t offeredTo[6] = {};                  // Bluetooth task only
 bool offerIsNew = false;                    // Bluetooth task only: the address follows in the same event
-uint32_t reconnectAt = 0;                   // guarded by mux
-bool reconnected = false;                   // guarded by mux
 bool audioCameUp = false, audioWentDown = false;  // guarded by mux; for the pager
+bool callCameUp = false, callWentDown = false;    // guarded by mux; the same for the reconnector
+bool recordPending = false;                 // guarded by mux; audioPhone has had audio (K26)
+uint8_t audioPhone[6] = {};                 // guarded by mux
 
 std::atomic<bool> sdkKnown(false);
 std::atomic<bool> granted(false);           // a pairing the window let in is running
 std::atomic<bool> offered(false);           // ...and it was offered the audio key
 std::atomic<bool> failedInWindow(false);
 std::atomic<bool> pageRunning(false);       // written by loop()
+std::atomic<bool> reconnectRunning(false);  // written by loop(): the badge calls the last phone by itself
+std::atomic<bool> classicRefused(false);    // a Classic authentication failed
 std::atomic<int> classicLinks(0);
+std::atomic<int> lateCalls(0);              // K31, not printed yet
 std::atomic<bool> bondsChanged(true);
 std::atomic<bool> wantConnectable(false);
 std::atomic<bool> forgetRuns(false);        // written by loop()
@@ -71,6 +75,9 @@ BLE2902 *cccd = NULL;
 Identity identities[MAX_LINKS] = {};
 pairing::Pager pager;
 pairing::Forgetter forgetter;               // loop() only
+pairing::Reconnector reconnector;           // loop() only
+bool lastKnown = false;                     // loop() only: the phone that had audio last
+uint8_t lastPhone[6] = {};
 
 #define ADDR "%02x:%02x:%02x:%02x:%02x:%02x"
 #define ADDR_ARGS(a) (a)[0], (a)[1], (a)[2], (a)[3], (a)[4], (a)[5]
@@ -108,6 +115,7 @@ void classicEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
     const uint8_t *a = param->auth_cmpl.bda;
     if (param->auth_cmpl.stat != ESP_BT_STATUS_SUCCESS) {
       Serial.printf("[pair] Classic authentication failed, " ADDR ", status %d\n", ADDR_ARGS(a), (int)param->auth_cmpl.stat);
+      classicRefused = true;
     } else if (offered) {
       // Derived keys are reported here before the LE pairing ends. Classic answers nobody meanwhile (K5), unless a
       // link was coming up at that very moment.
@@ -322,35 +330,60 @@ void gattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gattsIf, esp_ble_gatts
 
 void audioState(esp_a2d_connection_state_t state, const uint8_t peer[6]) {
   static const char *const NAMES[] = { "disconnected", "connecting", "connected", "disconnecting" };
-  const uint32_t now = millis();
   portENTER_CRITICAL(&mux);
   audio = state;
   memcpy(audioPeer, peer, 6);
-  const char *by = pairing::startedBy(pageRunning, reconnected, (uint32_t)(now - reconnectAt));
+  const char *by = pairing::startedBy(pageRunning, reconnectRunning);
   if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
-    audioCameUp = true;
-    reconnected = false;
+    audioCameUp = callCameUp = recordPending = true;
+    memcpy(audioPhone, peer, 6);
   }
-  if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) audioWentDown = true;
+  if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) audioWentDown = callWentDown = true;
   portEXIT_CRITICAL(&mux);
+  if (state == ESP_A2D_CONNECTION_STATE_CONNECTED || state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) reconnectRunning = false;
   const bool starting = state == ESP_A2D_CONNECTION_STATE_CONNECTING || state == ESP_A2D_CONNECTION_STATE_CONNECTED;
   Serial.printf("[pair] audio %s, " ADDR "%s%s\n", (unsigned)state < 4 ? NAMES[state] : "?", ADDR_ARGS(peer),
     starting ? ", started by: " : "", starting ? by : "");
 }
 
-void badgeReconnects() {
-  portENTER_CRITICAL(&mux);
-  reconnected = true;
-  reconnectAt = millis();
-  portEXIT_CRITICAL(&mux);
+namespace {
+
+void endReconnect(const char *why) {
+  if (!reconnector.running()) return;
+  reconnector.stop();  // a call under way ends by itself, and is still the badge's (K14)
+  Serial.printf("[pair] reconnect: stopped, %s\n", why);
 }
 
-void windowOpened() { failedInWindow = false; }
+int classicBondList(esp_bd_addr_t list[MAX_BONDS]) {
+  int count = MAX_BONDS;
+  if (esp_bt_gap_get_bond_device_num() <= 0 || esp_bt_gap_get_bond_device_list(&count, list) != ESP_OK) return 0;
+  return count;
+}
+
+bool hasClassicKey(const uint8_t phone[6]) {
+  esp_bd_addr_t list[MAX_BONDS];
+  const int count = classicBondList(list);
+  for (int i = 0; i < count; ++i) {
+    if (memcmp(list[i], phone, 6) == 0) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+void windowOpened() {
+  failedInWindow = false;
+  endReconnect("the pairing window was opened");
+}
 
 bool forgetting() { return forgetRuns; }
 bool classicClosed() { return forgetRuns || offered; }
+bool calling() { return pageRunning || reconnectRunning; }
+void callCameTooLate() { lateCalls++; }
 
 void startForget(uint32_t nowMs) {
+  endReconnect("every phone is being forgotten");
+  lastKnown = false;
   forgetRuns = true;
   forgetter.start(nowMs);
   Serial.printf("[pair] forgetting %d LE and %d Classic bonds\n", esp_ble_get_bond_device_num(),
@@ -378,9 +411,8 @@ void removeLeBonds() {
 }
 
 void removeClassicBonds() {
-  static esp_bd_addr_t list[MAX_BONDS];
-  int count = MAX_BONDS;
-  if (esp_bt_gap_get_bond_device_num() <= 0 || esp_bt_gap_get_bond_device_list(&count, list) != ESP_OK) return;
+  esp_bd_addr_t list[MAX_BONDS];
+  const int count = classicBondList(list);
   for (int i = 0; i < count; ++i) esp_bt_gap_remove_bond_device(list[i]);
 }
 
@@ -425,18 +457,102 @@ bool pageRequested(uint32_t nowMs, uint16_t connId, bool updating, uint8_t out[6
   }
   const bool idle = audio == ESP_A2D_CONNECTION_STATE_DISCONNECTED;
   portEXIT_CRITICAL(&mux);
-  const pairing::PageInputs in = { updating, idle, id.known, id.keyStored };
+  // The badge is calling this very phone by itself: the command takes the call over (K10)
+  const bool same = reconnector.calling() && id.known && memcmp(id.addr, lastPhone, 6) == 0;
+  const pairing::PageInputs in = { updating, idle || same, id.known, id.keyStored };
   const pairing::PageResult result = pager.request(nowMs, connId, in);
+  endReconnect("a phone asked to be called");  // also when refused (K27)
   if (result != pairing::RESULT_NONE) {
     Serial.printf("[pair] page refused, result %d\n", (int)result);
+    return false;
+  }
+  pageRunning = true;
+  if (same) {
+    Serial.println("[pair] page: goes on with the call that is running");
     return false;
   }
   portENTER_CRITICAL(&mux);
   audioCameUp = audioWentDown = false;  // whatever came before is not this page's
   portEXIT_CRITICAL(&mux);
-  pageRunning = true;
   memcpy(out, id.addr, 6);
   Serial.printf("[pair] page: calling " ADDR "\n", ADDR_ARGS(out));
+  return true;
+}
+
+void startReconnect(uint32_t nowMs, const uint8_t last[6]) {
+  esp_bd_addr_t list[MAX_BONDS];
+  lastKnown = last != NULL;
+  if (last != NULL) memcpy(lastPhone, last, 6);
+  if (forgetRuns) return;
+  const int count = classicBondList(list);
+  if (last == NULL && count != 1) {
+    Serial.printf("[pair] reconnect: nobody to call, no last phone recorded and %d Classic bonds\n", count);
+    return;
+  }
+  // Not recorded yet: newAudioPhone() does that when its audio really connects (K26)
+  if (last == NULL) memcpy(lastPhone, list[0], 6);
+  if (!hasClassicKey(lastPhone)) {
+    Serial.printf("[pair] reconnect: nobody to call, no Classic key for the last phone " ADDR "\n", ADDR_ARGS(lastPhone));
+    return;
+  }
+  Serial.printf("[pair] reconnect: will call the last phone " ADDR "%s\n", ADDR_ARGS(lastPhone),
+    last == NULL ? " (the only one with a Classic key)" : "");
+  reconnector.start(nowMs);
+}
+
+bool reconnectLoop(uint32_t nowMs, bool updating, uint8_t out[6]) {
+  pairing::ReconnectInputs in = {};
+  portENTER_CRITICAL(&mux);
+  in.audioIdle = audio == ESP_A2D_CONNECTION_STATE_DISCONNECTED;
+  in.cameUp = callCameUp || audio == ESP_A2D_CONNECTION_STATE_CONNECTED;
+  in.wentDown = callWentDown;
+  callCameUp = callWentDown = false;
+  portEXIT_CRITICAL(&mux);
+  in.updating = updating;
+  in.pairing = offered;
+  in.refused = classicRefused.exchange(false);
+
+  const pairing::ReconnectStep step = reconnector.tick(nowMs, in);
+  if (step == pairing::RECONNECT_NOTHING) return false;
+  if (step == pairing::RECONNECT_CALL) {
+    if (!hasClassicKey(lastPhone)) {
+      endReconnect("the Classic key is gone");
+      return false;
+    }
+    reconnectRunning = true;
+    memcpy(out, lastPhone, 6);
+    Serial.printf("[pair] reconnect: call %d of %d to " ADDR "\n", reconnector.call(), pairing::RECONNECT_CALLS, ADDR_ARGS(out));
+    return true;
+  }
+  if (step == pairing::RECONNECT_NO_ANSWER || step == pairing::RECONNECT_GAVE_UP) reconnectRunning = false;  // also without an event
+  switch (step) {
+    case pairing::RECONNECT_NO_ANSWER:
+      Serial.printf("[pair] reconnect: call %d of %d failed, next one in %u s\n", reconnector.call(),
+        pairing::RECONNECT_CALLS, (unsigned)(reconnector.pauseMs() / 1000));
+      break;
+    case pairing::RECONNECT_CONNECTED:
+      Serial.printf("[pair] reconnect: over, audio is connected (after %d calls)\n", reconnector.call());
+      break;
+    case pairing::RECONNECT_GAVE_UP:
+      Serial.printf("[pair] reconnect: GAVE UP after %d calls\n", reconnector.call());
+      break;
+    case pairing::RECONNECT_UPDATING: Serial.println("[pair] reconnect: stopped, an update is running"); break;
+    default: Serial.println("[pair] reconnect: stopped, the phone refused the key"); break;
+  }
+  return false;
+}
+
+bool newAudioPhone(uint8_t out[6]) {
+  if (reconnector.running()) return false;  // it still needs its own phone, and ends in the next turn of loop()
+  portENTER_CRITICAL(&mux);
+  const bool pending = recordPending;
+  recordPending = false;
+  memcpy(out, audioPhone, 6);
+  portEXIT_CRITICAL(&mux);
+  if (!pending || forgetRuns || (lastKnown && memcmp(out, lastPhone, 6) == 0)) return false;
+  lastKnown = true;
+  memcpy(lastPhone, out, 6);
+  Serial.printf("[pair] last phone recorded, " ADDR "\n", ADDR_ARGS(out));
   return true;
 }
 
@@ -451,6 +567,7 @@ void logClassicScan() {
 
 bool loop(uint32_t nowMs) {
   logClassicScan();
+  for (int n = lateCalls.exchange(0); n > 0; --n) Serial.println("[pair] a call came too late, another phone is connected");
   Link copy[MAX_LINKS];
   portENTER_CRITICAL(&mux);
   memcpy(copy, links, sizeof(copy));
@@ -509,6 +626,7 @@ bool loop(uint32_t nowMs) {
     a.audio = pairing::audioFor(state == ESP_A2D_CONNECTION_STATE_CONNECTED,
       state == ESP_A2D_CONNECTION_STATE_CONNECTING, id.known, id.addr, peer);
     pager.show(nowMs, copy[i].connId, &a);
+    a.reconnecting = reconnector.running() && id.known && memcmp(id.addr, lastPhone, 6) == 0;
     uint8_t value[pairing::AUDIO_LINK_LEN];
     pairing::encodeAudioLink(a, value);
 

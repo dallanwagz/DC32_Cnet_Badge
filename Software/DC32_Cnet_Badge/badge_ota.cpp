@@ -349,13 +349,14 @@ void Updater::linkDropped(const Link &link) {
   if (active() && owner(link)) cancel();
 }
 
-void Updater::tick(bool playing, uint32_t nowMs) {
+void Updater::tick(bool playing, uint32_t nowMs, bool calling) {
   if (!active()) return;
   if (playing) {
     fail(E_PLAYING);
     return;
   }
   if (state_ == PREPARING) {
+    if (calling && (uint32_t)(nowMs - lastTraffic_) < HOLD_LIMIT_MS) return;  // lastTraffic_: the BEGIN
     if (flash_.begin(size_) != 0) {
       fail(E_FLASH);
       return;

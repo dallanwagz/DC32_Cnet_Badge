@@ -19,6 +19,8 @@ List<int> hex(String s) => s.split(' ').map((p) => int.parse(p, radix: 16)).toLi
 
 const _withKey = AudioLinkState(key: AudioKey.stored);
 const _noKey = AudioLinkState(key: AudioKey.none);
+const _noAnswer = AudioLinkState(
+    key: AudioKey.stored, page: AudioPage.failed, result: AudioPageResult.noAnswer, waitSeconds: 25);
 final _silent = status(a2dp: false, playing: false);
 
 FakeBadgeLink _badge([AudioLinkState? audio = _withKey]) =>
@@ -33,7 +35,10 @@ final Finder _instructions = find.textContaining('Bluetooth settings');
 final Finder _path = find.textContaining('Settings > Bluetooth');
 final Finder _offer = find.byKey(const Key('connect-sound-button'));
 final Finder _retry = find.byKey(const Key('sound-retry-button'));
-final Finder _call = find.byKey(const Key('sound-call-button'));
+final Finder _byBadge = find.text('Your badge is calling this phone.');
+final Finder _byPhone = find.text('Waiting for this phone to make the connection for music.');
+const _asked = 'connect sound A with key';
+const _page = <int>[0x27];
 
 Future<void> _pairNew(WidgetTester tester, FakeBadgeLink link, FakePhone phone, {MemoryStore? store}) async {
   await pumpApp(tester, link, store: store ?? MemoryStore(), phone: phone);
@@ -44,18 +49,21 @@ Future<void> _pairNew(WidgetTester tester, FakeBadgeLink link, FakePhone phone, 
 void main() {
   group('vectors', () {
     test('KV3..KV6 AUDIO_LINK', () {
-      expect(_withKey.encode(), hex('01 02 00 00 00 00'));
+      expect(_withKey.encode(), hex('01 02 00 00 00 00 00'));
+      expect(const AudioLinkState(key: AudioKey.stored, reconnecting: true).encode(), hex('01 02 00 00 00 00 01'));
       expect(
           const AudioLinkState(
                   key: AudioKey.stored, audio: AudioConnection.connecting, page: AudioPage.calling, waitSeconds: 30)
               .encode(),
-          hex('01 02 01 01 00 1E'));
+          hex('01 02 01 01 00 1E 00'));
       expect(const AudioLinkState(key: AudioKey.none, page: AudioPage.failed, result: AudioPageResult.noKey).encode(),
-          hex('01 01 00 03 06 00'));
-      final a = AudioLinkState.decode(hex('01 02 00 03 05 0F AA'))!;
-      expect((a.key, a.page, a.result, a.waitSeconds),
-          (AudioKey.stored, AudioPage.failed, AudioPageResult.noAnswer, 15));
-      expect(AudioLinkState.decode(hex('01 09 09 09 09 00'))!.encode(), hex('01 00 00 00 00 00'));
+          hex('01 01 00 03 06 00 00'));
+      final a = AudioLinkState.decode(hex('01 02 00 03 05 0F'))!; // firmware before K25
+      expect((a.key, a.page, a.result, a.waitSeconds, a.reconnecting),
+          (AudioKey.stored, AudioPage.failed, AudioPageResult.noAnswer, 15, false));
+      expect(AudioLinkState.decode(hex('01 02 00 00 00 00 01 77'))!.reconnecting, isTrue);
+      expect(AudioLinkState.decode(hex('01 02 00 00 00 00 05'))!.reconnecting, isFalse);
+      expect(AudioLinkState.decode(hex('01 09 09 09 09 00'))!.encode(), hex('01 00 00 00 00 00 00'));
       expect(AudioLinkState.decode(hex('00 02 00 00 00 00')), isNull);
       expect(AudioLinkState.decode(hex('01 02 00 00 00')), isNull);
     });
@@ -105,8 +113,10 @@ void main() {
 
     testWidgets('iPhone: after 12 s the known steps, and another try', (tester) async {
       final phone = _iPhone();
-      await _pairNew(tester, _badge(), phone);
+      final link = _badge();
+      await _pairNew(tester, link, phone);
       await settle(tester, 10500);
+      expect(link.commandWrites, isEmpty);
       expect(_waiting, findsOneWidget);
       await settle(tester, 2000);
       expect(_waiting, findsNothing);
@@ -114,7 +124,7 @@ void main() {
       expect(phone.calls, <String>['connect sound A with key', 'end sound']);
       await tapKey(tester, 'sound-retry-button');
       expect(_waiting, findsOneWidget);
-      expect(phone.calls.last, 'connect sound A with key');
+      expect(link.commandWrites, <List<int>>[_page]); // K29: by a tap the badge calls first
     });
 
     testWidgets('iPhone without a key: the steps at once, and nothing to try', (tester) async {
@@ -124,7 +134,6 @@ void main() {
         expect(_path, findsOneWidget);
         expect(_waiting, findsNothing);
         expect(_retry, findsNothing);
-        expect(_call, findsNothing);
         expect(phone.calls, isEmpty);
         await tester.pumpWidget(const SizedBox());
       }
@@ -192,14 +201,19 @@ void main() {
 
     testWidgets('Android with a key: 6 s for the phone itself, then only a tap goes on (K19)', (tester) async {
       final phone = FakePhone();
-      await _pairNew(tester, _badge(), phone);
+      final link = _badge();
+      await _pairNew(tester, link, phone);
       expect(_waiting, findsOneWidget);
       await settle(tester, 6000);
       expect(_offer, findsOneWidget);
       expect(phone.calls, isEmpty);
       phone.soundQuestion = Completer<void>();
       await tapKey(tester, 'connect-sound-button');
-      expect(phone.calls, <String>['connect sound A with key']);
+      expect(link.commandWrites, <List<int>>[_page]);
+      expect(phone.calls, isEmpty);
+      link.pushAudioLink(_noAnswer);
+      await settle(tester);
+      expect(phone.calls, <String>[_asked]); // no second tap
       await settle(tester, 20000); // the person reads the system's question
       expect(_waiting, findsOneWidget);
       phone.soundQuestion!.complete();
@@ -215,7 +229,7 @@ void main() {
     });
 
     testWidgets('Android that cannot: the wait, then the steps; without a key the steps at once', (tester) async {
-      await _pairNew(tester, _badge(), FakePhone()..canSound = false);
+      await _pairNew(tester, _badge()..playerState = const PlayerState(capabilities: 0x1FF), FakePhone()..canSound = false);
       expect(_waiting, findsOneWidget);
       await settle(tester, 6000);
       expect(_instructions, findsWidgets);
@@ -251,14 +265,36 @@ void main() {
       await settle(tester, 15000);
       expect(phone.calls, isEmpty);
       expect(_offer, findsOneWidget);
+      expect(link.commandWrites, isEmpty);
       await tapKey(tester, 'connect-sound-button');
-      expect(phone.calls, <String>['connect sound A with key']);
+      expect(link.commandWrites, <List<int>>[_page]);
+      expect(phone.calls, isEmpty);
       link.pushStatus(status());
       await settle(tester);
       expect(_prompt, findsNothing);
       link.pushStatus(_silent);
       await settle(tester);
       expect(_offer, findsOneWidget);
+    });
+
+    testWidgets('after a start the badge calls by itself: the card says so, and the app does nothing (K25, K30)',
+        (tester) async {
+      final link = _badge(const AudioLinkState(key: AudioKey.stored, reconnecting: true));
+      final phone = _iPhone();
+      final calling = find.textContaining('It tries for about a minute');
+      await pumpApp(tester, link, phone: phone);
+      await settle(tester, 5000);
+      expect(calling, findsOneWidget);
+      expect(_offer, findsOneWidget);
+      link.pushAudioLink(const AudioLinkState(key: AudioKey.stored, audio: AudioConnection.connecting));
+      await settle(tester);
+      expect(find.text('A sound connection is being made.'), findsOneWidget);
+      link.pushAudioLink(_withKey); // it gave up
+      await settle(tester);
+      expect(calling, findsNothing);
+      expect(find.text('Music needs a second connection to your badge.'), findsOneWidget);
+      expect(phone.calls, isEmpty);
+      expect(link.commandWrites, isEmpty);
     });
 
     testWidgets('older firmware, and a service table from before the update: as it was (K21, K9)', (tester) async {
@@ -317,9 +353,11 @@ void main() {
 
     testWidgets('forgetting all phones', (tester) async {
       final phone = _iPhone();
-      final link = _badge();
+      final link = _badge(_noAnswer);
       await pumpApp(tester, link, phone: phone);
       await tapKey(tester, 'connect-sound-button');
+      await settle(tester, 700);
+      expect(phone.calls, <String>[_asked]);
       await tapKey(tester, 'tab-device');
       await tapKey(tester, 'row-phones');
       await tapKey(tester, 'forget-phones-button');
@@ -328,71 +366,113 @@ void main() {
     });
   });
 
-  group('the badge calls the phone (K20)', () {
-    Future<FakeBadgeLink> failed(WidgetTester tester, {int caps = PlayerState.allCapabilities}) async {
+  group('one tap, every way (K29)', () {
+    Future<(FakeBadgeLink, FakePhone)> tapped(WidgetTester tester, {int caps = PlayerState.allCapabilities}) async {
       final link = _badge()..playerState = PlayerState(capabilities: caps);
-      await pumpApp(tester, link, phone: _iPhone());
-      expect(_call, findsNothing); // not before the other way was tried
+      final phone = _iPhone();
+      await pumpApp(tester, link, phone: phone);
       await tapKey(tester, 'connect-sound-button');
-      await settle(tester, 13000);
-      return link;
+      return (link, phone);
     }
 
-    testWidgets('only after a failed try, only by a tap; it works', (tester) async {
-      final link = await failed(tester);
-      expect(link.commands, isEmpty);
-      await tapKey(tester, 'sound-call-button');
-      expect(link.commandWrites, <List<int>>[<int>[0x27]]);
-      link.pushAudioLink(const AudioLinkState(key: AudioKey.stored, page: AudioPage.calling, waitSeconds: 30));
+    testWidgets('the badge calls, and it works', (tester) async {
+      final (link, phone) = await tapped(tester);
+      expect(link.commandWrites, <List<int>>[_page]);
+      link.pushAudioLink(const AudioLinkState(
+          key: AudioKey.stored, audio: AudioConnection.connecting, page: AudioPage.calling, waitSeconds: 30));
       await settle(tester);
       expect(_waiting, findsOneWidget);
+      expect(_byBadge, findsOneWidget);
       link.pushStatus(status());
       await settle(tester);
       expect(_prompt, findsNothing);
+      await settle(tester, 20000);
+      expect(phone.calls, isEmpty);
+    });
+
+    testWidgets('no answer: iOS is asked at once, then the steps; Try again starts over', (tester) async {
+      final (link, phone) = await tapped(tester);
+      link.pushAudioLink(_noAnswer);
+      await settle(tester);
+      expect(phone.calls, <String>[_asked]);
+      expect(_byPhone, findsOneWidget);
+      await settle(tester, 13000);
+      expect(_path, findsOneWidget);
+      expect(link.commandWrites, hasLength(1));
+      await tapKey(tester, 'sound-retry-button');
+      expect(link.commandWrites, <List<int>>[_page, _page]);
+    });
+
+    testWidgets('refused with the value it had already: read, not waited for', (tester) async {
+      final link = _badge(const AudioLinkState(
+          key: AudioKey.stored, page: AudioPage.failed, result: AudioPageResult.tooSoon, waitSeconds: 9));
+      final phone = _iPhone();
+      await pumpApp(tester, link, phone: phone);
+      await tapKey(tester, 'connect-sound-button');
+      await settle(tester, 700);
+      expect(phone.calls, <String>[_asked]);
+    });
+
+    testWidgets('no word at all: 17 s, then iOS is asked', (tester) async {
+      final (_, phone) = await tapped(tester);
+      await settle(tester, 15500);
+      expect(phone.calls, isEmpty);
+      await settle(tester, 2000);
+      expect(phone.calls, <String>[_asked]);
+      expect(_waiting, findsOneWidget);
+    });
+
+    testWidgets('somebody is connecting already: it waits for that, and goes on if it fails', (tester) async {
+      final (link, phone) = await tapped(tester);
+      AudioLinkState busy(AudioConnection audio) => AudioLinkState(
+          key: AudioKey.stored, audio: audio, page: AudioPage.failed, result: AudioPageResult.audioBusy);
+      link.pushAudioLink(busy(AudioConnection.connecting));
+      await settle(tester, 3000);
+      expect(phone.calls, isEmpty);
+      expect(_waiting, findsOneWidget);
+      expect(_byBadge, findsNothing);
+      expect(find.text('A sound connection is being made.'), findsOneWidget);
+      link.pushAudioLink(busy(AudioConnection.none));
+      await settle(tester);
+      expect(phone.calls, <String>[_asked]);
+    });
+
+    testWidgets('an update: said, and nothing else is tried', (tester) async {
+      final (link, phone) = await tapped(tester);
+      link.pushAudioLink(const AudioLinkState(
+          key: AudioKey.stored, page: AudioPage.failed, result: AudioPageResult.updating));
+      await settle(tester);
+      expect(find.textContaining('The badge is updating'), findsOneWidget);
+      expect(phone.calls, isEmpty);
+      expect(_retry, findsOneWidget);
+    });
+
+    testWidgets('a badge that cannot call: iOS is asked at once', (tester) async {
+      final (link, phone) = await tapped(tester, caps: 0x1FF);
+      expect(phone.calls, <String>[_asked]);
+      expect(link.commandWrites, isEmpty);
+    });
+
+    testWidgets('Android that cannot connect sound itself: the badge still can', (tester) async {
+      final link = _badge();
+      final phone = FakePhone()..canSound = false;
+      await pumpApp(tester, link, phone: phone);
+      await tapKey(tester, 'connect-sound-button');
+      expect(link.commandWrites, <List<int>>[_page]);
+      link.pushAudioLink(_noAnswer);
+      await settle(tester);
+      expect(phone.calls, isEmpty);
+      expect(_instructions, findsWidgets);
     });
 
     testWidgets('the prompt leaves the modes and brightness in view (AC1)', (tester) async {
-      await failed(tester);
+      await tapped(tester);
+      await settle(tester, 30000);
+      expect(_retry, findsOneWidget);
       await tester.drag(find.byType(Scrollable).first, const Offset(0, 600)); // tapping may have scrolled
       await settle(tester);
-      expect(tester.getRect(_retry).top, tester.getRect(_call).top);
       expect(tester.getBottomLeft(find.byKey(const Key('brightness-slider'))).dy,
           lessThanOrEqualTo(tester.getTopLeft(find.byType(AppTabBar)).dy));
-    });
-
-    testWidgets('the phone does not answer', (tester) async {
-      final link = await failed(tester);
-      await tapKey(tester, 'sound-call-button');
-      link.pushAudioLink(const AudioLinkState(
-          key: AudioKey.stored, page: AudioPage.failed, result: AudioPageResult.noAnswer, waitSeconds: 15));
-      await settle(tester);
-      expect(find.text('This phone did not take the call from your badge.'), findsOneWidget);
-      expect(_path, findsOneWidget);
-    });
-
-    testWidgets('refused twice with the same value: read, not waited for', (tester) async {
-      final link = await failed(tester);
-      link.audioLink = const AudioLinkState(
-          key: AudioKey.stored, page: AudioPage.failed, result: AudioPageResult.tooSoon, waitSeconds: 9);
-      await tapKey(tester, 'sound-call-button');
-      await settle(tester, 700);
-      expect(find.textContaining('Wait 9 seconds'), findsOneWidget);
-      expect(_waiting, findsNothing);
-    });
-
-    testWidgets('no word at all: 17 s', (tester) async {
-      await failed(tester);
-      await tapKey(tester, 'sound-call-button');
-      await settle(tester, 15500);
-      expect(_waiting, findsOneWidget);
-      await settle(tester, 2000);
-      expect(_waiting, findsNothing);
-    });
-
-    testWidgets('not without its capability bit', (tester) async {
-      await failed(tester, caps: 0x1FF);
-      expect(_retry, findsOneWidget);
-      expect(_call, findsNothing);
     });
   });
 }

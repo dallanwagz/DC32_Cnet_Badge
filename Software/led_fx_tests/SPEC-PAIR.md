@@ -2,8 +2,8 @@
 
 2026-12-22. Pairing in the app makes a Bluetooth LE bond. Music needs a second one, Classic Bluetooth (BR/EDR, A2DP),
 which until now only the phone's Bluetooth settings could make. Cross-transport key derivation (CTKD) makes the Classic
-key out of the LE pairing, so one pairing can serve both. **The first runs on hardware (2026-12-22) are at the end**: the key is derived, the
-iPhone has not yet connected the sound with it. It must be harmless when it does nothing. Amends SPEC-BLE.md (I11, I18), SPEC-PLAYER.md (N1, N3, N4) and SPEC-APP.md
+key out of the LE pairing, so one pairing can serve both. **The runs on hardware (2026-12-22) are at the end**: on an iPhone the sound
+comes one second after pairing. It must be harmless when it does nothing. Amends SPEC-BLE.md (I11, I18), SPEC-PLAYER.md (N1, N3, N4) and SPEC-APP.md
 (AC1, AC4, AC5). Facts about the stack below were read in the ESP-IDF v4.4.5 source that Arduino core 2.0.12 is built from.
 
 ## Stack facts the rules rest on
@@ -19,6 +19,14 @@ iPhone has not yet connected the sound with it. It must be harmless when it does
   from the global `bte_appl_cfg` for every pairing, after the security request was answered.
 - F6 Classic pairing itself is not behind the 60 s window: Bluedroid confirms Just Works by itself, and the badge is discoverable and
   connectable whenever no audio is connected. That is how "choose FONY BITMAN in Settings" works. This was so before.
+- F7 ESP32-A2DP 1.7.4 calls the last phone by itself only after `start(name, true)` or `set_auto_reconnect(true)`. This sketch uses `start(name)`, so it
+  is off: nothing is called, and the last phone is not even recorded (`handle_connection_state` stores it only when it is on). Switched on, it calls
+  up to 1000 times without a pause, also after a lost link, and asks nobody about updates or pairings.
+- F8 A derived Classic key is stored and loaded at start exactly like a paired one (`btc_dm_auth_cmpl_evt`, `btc_in_fetch_bonded_devices`), so the badge can
+  call with it.
+- F9 One call takes 5.12 s when nobody answers (page timeout 8192 slots). While the badge calls, it cannot be called.
+- F10 When the called phone says it has no key any more, Bluedroid drops the stored one and pairs again by itself, once, on the same link (`btm_sec_auth_complete`). If that
+  fails with an authentication error, the bond is deleted.
 
 ## Security
 
@@ -57,19 +65,22 @@ iPhone has not yet connected the sound with it. It must be harmless when it does
 ## Protocol
 
 - K8 New characteristic AUDIO_LINK `3be3836b-8c57-4f88-8836-1d8f82cade6e`: read and notify, encrypted (value and CCCD), one value per connection:
-  `[0] version = 1, [1] key, [2] audio, [3] page, [4] page result, [5] seconds until the next page is allowed`.
+  `[0] version = 1, [1] key, [2] audio, [3] page, [4] page result, [5] seconds until the next page is allowed, [6] reconnecting`.
+  Byte 6 came with K25; firmware before it sends 6 bytes.
   Later layouts only append; a decoder rejects fewer than 6 bytes or version 0, ignores extra bytes, and reads an unknown value as 0.
   - key, about this phone: 0 unknown (no public identity address known), 1 no Classic key stored, 2 a Classic key is stored.
   - audio: 0 none, 1 connecting, 2 connected to this phone, 3 connected, but not to this phone as far as the badge can tell.
   - page, the badge calling this phone (K10): 0 none, 1 calling, 2 connected, 3 failed or refused; another phone's page shows as 0.
   - page result, with page 3: 0 none, 1 no public address, 2 audio is already connected or connecting, 3 too soon, 4 firmware update running,
     5 no answer or refused by the phone, 6 no Classic key for this phone.
+  - reconnecting: 1 while the badge calls this phone by itself or will do so again soon (K25), else 0. For another phone it is 0.
 - K9 Capability bits (N3): 8 AUDIO_LINK exists and one-step pairing is usable, 9 the page command. `0x3FF` in this firmware, `0xFF` with K4's feature
   off (then AUDIO_LINK still answers). A client also checks that the characteristic is there, because phones keep an old service table (G10).
-- K10 COMMAND `27`, one byte: the badge pages the phone that wrote it, once, to start the audio connection. **Only on this command, never by
-  itself.** Checked in this order: update running (4), audio connected or connecting (2), no public identity address (1), no Classic key (6), less than
+- K10 COMMAND `27`, one byte: the badge pages the phone that wrote it, once, to start the audio connection. The badge calls by
+  itself only as K25 says. Checked in this order: update running (4), audio connected or connecting (2), no public identity address (1), no Classic key (6), less than
   30 s since the last page of any phone (3). A page that has not led to a connection in 15 s has failed (5), as has one that
-  ends in "disconnected". A refusal does not restart the 30 s.
+  ends in "disconnected". A refusal does not restart the 30 s. Calls of K25 do not count for the 30 s. If the badge is just calling this phone by itself,
+  the command takes that call over instead of being refused with (2).
 - K11 AUDIO_LINK notifies on every change except of byte 5 alone.
 
 ## Firmware
@@ -82,9 +93,34 @@ iPhone has not yet connected the sound with it. It must be harmless when it does
 - K14 Log lines, prefix `[pair]`, on the debug serial: feature on or off; request granted (with or without the audio key, and why not) or refused; each key type received;
   identity address and type; LE pairing done or failed with its reason; Classic key stored, derived or paired; Classic links and authentication;
   Classic page scan and discoverable on or off, as the stack last set them; the result of each LE bond removal; the reset reason at start (`[boot]`);
-  A2DP state with the address and who started it (`badge page`, `badge reconnect`, `phone`); page started, refused, failed; bonds removed. Addresses are printed, never keys.
+  A2DP state with the address and who started it (`badge page`, `badge reconnect`, `phone`); page started, refused, failed; every call of K25 and how it ended; bonds removed. Addresses are printed, never keys.
 - K15 Callbacks only hand over (I14); decisions, bond lookups and pages run in loop(). The exception is the grant: it is answered in the callback, so
   it uses values loop() prepared, plus the count of Classic bonds, read there.
+
+## After a start: the badge calls the last phone
+
+- K25 After every start the badge calls the phone that had audio last, as a speaker does. Five calls at most: the first 2 s after the start, the next ones 3, 5, 10 and 15 s after
+  the end of the one before, which is about a minute when nobody answers (F9). No call begins later than 75 s after the start. The pauses let a phone call the badge.
+  Only after a start, not when a link is lost (*open:* a phone that walks away and comes back still has to be asked).
+- K26 The phone is recorded by the badge itself, in flash (`ledfx`/`lastphone`), when its audio connects, and only when it changed; not during an update.
+  With none recorded, as at the first start with this firmware, a single stored Classic key names the phone; with several nobody is called. A phone without a stored
+  Classic key is never called, so a call never begins as a new pairing. *Rejected:* the library's own reconnect (F7), because of its 1000 tries and
+  because it cannot be held back for K5 and updates.
+- K27 It ends for good when audio connects, whoever began it and whichever phone it is; when an update runs; when a pad opens the pairing window; with "Forget all phones", which also
+  removes the recorded phone; with command 27, also a refused one; and when the phone refuses the key. A call that is under way cannot be taken back, it ends by itself. While
+  another connection is being made, or during an offered pairing (K5), the next call waits.
+- K28 *Known weakness, not new:* F10 means that a device which pretends to be the recorded phone and answers the call can pair without anybody's consent.
+  It can do the same today by calling the badge (F6). A phone that has forgotten the badge may show a pairing question once; after a refusal it is not called again before the next start, and not then either once the stack has deleted the key.
+
+- K31 A call that reaches the stack just after another phone connected is turned down with "disconnected" for the phone that was to be called (`btc_av_state_opened_handler`).
+  That event must not touch the live connection, so the badge drops a "disconnected" that is not about the connected phone. The event handler only counts it; loop() prints it.
+- K32 An update and a call exclude each other. BEGIN is admitted in the OTA task, which can interrupt loop() anywhere, so "is an update running?" and what follows from
+  the answer are one step: loop() holds a lock (`otasvc::Gate`) while it looks and begins a call (K10, K25) or records the phone (K26), and the OTA task takes the same lock to
+  admit a BEGIN. Whoever comes first wins: either the call is known to the update, or the update to the call. The lock is held only to hand the call to the stack, or for one
+  small flash write, never for the call itself.
+  - BEGIN ends the calls of K25 for good (K27), and 27 is refused (4). The phone of K26 is recorded after the update, if it did not end in a restart.
+  - A call that is already running cannot be taken back: the stack ignores a disconnect while it connects (`btc_av_state_opening_handler`). So the update is admitted at once but waits in
+    PREPARING until the call has ended, however it ends, and at most 16 s (SPEC-OTA G16). No flash is erased and no data flows while the badge calls.
 
 ## App
 
@@ -92,8 +128,14 @@ iPhone has not yet connected the sound with it. It must be harmless when it does
   shown ("Connecting sound…") for at most 12 s; STATUS audio ends it with success (AC3). Then the instructions of AC1/AC4 appear, unchanged.
   With key 0 or 1 on an iPhone there is no wait: nothing could come of it. Should AUDIO_LINK then say key 2 while there is no audio, the one try
   by itself is made at that moment, unless the person skipped the step or tried something else.
-- K17 It does not try by itself on later connections: that would pull the sound from headphones in use. The Live prompt then has a
-  "Connect sound" button, which tries the same way; after a failed try the instructions show, with "Try again".
+- K17 It does not try by itself on later connections: that would pull the sound from headphones in use. The badge's own calls after a start (K25) are the one exception,
+  made by the badge, as every speaker does. The Live prompt then has a "Connect sound" button; after a failed try the instructions show, with "Try again".
+- K29 One tap on either button uses every way there is, one after the other. First, with bit 9 and key 2, the badge calls this phone (27): the badge has the key, and being called by a known
+  speaker is what phones expect; no system question follows. The iPhone way of K18 is only known to work on the connection that pairs (KH2, KH4), and iOS never says whether it did anything.
+  If the call fails or is refused, or after 17 s, the phone's own way (K18, K19) follows at once without another tap, and only then the instructions. Two answers are different: "update running" ends the
+  try and is said; "audio is being connected" waits for that connection.
+- K30 The prompt says what is going on: that the badge is calling this phone by itself (byte 6; the button stays), that a sound connection is being made (audio 1), during a try whether the badge calls or
+  the phone is asked, and otherwise that music needs a second connection.
 - K18 iPhone: the connection that pairs is already made with `CBConnectPeripheralOptionEnableTransportBridgingKey`: every connection from the
   Connect screen to a badge that is new to the app, or that the person chose. flutter_reactive_ble cannot pass connect options, so its iOS half is vendored with
   that one change (`badge_app/third_party`). Connections to the remembered badge do not carry it (K17). *Cost:* an iPhone that still has a Classic key
@@ -104,7 +146,7 @@ iPhone has not yet connected the sound with it. It must be harmless when it does
   questions follow (SR8): on API 37+ associate through the Companion Device Manager (needed for `connect()`), `createBond(TRANSPORT_BREDR)` if there is no
   Classic key, `connect()`. Before API 37 `createBond()`; if the phone refuses because LE is bonded already, the instructions show at once, without an association
   that would gain nothing.
-- K20 With bit 9, key 2 and a failed try, a quiet button "Let the badge call this phone" sends 27. A tap, never automatic. Its failure is said in one line.
+- K20 (replaced by K29) The separate button "Let the badge call this phone" is gone; 27 is still only sent after a tap.
 - K21 Without bit 8 everything is as before.
 - K22 Losing the link, leaving the app or skipping ends a try. A late answer of an ended try changes nothing.
 
@@ -112,10 +154,10 @@ iPhone has not yet connected the sound with it. It must be harmless when it does
 
 - KV1 key mask: offered 0x0B, not offered 0x03.
 - KV2 offer (usable, window open, bonds 0, audio idle, no failure) = yes; each one changed alone = no.
-- KV3 AUDIO_LINK {key 2, audio none, no page, wait 0} = `01 02 00 00 00 00`.
-- KV4 {key 2, audio 1, page calling, wait 30} = `01 02 01 01 00 1E`.
-- KV5 {key 1, page failed, result 6, wait 0} = `01 01 00 03 06 00`.
-- KV6 decode `01 02 00 03 05 0F AA` = key 2, page failed, no answer, 15 s; `01 09 09 09 09 00` = all 0; `00 02 00 00 00 00` and 5 bytes are rejected.
+- KV3 AUDIO_LINK {key 2, audio none, no page, wait 0} = `01 02 00 00 00 00 00`; reconnecting: `01 02 00 00 00 00 01`.
+- KV4 {key 2, audio 1, page calling, wait 30} = `01 02 01 01 00 1E 00`.
+- KV5 {key 1, page failed, result 6, wait 0} = `01 01 00 03 06 00 00`.
+- KV6 decode `01 02 00 03 05 0F` (older firmware) = key 2, page failed, no answer, 15 s, not reconnecting; an eighth byte is ignored, a seventh other than 1 is 0; `01 09 09 09 09 00` = all 0; `00 02 00 00 00 00` and 5 bytes are rejected.
 - KV7 PLAYER of this firmware, timer off = `01 FF 03 00 00 00 00 00 00 00`.
 - KV8 command `27` is accepted, `27 00` is not.
 - KV9 page at t: a second at t+29999 is refused (3), at t+30000 allowed; no connection by t+15000 = failed (5). Both also across the wrap of the clock.
@@ -123,6 +165,10 @@ iPhone has not yet connected the sound with it. It must be harmless when it does
 - KV11 a link that needs 6 s is waited for and asked again; one that never closes: gave up within 40 s, the bonds removed all the same.
 - KV12 a bond that stays, or a count that cannot be read: three rounds, then "failed", never "done"; the other kind is still removed.
 - KV13 a link that appears between the removal and the look starts another round.
+- KV14 reconnect, nobody answers, each call 5.12 s: calls at 2.0, 10.1, 20.2, 35.4 and 55.5 s, then "gave up" at 60.6 s. Also across the wrap of the clock.
+- KV15 a call without any answer from the stack counts as failed after 15 s; no call begins after 75 s.
+- KV16 audio of any phone, an update, a refused key or a stop ends it, waiting or calling, and nothing follows; a pairing or a connection being made only delays the next call.
+- KV17 BEGIN during a call: SPEC-OTA G16.
 
 ## Review (2026-12-22, Gemma 4 31B through `harness`; GPT-6 was out of credit and Gemini out of quota)
 
@@ -142,3 +188,11 @@ iPhone has not yet connected the sound with it. It must be harmless when it does
   The option was then only on a second connection, made after pairing. Hence K18 and the later try in K16. Whether that is enough is not known yet.
 - KH3 The fix was reviewed by GPT-6 through `harness`. Taken: Classic could be opened by one task in the instant another closed it (K5); the
   badge now looks again after opening.
+- KH4 Build 10: forgetting was complete, without a restart. Pairing gave "Classic key stored", "Classic link up" and audio, started by the phone, one second after pairing. K18 works.
+- KH5 Build 11: after the restart of an update the iPhone came back over LE, but audio stayed away for at least 18 minutes, until the owner pressed a button in the app (which one is not known).
+  Cause, from the sources: the badge never calls anybody after a start (F7), the iPhone does not do it either, and the app keeps out of it on purpose (K17). The forget and the derived key have no
+  part in it (F8). Hence K25 to K30.
+- KH6 K25 to K31 were reviewed by GPT-6 through `harness` before any hardware run. Taken: K31; command 27 ends the badge's own calls also when it is refused; a phone whose audio
+  came and went at once is recorded too; the card no longer says "calling this phone" after the badge refused to.
+- KH7 Build 12-3305483: after the restart of an update and after a power cycle the badge called the phone, and audio connected on call 1 of 5, 4 to 6 s after the start. K25 works.
+  Not run yet: one tap after "gave up", the pairing window during the calls, and K32, which came later from a second review by GPT-6.
