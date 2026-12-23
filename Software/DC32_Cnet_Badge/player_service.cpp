@@ -45,6 +45,7 @@ BLECharacteristic *playerChar = NULL, *nowChar = NULL, *frameChar = NULL;
 BLE2902 *playerCccd = NULL, *nowCccd = NULL, *frameCccd = NULL;
 
 // loop() only
+uint32_t capabilities = 0;
 player::SleepTimer timer;
 player::FrameScheduler frames;
 player::NowPlaying nowPlaying = {};
@@ -54,62 +55,6 @@ Link *findLink(uint16_t connId) {  // call with mux held
     if (links[i].used && links[i].connId == connId) return &links[i];
   }
   return NULL;
-}
-
-// Bluetooth task. Runs after the BLE library has handled the event.
-void gattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param) {
-  if (event == ESP_GATTS_CONNECT_EVT) {
-    portENTER_CRITICAL(&mux);
-    gattsIf = gatts_if;
-    Link *l = findLink(param->connect.conn_id);
-    for (int i = 0; l == NULL && i < player::MAX_LINKS; ++i) {
-      if (!links[i].used) l = &links[i];
-    }
-    if (l != NULL) {
-      Link fresh = { true, param->connect.conn_id, MIN_MTU, false, 0, 0 };
-      *l = fresh;
-    }
-    portEXIT_CRITICAL(&mux);
-  } else if (event == ESP_GATTS_DISCONNECT_EVT) {
-    portENTER_CRITICAL(&mux);
-    Link *l = findLink(param->disconnect.conn_id);
-    if (l != NULL) l->used = false;
-    portEXIT_CRITICAL(&mux);
-  } else if (event == ESP_GATTS_MTU_EVT) {
-    portENTER_CRITICAL(&mux);
-    Link *l = findLink(param->mtu.conn_id);
-    if (l != NULL) l->mtu = param->mtu.mtu;
-    portEXIT_CRITICAL(&mux);
-  } else if (event == ESP_GATTS_CONGEST_EVT) {
-    portENTER_CRITICAL(&mux);
-    Link *l = findLink(param->congest.conn_id);
-    if (l != NULL) l->congested = param->congest.congested;
-    portEXIT_CRITICAL(&mux);
-  } else if (event == ESP_GATTS_CONF_EVT) {
-    // A notification can still fail after the send call accepted it: queue the value again (NA14).
-    // "Congested" means it was taken, and the next one must wait.
-    if (param->conf.status == ESP_GATT_OK || param->conf.status == ESP_GATT_CONGESTED) return;
-    uint8_t bit = param->conf.handle == playerChar->getHandle() ? SUB_PLAYER
-                : param->conf.handle == nowChar->getHandle() ? SUB_NOW : 0;
-    portENTER_CRITICAL(&mux);
-    Link *l = findLink(param->conf.conn_id);
-    if (l != NULL) l->pending |= l->subs & bit;
-    portEXIT_CRITICAL(&mux);
-  } else if (event == ESP_GATTS_WRITE_EVT && !param->write.is_prep && param->write.len == 2) {
-    // An encrypted CCCD only gets here from an encrypted link: the stack checks its permission first
-    uint8_t bit = param->write.handle == playerCccd->getHandle() ? SUB_PLAYER
-                : param->write.handle == nowCccd->getHandle() ? SUB_NOW
-                : param->write.handle == frameCccd->getHandle() ? SUB_FRAME : 0;
-    if (bit == 0) return;
-    bool on = param->write.value[0] & 1;
-    portENTER_CRITICAL(&mux);
-    Link *l = findLink(param->write.conn_id);
-    if (l != NULL) {
-      l->subs = on ? l->subs | bit : l->subs & ~bit;
-      l->pending = on ? l->pending | bit : l->pending & ~bit;
-    }
-    portEXIT_CRITICAL(&mux);
-  }
 }
 
 bool sendTo(const Link &l, esp_gatt_if_t gatts, BLECharacteristic *chr, uint8_t *data, size_t len) {
@@ -179,7 +124,7 @@ void updatePlayer(uint32_t now, bool lightsOff) {
   static uint32_t notifiedAt = 0;
   static uint8_t value[player::STATE_LEN] = {};
 
-  player::State s = { player::CAPABILITIES, (uint8_t)timer.state(), timer.secondsLeft(now), timer.minutesSet(),
+  player::State s = { capabilities, (uint8_t)timer.state(), timer.secondsLeft(now), timer.minutesSet(),
     lightsOff };
   uint8_t next[player::STATE_LEN];
   player::encodeState(s, next);
@@ -236,7 +181,64 @@ void updateNowPlaying(uint32_t now, bool sourceConnected) {
 
 }  // namespace
 
-void begin(BLEService *service) {
+// Bluetooth task. Runs after the BLE library has handled the event.
+void gattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param) {
+  if (event == ESP_GATTS_CONNECT_EVT) {
+    portENTER_CRITICAL(&mux);
+    gattsIf = gatts_if;
+    Link *l = findLink(param->connect.conn_id);
+    for (int i = 0; l == NULL && i < player::MAX_LINKS; ++i) {
+      if (!links[i].used) l = &links[i];
+    }
+    if (l != NULL) {
+      Link fresh = { true, param->connect.conn_id, MIN_MTU, false, 0, 0 };
+      *l = fresh;
+    }
+    portEXIT_CRITICAL(&mux);
+  } else if (event == ESP_GATTS_DISCONNECT_EVT) {
+    portENTER_CRITICAL(&mux);
+    Link *l = findLink(param->disconnect.conn_id);
+    if (l != NULL) l->used = false;
+    portEXIT_CRITICAL(&mux);
+  } else if (event == ESP_GATTS_MTU_EVT) {
+    portENTER_CRITICAL(&mux);
+    Link *l = findLink(param->mtu.conn_id);
+    if (l != NULL) l->mtu = param->mtu.mtu;
+    portEXIT_CRITICAL(&mux);
+  } else if (event == ESP_GATTS_CONGEST_EVT) {
+    portENTER_CRITICAL(&mux);
+    Link *l = findLink(param->congest.conn_id);
+    if (l != NULL) l->congested = param->congest.congested;
+    portEXIT_CRITICAL(&mux);
+  } else if (event == ESP_GATTS_CONF_EVT) {
+    // A notification can still fail after the send call accepted it: queue the value again (NA14).
+    // "Congested" means it was taken, and the next one must wait.
+    if (param->conf.status == ESP_GATT_OK || param->conf.status == ESP_GATT_CONGESTED) return;
+    uint8_t bit = param->conf.handle == playerChar->getHandle() ? SUB_PLAYER
+                : param->conf.handle == nowChar->getHandle() ? SUB_NOW : 0;
+    portENTER_CRITICAL(&mux);
+    Link *l = findLink(param->conf.conn_id);
+    if (l != NULL) l->pending |= l->subs & bit;
+    portEXIT_CRITICAL(&mux);
+  } else if (event == ESP_GATTS_WRITE_EVT && !param->write.is_prep && param->write.len == 2) {
+    // An encrypted CCCD only gets here from an encrypted link: the stack checks its permission first
+    uint8_t bit = param->write.handle == playerCccd->getHandle() ? SUB_PLAYER
+                : param->write.handle == nowCccd->getHandle() ? SUB_NOW
+                : param->write.handle == frameCccd->getHandle() ? SUB_FRAME : 0;
+    if (bit == 0) return;
+    bool on = param->write.value[0] & 1;
+    portENTER_CRITICAL(&mux);
+    Link *l = findLink(param->write.conn_id);
+    if (l != NULL) {
+      l->subs = on ? l->subs | bit : l->subs & ~bit;
+      l->pending = on ? l->pending | bit : l->pending & ~bit;
+    }
+    portEXIT_CRITICAL(&mux);
+  }
+}
+
+void begin(BLEService *service, uint32_t caps) {
+  capabilities = caps;
   playerChar = service->createCharacteristic(PLAYER_UUID,
     BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   playerChar->setAccessPermissions(ESP_GATT_PERM_READ);
@@ -256,12 +258,12 @@ void begin(BLEService *service) {
   // Valid values before the first read
   updatePlayer(millis(), false);
   updateNowPlaying(millis(), false);
-  BLEDevice::setCustomGattsHandler(gattsEvent);
 }
 
-void queueCommand(const uint8_t *data, size_t len) {
+void queueCommand(uint16_t connId, const uint8_t *data, size_t len) {
   player::Command c;
   if (!player::parseCommand(data, len, &c)) return;
+  c.connId = connId;
   portENTER_CRITICAL(&mux);
   commands.push(c);
   portEXIT_CRITICAL(&mux);

@@ -26,7 +26,9 @@ PLAYER byte that says the idle lights are off (VA12).
   (0x25, 0x26). This firmware reports `0x0000001F`. Unknown bits are ignored. **No PLAYER characteristic means no
   capabilities.** A later feature takes the next bit. A client uses a feature only when its bit is set, and never
   infers one from the firmware build.
+  Bits 8 and 9: SPEC-PAIR K9.
 - N4 COMMAND (amends P6 of SPEC-BLE.md): the first byte is the command, and the length must be exact.
+  0x27 (the badge calls the phone, for sound): SPEC-PAIR K10.
 
   | bytes | command |
   |---|---|

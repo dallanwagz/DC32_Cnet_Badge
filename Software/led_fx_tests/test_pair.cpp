@@ -1,0 +1,284 @@
+// Host tests for one-step audio pairing (SPEC-PAIR.md)
+#include "badge_pair.h"
+#include "badge_player.h"
+#include <stdio.h>
+#include <string.h>
+
+using namespace pairing;
+
+static int gPass = 0, gFail = 0;
+static const char *gTest = "";
+#define CHECK(c, msg) \
+  do { if (c) ++gPass; else { ++gFail; printf("FAIL %s line %d: %s\n", gTest, __LINE__, msg); } } while (0)
+
+static size_t hex(const char *s, uint8_t *out) {
+  size_t n = 0;
+  unsigned v;
+  int used;
+  while (sscanf(s, " %2x%n", &v, &used) == 1) { out[n++] = (uint8_t)v; s += used; }
+  return n;
+}
+static bool eqHex(const uint8_t *d, size_t len, const char *want) {
+  uint8_t w[64];
+  return hex(want, w) == len && memcmp(d, w, len) == 0;
+}
+static bool encodes(uint8_t key, uint8_t audio, uint8_t page, uint8_t result, uint8_t wait, const char *want) {
+  const AudioLink a = { key, audio, page, result, wait };
+  uint8_t out[AUDIO_LINK_LEN];
+  encodeAudioLink(a, out);
+  return eqHex(out, sizeof(out), want);
+}
+static bool decodes(const char *s, AudioLink *out) {
+  uint8_t in[16];
+  size_t n = hex(s, in);
+  return decodeAudioLink(in, n, out);
+}
+
+static void offer() {
+  gTest = "KV1/KV2 offer";
+  const OfferInputs good = { true, true, false, 0, 0, true };
+  CHECK(offerAudioKey(good) == OFFER_YES, "all conditions hold");
+  CHECK(keysFor(OFFER_YES) == 0x0B, "KV1 offered");
+  for (int o = OFFER_OFF; o <= OFFER_AUDIO_BUSY; ++o) {
+    CHECK(keysFor((Offer)o) == 0x03, "KV1 not offered");
+    CHECK(strstr(offerText((Offer)o), "with the audio key") == NULL, "the log says so");
+  }
+  // Exhaustive: exactly one of all combinations offers the key
+  int offers = 0;
+  for (int m = 0; m < 16; ++m) {
+    for (int bonds = -1; bonds <= 2; ++bonds) {
+      for (int links = 0; links <= 2; ++links) {
+        const OfferInputs in = { (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, bonds, links, (m & 8) != 0 };
+        if (offerAudioKey(in) != OFFER_YES) continue;
+        ++offers;
+        CHECK(in.usable && in.windowOpen && !in.failed && bonds == 0 && links == 0 && in.audioIdle, "only when all hold");
+      }
+    }
+  }
+  CHECK(offers == 1, "KV2 one combination");
+  OfferInputs in = good;
+  in.classicBonds = -1;
+  CHECK(offerAudioKey(in) == OFFER_HAS_BOND, "an unreadable bond list counts as a bond");
+
+  gTest = "K4 SDK";
+  uint8_t cfg[SDK_CONFIG_LEN];
+  hex("0D 04 0F 0F 10 07 00 00", cfg);
+  CHECK(knownSdkConfig(cfg), "the pinned one");
+  for (size_t i = 0; i < SDK_CONFIG_LEN; ++i) {
+    cfg[i] ^= 1;
+    CHECK(!knownSdkConfig(cfg), "any other byte");
+    cfg[i] ^= 1;
+  }
+}
+
+static void offerEnds() {
+  gTest = "K5 end";
+  const uint8_t phone[6] = { 1, 2, 3, 4, 5, 6 }, other[6] = { 6, 5, 4, 3, 2, 1 };
+  CHECK(endsOffer(phone, phone, false) && endsOffer(phone, phone, true), "its own phone");
+  CHECK(!endsOffer(other, phone, true), "a known phone coming back does not reopen Classic");
+  CHECK(endsOffer(other, phone, false), "an address of no link is the pairing's");
+}
+
+static void value() {
+  gTest = "KV3..KV6 AUDIO_LINK";
+  CHECK(encodes(KEY_STORED, AUDIO_NONE, PAGE_NONE, 0, 0, "01 02 00 00 00 00"), "KV3");
+  CHECK(encodes(KEY_STORED, AUDIO_CONNECTING, PAGE_CALLING, 0, 30, "01 02 01 01 00 1E"), "KV4");
+  CHECK(encodes(KEY_NONE, AUDIO_NONE, PAGE_FAILED, RESULT_NO_KEY, 0, "01 01 00 03 06 00"), "KV5");
+  AudioLink a;
+  CHECK(decodes("01 02 00 03 05 0F AA", &a) && a.key == KEY_STORED && a.page == PAGE_FAILED &&
+    a.result == RESULT_NO_ANSWER && a.waitSeconds == 15, "KV6 longer");
+  CHECK(decodes("01 09 09 09 09 00", &a) && !a.key && !a.audio && !a.page && !a.result, "KV6 unknown values");
+  CHECK(!decodes("00 02 00 00 00 00", &a) && !decodes("01 02 00 00 00", &a), "KV6 rejected");
+
+  gTest = "K11 notify";
+  const uint8_t was[AUDIO_LINK_LEN] = { 1, 2, 0, 0, 0, 30 };
+  for (int i = 0; i < AUDIO_LINK_LEN; ++i) {
+    uint8_t now[AUDIO_LINK_LEN];
+    memcpy(now, was, sizeof(now));
+    now[i]++;
+    CHECK(worthNotifying(was, now) == (i != 5), "every byte but the countdown");
+  }
+
+  gTest = "K8 audio";
+  const uint8_t me[6] = { 1, 2, 3, 4, 5, 6 }, other[6] = { 1, 2, 3, 4, 5, 7 };
+  CHECK(audioFor(false, false, true, me, me) == AUDIO_NONE, "none, whoever was last");
+  CHECK(audioFor(false, true, true, me, me) == AUDIO_CONNECTING, "connecting");
+  CHECK(audioFor(true, false, true, me, me) == AUDIO_THIS_PHONE, "this phone");
+  CHECK(audioFor(true, false, true, me, other) == AUDIO_OTHER, "another");
+  CHECK(audioFor(true, false, false, me, me) == AUDIO_OTHER, "not known to be this one");
+
+  gTest = "KV7/KV8 player";
+  const player::State st = { player::CAPABILITIES, player::SLEEP_OFF, 0, 0, false };
+  uint8_t p[player::STATE_LEN];
+  player::encodeState(st, p);
+  CHECK(eqHex(p, sizeof(p), "01 FF 03 00 00 00 00 00 00 00"), "KV7");
+  CHECK((player::CAPABILITIES & ~player::CAP_PAIRING) == 0xFF, "K9 with the feature off");
+  player::Command c;
+  const uint8_t page[] = { 0x27, 0 };
+  CHECK(player::parseCommand(page, 1, &c) && c.op == player::OP_AUDIO_PAGE, "KV8 exact length");
+  CHECK(!player::parseCommand(page, 2, &c), "KV8 longer");
+}
+
+static const PageInputs OK = { false, true, true, true };
+
+static AudioLink shown(const Pager &p, uint32_t now, uint16_t conn) {
+  AudioLink a = {};
+  p.show(now, conn, &a);
+  return a;
+}
+
+static void pageFrom(uint32_t t) {
+  gTest = "K10 page";
+  Pager p;
+  CHECK(shown(p, t, 1).page == PAGE_NONE && shown(p, t, 1).waitSeconds == 0, "nothing yet");
+  CHECK(p.request(t, 1, OK) == RESULT_NONE && p.calling(), "the first one runs");
+  CHECK(shown(p, t, 1).page == PAGE_CALLING && shown(p, t, 1).waitSeconds == 30, "shown to its phone");
+  CHECK(shown(p, t, 2).page == PAGE_NONE && shown(p, t, 2).waitSeconds == 30, "another sees only the wait");
+  CHECK(p.request(t + 10, 2, OK) == RESULT_AUDIO_BUSY && shown(p, t + 10, 1).page == PAGE_CALLING, "one at a time");
+  CHECK(!p.tick(t + 14999) && p.calling(), "still in time");
+  CHECK(p.tick(t + 15000) && !p.calling(), "KV9 out of time");
+  CHECK(!p.tick(t + 15001), "said once");
+  CHECK(shown(p, t + 15001, 1).page == PAGE_FAILED && shown(p, t + 15001, 1).result == RESULT_NO_ANSWER, "failed");
+  CHECK(p.request(t + 29999, 1, OK) == RESULT_TOO_SOON, "KV9 too soon");
+  CHECK(shown(p, t + 29999, 1).waitSeconds == 1, "rounded up");
+  p.tick(t + 30000);
+  CHECK(p.request(t + 30000, 1, OK) == RESULT_NONE, "KV9 a refusal does not restart the 30 s");
+  p.connected();
+  CHECK(!p.calling() && shown(p, t + 30100, 1).page == PAGE_CONNECTED, "connected");
+  CHECK(!p.tick(t + 50000), "a page that worked does not time out");
+  CHECK(!p.ended() && shown(p, t + 50000, 1).page == PAGE_NONE, "the music went: not a failed page");
+  CHECK(p.request(t + 60000, 1, OK) == RESULT_NONE && p.ended(), "refused by the phone");
+  CHECK(shown(p, t + 60100, 1).result == RESULT_NO_ANSWER, "reason");
+  p.forget(1);
+  CHECK(shown(p, t + 60200, 1).page == PAGE_NONE, "a new link with an old number starts clean");
+  CHECK(shown(p, t + 60200, 1).waitSeconds > 0, "but the wait is the badge's");
+}
+
+static void page() {
+  pageFrom(1000);
+  pageFrom(0);
+  pageFrom(0xFFFFFFFFu - 14000u);  // KV9 across the wrap
+  pageFrom(0xFFFFFFFFu - 29000u);
+
+  gTest = "K10 order";
+  // Everything wrong at once; put right one after the other
+  PageInputs in = { true, false, false, false };
+  Pager p;
+  CHECK(p.request(0, 1, in) == RESULT_UPDATING, "update first");
+  in.updating = false;
+  CHECK(p.request(0, 1, in) == RESULT_AUDIO_BUSY, "then audio");
+  in.audioIdle = true;
+  CHECK(p.request(0, 1, in) == RESULT_NO_ADDRESS, "then the address");
+  in.identityKnown = true;
+  CHECK(p.request(0, 1, in) == RESULT_NO_KEY, "then the key");
+  in.keyStored = true;
+  CHECK(p.request(0, 1, in) == RESULT_NONE, "refusals started no wait");
+
+  gTest = "K10 long after";
+  p.ended();
+  for (uint32_t t = 0; t < 0xF0000000u; t += 0x08000000u) p.tick(t);
+  CHECK(p.request(100, 1, OK) == RESULT_NONE, "seven weeks later the clock is not mistaken for too soon");
+
+  gTest = "K14 who";
+  CHECK(!strcmp(startedBy(true, true, 0), "badge page"), "page");
+  CHECK(!strcmp(startedBy(false, true, 11999), "badge reconnect"), "library");
+  CHECK(!strcmp(startedBy(false, true, 12000), "phone") && !strcmp(startedBy(false, false, 0), "phone"), "phone");
+}
+
+// A badge whose bonds go away when they are told to, unless `stuck`; the links close `closeMs` after they are told to
+struct Badge {
+  ForgetInputs in;
+  uint32_t closeMs;
+  bool stuckLe, stuckClassic;
+  int closes, le, classic;
+  bool closedBeforeLe, leBeforeClassic;
+  uint32_t endedAfter;
+};
+static ForgetStep runForget(Badge &b, uint32_t t0, uint32_t limit = 60000) {
+  Forgetter f;
+  f.start(t0);
+  bool closing = false;
+  uint32_t closeAt = 0, quietSince = 0;
+  for (uint32_t t = 0; t <= limit; t += 50) {
+    if (closing && t - closeAt >= b.closeMs && (b.in.leLinks || b.in.classicLinks || !b.in.audioIdle)) {
+      b.in.leLinks = b.in.classicLinks = 0;
+      b.in.audioIdle = true;
+      quietSince = t;
+    }
+    const ForgetStep s = f.tick(t0 + t, b.in);
+    if (s == FORGET_CLOSE) {
+      ++b.closes;
+      if (!closing) closeAt = t;
+      closing = true;
+    } else if (s == FORGET_REMOVE_LE) {
+      ++b.le;
+      b.closedBeforeLe = b.in.leLinks == 0 && b.in.classicLinks == 0 && b.in.audioIdle && t - quietSince >= FORGET_SETTLE_MS;
+      if (!b.stuckLe) b.in.leBonds = 0;
+    } else if (s == FORGET_REMOVE_CLASSIC) {
+      ++b.classic;
+      b.leBeforeClassic = b.in.leBonds == 0;
+      if (!b.stuckClassic) b.in.classicBonds = 0;
+    } else if (s != FORGET_NOTHING) {
+      b.endedAfter = t;
+      CHECK(!f.running(), "over");
+      CHECK(f.tick(t0 + t + 50, b.in) == FORGET_NOTHING, "nothing after the end");
+      return s;
+    }
+  }
+  return FORGET_NOTHING;
+}
+
+static void forget() {
+  gTest = "KV10 forget";
+  const uint32_t starts[] = { 0, 1000, 0xFFFFFFFFu - 200u };  // also across the wrap
+  for (uint32_t t0 : starts) {
+    Badge b = { { 1, 1, false, 2, 4 }, 400, false, false, 0, 0, 0, false, false, 0 };
+    CHECK(runForget(b, t0) == FORGET_DONE, "done");
+    CHECK(b.closes == 1 && b.le == 1 && b.classic == 1, "each step once");
+    CHECK(b.closedBeforeLe && b.leBeforeClassic, "links, then LE, then Classic");
+    CHECK(b.endedAfter < 1500, "quick");
+  }
+  gTest = "KV10 nothing to forget";
+  Badge none = { { 0, 0, true, 0, 0 }, 0, false, false, 0, 0, 0, false, false, 0 };
+  CHECK(runForget(none, 5) == FORGET_DONE && none.closes == 1 && none.le == 0 && none.classic == 0, "only closes");
+
+  gTest = "KV11 slow link";
+  Badge slow = { { 1, 0, true, 1, 0 }, 6000, false, false, 0, 0, 0, false, false, 0 };
+  CHECK(runForget(slow, 0) == FORGET_DONE && slow.closes >= 6 && slow.closedBeforeLe, "waits and asks again");
+
+  gTest = "KV11 link that never ends";
+  Badge never = { { 1, 0, true, 1, 1 }, 1000000, false, false, 0, 0, 0, false, false, 0 };
+  CHECK(runForget(never, 0) == FORGET_GAVE_UP, "gives up");
+  CHECK(never.in.leBonds == 0 && never.in.classicBonds == 0, "but the bonds are gone");
+  CHECK(never.endedAfter <= 40000, "in time for the update's health check");
+
+  gTest = "KV12 bonds that stay";
+  for (int which = 0; which < 2; ++which) {
+    Badge b = { { 0, 0, true, 1, 1 }, 0, which == 0, which == 1, 0, 0, 0, false, false, 0 };
+    CHECK(runForget(b, 0) == FORGET_GAVE_UP, "never says done");
+    CHECK((which == 0 ? b.le : b.classic) == FORGET_ROUNDS, "three tries");
+    CHECK((which == 0 ? b.in.classicBonds : b.in.leBonds) == 0, "the other kind is still removed");
+  }
+  Badge unread = { { 0, 0, true, -1, 0 }, 0, true, false, 0, 0, 0, false, false, 0 };
+  CHECK(runForget(unread, 0) == FORGET_GAVE_UP, "a count that cannot be read is not zero");
+
+  gTest = "KV13 a phone comes back in between";
+  Forgetter f;
+  ForgetInputs in = { 0, 0, true, 1, 0 };
+  f.start(0);
+  CHECK(f.tick(0, in) == FORGET_CLOSE && f.tick(50, in) == FORGET_NOTHING && f.tick(400, in) == FORGET_REMOVE_LE, "up to the removal");
+  in.leLinks = 1;
+  in.leBonds = 0;
+  CHECK(f.tick(450, in) == FORGET_NOTHING && f.running(), "a new round, not done");
+  CHECK(f.tick(500, in) == FORGET_CLOSE, "and it is closed");
+}
+
+int main() {
+  forget();
+  offer();
+  offerEnds();
+  value();
+  page();
+  printf("%d passed, %d failed\n", gPass, gFail);
+  return gFail ? 1 : 0;
+}

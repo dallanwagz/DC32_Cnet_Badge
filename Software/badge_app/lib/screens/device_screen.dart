@@ -301,7 +301,7 @@ class PhonesPage extends StatelessWidget {
                   final yes = await confirmSheet(
                     context,
                     title: 'Forget all phones?',
-                    message: 'Every phone must pair again, including this one. If pairing then fails, also '
+                    message: 'Every phone must pair again, including this one, and music stops. If pairing then fails, also '
                         'forget FONY BITMAN in your phone’s Bluetooth settings.',
                     confirmLabel: 'Forget all phones',
                     danger: true,

@@ -80,16 +80,16 @@ $A upload  --fqbn $FQBN --input-dir /tmp/badge-build -p /dev/cu.usbserial-XXXX S
   (`an:<longest>/<average>us x<blocks> q:<most blocks waiting> drop:<blocks lost>`). Lines starting `[ble]` and `[ota]` are event logs.
   Set `DEBUG_SERIAL 0` to silence them.
 
-### Host tests (about 1750 checks, all must pass)
+### Host tests (about 1900 checks, all must pass)
 
-`Software/led_fx_tests/run_host_tests.sh` builds and runs all twelve suites in parallel. By hand:
+`Software/led_fx_tests/run_host_tests.sh` builds and runs all thirteen suites in parallel. By hand:
 
 ```sh
 cd Software/led_fx_tests; S=../DC32_Cnet_Badge
-for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p test_v3; do
-  clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp -o /tmp/$t && /tmp/$t | tail -1
+for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p test_v3 test_pair; do
+  clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp $S/badge_pair.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 576 app tests
+cd ../badge_app && flutter analyze && flutter test        # 613 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -139,6 +139,8 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 | `ota_service.h/.cpp` | ESP-IDF glue: OTA characteristics, OTA task, health check and rollback, LED progress | no (hardware) |
 | `badge_player.h/.cpp` | Player link: command queue, now-playing batching, frame scheduling, sleep timer. Pure C++ | yes |
 | `player_service.h/.cpp` | BLE glue for the player link: per-connection subscriptions and sends | no (hardware) |
+| `badge_pair.h/.cpp` | One-step audio pairing: when the audio key may be offered, AUDIO_LINK, the page's limits. Pure C++ | yes |
+| `pair_service.h/.cpp` | Its Bluedroid glue: key distribution, Classic scan and bonds, `[pair]` log | no (hardware) |
 | `fw_version.h` | `FW_BUILD` (release number, only goes up) and `FW_VERSION` | n/a |
 
 **Threads and the rules between them:**
@@ -178,13 +180,14 @@ One primary service, `3be38360-8c57-4f88-8836-1d8f82cade6e`, advertised every 50
 | `3be38361` | STATUS | read, notify | open | 10 B | SPEC-BLE P3 + SPEC-IDLE Q2 |
 | `3be38362` | SETTINGS | read, write | encrypted | 36 B (16 B v1 and 20 B v2 accepted on write) | SPEC-BLE P4 + SPEC-IDLE Q1 + SPEC-V3 V1 |
 | `3be38363` | PADS | read, notify | encrypted | 13 B | SPEC-BLE P5 |
-| `3be38364` | COMMAND | write | encrypted | 1-2 B: `01` reset settings, `02` forget all phones, `20`..`26` player | SPEC-BLE P6, SPEC-PLAYER N4 |
+| `3be38364` | COMMAND | write | encrypted | 1-2 B: `01` reset settings, `02` forget all phones, `20`..`26` player, `27` call this phone for sound | SPEC-BLE P6, SPEC-PLAYER N4, SPEC-PAIR K10 |
 | `3be38365` | INFO | read | open | 40 B (build, slot, image state, OTA state, version) | SPEC-OTA T1 |
 | `3be38366` | OTA_CONTROL | read, write, notify | encrypted | commands in, 6 B status out | SPEC-OTA T2/T4, G3 |
 | `3be38367` | OTA_DATA | write without response | encrypted | offset + up to 508 B | SPEC-OTA T3, G2 |
 | `3be38368` | PLAYER | read, notify | open | 10 B: capability bits, sleep timer, lights resting | SPEC-PLAYER N2, N3, SPEC-V3 VA12 |
 | `3be38369` | NOW_PLAYING | read, notify | encrypted | 8..180 B: duration, title, artist, album | SPEC-PLAYER N5 |
 | `3be3836a` | LED_FRAME | notify | encrypted | 25 B: the 8 pixels shown, at most 10 per second | SPEC-PLAYER N7, N13 |
+| `3be3836b` | AUDIO_LINK | read, notify | encrypted | 6 B: this phone's audio key, audio, the badge's call | SPEC-PAIR K8 |
 
 **Pairing and security:**
 
@@ -193,6 +196,11 @@ One primary service, `3be38360-8c57-4f88-8836-1d8f82cade6e`, advertised every 50
   time.
 - A link that isn't encrypted within 30 s is dropped.
 - Encrypted characteristics trigger pairing on first access.
+- **One-step audio pairing (SPEC-PAIR, not yet proven on hardware):** the first phone to pair inside the window, on a badge that
+  holds no Classic bond, also gets its audio key from that pairing (CTKD). A second phone pairs for music in its settings, as before.
+  "Forget all phones" removes the bonds of both kinds. The offer writes `bte_appl_cfg` of the pinned SDK: after any core
+  upgrade, check the log for `[pair]` saying the feature is on, and SPEC-PAIR F1 to F5 against the new source.
+- Classic pairing (choosing the badge in Bluetooth settings) is not behind the window. It never was.
 
 **Test vectors** (P7, W1–W5) exist for every encoding. The C++, Dart and Python implementations must all reproduce
 them. If you change the protocol, add vectors first.
@@ -258,10 +266,10 @@ Behaviour rules: `Software/led_fx_tests/SPEC-APP.md`. Look: `Docs/app-design/DES
 | `lib/protocol.dart` | Pure Dart protocol: UUIDs, `BadgeSettings` (v3; reads and writes v1 and v2), `BadgeStatus`, `PadReadings`, limits table, OTA packets, `BadgeInfo`, `OtaStatus`, `FirmwareManifest` |
 | `lib/badge_link.dart` | `BadgeLink` interface; `ReactiveBleBadgeLink` (real); `FakeBadgeLink` (in-memory badge, including a simulated OTA target) for tests |
 | `lib/ota_updater.dart` | The update sequence (independent of the UI, tested with the fake) |
-| `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, palettes, storage, pad calibration, and `phone_access.dart` (Bluetooth permission and system pages; the native half is `MainActivity.kt` and `AppDelegate.swift`) |
+| `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, palettes, storage, pad calibration, `SoundConnect` (the sound without the phone's settings, SPEC-PAIR; native: `SoundBridge.swift`, `SoundConnector.kt`), and `phone_access.dart` (Bluetooth permission and system pages; the native half is `MainActivity.kt` and `AppDelegate.swift`) |
 | `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, the badge illustration (drawn in code, board millimetres), LED views and the LED preview |
 | `lib/screens/` | Connect, the first-run sound step (`sound_screen.dart`, also the prompt on Live), Live, Studio (palette and its editor, music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
-| `test/` | Protocol vectors, link, screens, player, palettes, updater, phone and background, sound connection, small screens, icon files (576 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
+| `test/` | Protocol vectors, link, screens, player, palettes, updater, phone and background, sound connection, one-step pairing, small screens, icon files (613 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
 | `tool/` | `make_icons.py` draws the icon in every size; `check_android_release.sh` checks a release APK |
 
 Build, test and release steps are in `Software/badge_app/README.md`.
@@ -296,6 +304,7 @@ A `uv run` script using `bleak`.
 
 | Command | Does |
 |---|---|
+| `player`, `page` | Capabilities, sleep timer and sound connection; the badge calls this computer once (SPEC-PAIR K10) |
 | `status`, `get`, `set name=value…` | Read status, read all settings, change settings |
 | `mode rainbow`, `idle twinkle` | Choose the music mode or the idle animation |
 | `set palette=ff0000,ffaa00 beat-flash=on dim-after=10 dim-level=0` | Palette (or `off`), beat flash, dim when idle |

@@ -1,9 +1,11 @@
 import Flutter
 import UIKit
+import reactive_ble_mobile
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+  private let soundBridge = SoundBridge()
 
   override func application(
     _ application: UIApplication,
@@ -24,6 +26,19 @@ import UIKit
       switch call.method {
       case "openAppSettings":
         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+        result(nil)
+      case "connectSound":
+        guard let self, let id = (call.arguments as? [String: Any])?["id"] as? String, let uuid = UUID(uuidString: id) else {
+          return result(false)
+        }
+        self.soundBridge.connect(id: uuid) { result($0) }
+      case "bridgeSound":
+        // For the connections flutter_reactive_ble makes from now on; no id: none of them (SPEC-PAIR K18)
+        let id = (call.arguments as? [String: Any])?["id"] as? String
+        TransportBridging.peripheral = id.flatMap(UUID.init(uuidString:))
+        result(nil)
+      case "endSound":
+        self?.soundBridge.end()
         result(nil)
       case "backgroundDone":
         self?.endBackgroundTime()

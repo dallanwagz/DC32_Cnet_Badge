@@ -334,6 +334,7 @@ only the phone's Bluetooth settings can make. "Audio" below is STATUS a2dpConnec
   at 390 x 844 and 100 % the mode rail and the brightness slider are fully visible too. To make room the badge is
   smaller while the prompt shows, and below 360 pt width the title is too.
   (Amended 2026-12-22 on the coordinator's decision: the prompt was in the place of now playing, mostly below the fold.)
+  With PLAYER bit 8 the prompt can first try, or offer "Connect sound" (SPEC-PAIR K16, K17); these texts are what follows.
 - AC2 Without audio the volume slider, the mute button, the now-playing card and the "Sound" row are not shown. The badge ignores
   transport then, and a volume would change nothing that can be heard. The prompt is how U3's "audio link" is shown.
 - AC3 When STATUS reports audio the prompt goes and those controls appear by themselves, with the usual transition (none with reduce
@@ -346,6 +347,7 @@ only the phone's Bluetooth settings can make. "Audio" below is STATUS a2dpConnec
 - AC5 First run, step 2 of 2: when a badge that was not the remembered one has just been paired on Connect and there is no
   audio, the same steps, numbered, fill the screen before Live opens, with "Skip for now". Holding Play and the phone's pairing
   question together are step 1. The step ends by itself when STATUS reports audio (success haptic).
+  With PLAYER bit 8 the step first tries by itself, at most 12 s (SPEC-PAIR K16, K19), then shows the numbered steps.
 - AC6 The phone remembers (S1) that audio was seen on a paired badge, at any time, or that the step was skipped. After that the
   step is never shown again, also not after "Forget all phones" or with another badge, and Connect no longer counts
   steps. Audio of a badge that is not paired yet does not count.

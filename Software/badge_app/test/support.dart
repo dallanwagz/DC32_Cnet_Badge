@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' show sleep;
 import 'dart:typed_data';
 
@@ -110,6 +111,24 @@ class FakePhone implements PhonePort {
 
   @override
   Future<void> openBluetoothSettings() async => calls.add('bluetooth settings');
+
+  /// What [canConnectSound] and [connectSound] answer; the second waits for [soundQuestion].
+  bool canSound = true;
+  bool soundStarts = true;
+  Completer<void>? soundQuestion;
+
+  @override
+  Future<bool> canConnectSound(String id) async => canSound;
+
+  @override
+  Future<bool> connectSound(String id, {required bool hasKey}) async {
+    calls.add('connect sound $id${hasKey ? ' with key' : ''}');
+    await soundQuestion?.future;
+    return soundStarts;
+  }
+
+  @override
+  Future<void> endSound() async => calls.add('end sound');
 
   @override
   Future<void> backgroundDone() async => calls.add('background done');

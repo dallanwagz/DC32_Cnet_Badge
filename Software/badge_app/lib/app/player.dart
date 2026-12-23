@@ -36,6 +36,8 @@ class PlayerSync {
   bool get hasPalette => _state.hasPalette;
   bool get hasBeatFlash => _state.hasBeatFlash;
   bool get hasIdleDim => _state.hasIdleDim;
+  bool get hasAudioLink => _state.hasAudioLink;
+  bool get hasAudioPage => _state.hasAudioPage;
   NowPlaying get track => _track;
   SleepState get sleepState => _state.sleepState;
   bool get asleep => _state.sleepState == SleepState.asleep;
@@ -174,6 +176,9 @@ class PlayerSync {
   void next() => _send(const <int>[commandNextTrack]);
   void previous() => _send(const <int>[commandPreviousTrack]);
   void toggleMute() => _send(const <int>[commandMuteToggle]);
+
+  /// The badge calls this phone to connect the sound (SPEC-PAIR K20).
+  void callPhone() => _send(const <int>[commandAudioPage]);
 
   /// Minutes, or 0 to switch the timer off or wake the badge.
   void setSleep(int minutes) => _send(minutes == 0 ? const <int>[commandSleepCancel] : sleepStartCommand(minutes));

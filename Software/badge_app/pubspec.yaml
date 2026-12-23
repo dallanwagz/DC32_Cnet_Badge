@@ -41,6 +41,11 @@ dependencies:
   # Keeps the screen on during a firmware update (SPEC-APP N9)
   wakelock_plus: ^1.8.2
 
+dependency_overrides:
+  # 5.6.0 with one change for iOS: third_party/README.md
+  reactive_ble_mobile:
+    path: third_party/reactive_ble_mobile
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

@@ -19,6 +19,10 @@
     <uses-feature
         android:name="android.hardware.bluetooth_le"
         android:required="true" />
+    <!-- Connecting the sound from the app on Android 17+ (SPEC-PAIR K19). -->
+    <uses-feature
+        android:name="android.software.companion_device_setup"
+        android:required="false" />
     <!-- The location permission would otherwise make these required (SR11). -->
     <uses-feature
         android:name="android.hardware.location"

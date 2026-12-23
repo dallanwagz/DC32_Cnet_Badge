@@ -7,8 +7,9 @@
 library;
 
 import 'dart:async';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 
 import 'protocol.dart';
@@ -103,8 +104,9 @@ abstract class BadgeLink {
   /// Each event is the list of badges found so far, in discovery order.
   Stream<List<FoundBadge>> scan();
 
-  /// Connects to the badge with the given device [id].
-  Future<void> connect(String id);
+  /// Connects to the badge with the given device [id]. [withSound]: an iPhone is asked to connect the badge's sound as
+  /// well, as soon as it has a key for it (SPEC-PAIR K18). Android has nothing like it.
+  Future<void> connect(String id, {bool withSound = false});
 
   /// Reads and decodes STATUS (P3).
   Future<BadgeStatus> readStatus();
@@ -149,6 +151,12 @@ abstract class BadgeLink {
   /// meter is visible (N21). Silent during firmware updates. Emits a [PairingRefusedException] error when the badge
   /// refuses pairing.
   Stream<LedFrame> ledFrames();
+
+  /// Reads AUDIO_LINK (SPEC-PAIR K8). Null when the badge, or this phone's cached view of it, has none.
+  Future<AudioLinkState?> readAudioLink();
+
+  /// AUDIO_LINK notifications, starting with the current value. Only when [readAudioLink] gave one.
+  Stream<AudioLinkState> audioLinkUpdates();
 
   /// STATUS notifications (P3).
   Stream<BadgeStatus> statusUpdates();
@@ -216,6 +224,9 @@ class OtaUnavailableException implements Exception {
 
 /// [BadgeLink] over `flutter_reactive_ble`.
 class ReactiveBleBadgeLink implements BadgeLink {
+  /// The app's own native side (phone_access.dart)
+  static const MethodChannel _phone = MethodChannel('fony_bitman/phone');
+
   /// Delay between a SETTINGS write and the re-read, per A4.
   static const Duration rereadDelay = Duration(milliseconds: 400);
 
@@ -235,6 +246,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
   static final Uuid _playerUuid = Uuid.parse(playerCharacteristicUuid);
   static final Uuid _nowPlayingUuid = Uuid.parse(nowPlayingCharacteristicUuid);
   static final Uuid _ledFrameUuid = Uuid.parse(ledFrameCharacteristicUuid);
+  static final Uuid _audioLinkUuid = Uuid.parse(audioLinkCharacteristicUuid);
 
   String? _deviceId;
   StreamSubscription<ConnectionStateUpdate>? _connectionSub;
@@ -349,9 +361,16 @@ class ReactiveBleBadgeLink implements BadgeLink {
   }
 
   @override
-  Future<void> connect(String id) async {
+  Future<void> connect(String id, {bool withSound = false}) async {
     final call = ++_calls;
     await _drop();
+    if (defaultTargetPlatform == TargetPlatform.iOS && call == _calls) {
+      try {
+        await _phone.invokeMethod<void>('bridgeSound', <String, Object?>{'id': withSound ? id : null});
+      } catch (_) {
+        // the badge matters more than its sound
+      }
+    }
     if (call != _calls) throw const BadgeLinkException('Not wanted any more');
     final completer = Completer<void>();
     _connectionSub = _ble
@@ -370,6 +389,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
               _playerUuid,
               _nowPlayingUuid,
               _ledFrameUuid,
+              _audioLinkUuid,
             ],
           },
           connectionTimeout: const Duration(seconds: 15),
@@ -460,10 +480,7 @@ class ReactiveBleBadgeLink implements BadgeLink {
   @override
   Future<PlayerState> readPlayerState() async {
     // The service table decides, not the wording of a read error (N19)
-    final services = await _ble.getDiscoveredServices(_id);
-    final present = services.any((service) =>
-        service.id == _serviceUuid && service.characteristics.any((c) => c.id == _playerUuid));
-    if (!present) return PlayerState.unsupported;
+    if (!await _has(_playerUuid)) return PlayerState.unsupported;
     final bytes = await _ble.readCharacteristic(_characteristic(_playerUuid, _id));
     final state = PlayerState.decode(bytes);
     if (state == null) throw BadgeLinkException('Bad PLAYER value, ${bytes.length} bytes');
@@ -476,6 +493,26 @@ class ReactiveBleBadgeLink implements BadgeLink {
       .map(PlayerState.decode)
       .where((s) => s != null)
       .cast<PlayerState>();
+
+  Future<bool> _has(Uuid characteristic) async {
+    final services = await _ble.getDiscoveredServices(_id);
+    return services.any((service) =>
+        service.id == _serviceUuid && service.characteristics.any((c) => c.id == characteristic));
+  }
+
+  @override
+  Future<AudioLinkState?> readAudioLink() => _guard(() async {
+        if (!await _has(_audioLinkUuid)) return null;
+        final bytes = await _ble.readCharacteristic(_characteristic(_audioLinkUuid, _id));
+        return AudioLinkState.decode(bytes);
+      });
+
+  @override
+  Stream<AudioLinkState> audioLinkUpdates() => _ble
+      .subscribeToCharacteristic(_characteristic(_audioLinkUuid, _id))
+      .map(AudioLinkState.decode)
+      .where((s) => s != null)
+      .cast<AudioLinkState>();
 
   @override
   Future<NowPlaying> readNowPlaying() => _guard(() async {
@@ -671,9 +708,13 @@ class FakeBadgeLink implements BadgeLink {
         out.onCancel = () => unawaited(waiting.cancel());
       });
 
+  /// Whether each connection asked for the sound too.
+  final List<bool> connectedWithSound = <bool>[];
+
   @override
-  Future<void> connect(String id) async {
+  Future<void> connect(String id, {bool withSound = false}) async {
     connectCount++;
+    connectedWithSound.add(withSound);
     if (connectError case final error?) throw error;
     connectedId = id;
     _connectionController.add(true);
@@ -767,6 +808,26 @@ class FakeBadgeLink implements BadgeLink {
   /// What NOW_PLAYING reports.
   NowPlaying nowPlaying = NowPlaying.empty;
 
+  /// What AUDIO_LINK reports to this phone; null plays a badge without that characteristic (SPEC-PAIR K9).
+  AudioLinkState? audioLink;
+  final StreamController<AudioLinkState> _audioLinkController = StreamController<AudioLinkState>.broadcast();
+
+  /// Changes AUDIO_LINK and notifies.
+  void pushAudioLink(AudioLinkState now) {
+    audioLink = now;
+    _audioLinkController.add(now);
+  }
+
+  @override
+  Future<AudioLinkState?> readAudioLink() async {
+    _throwIfRefusing();
+    return audioLink;
+  }
+
+  @override
+  Stream<AudioLinkState> audioLinkUpdates() =>
+      _startingWith(() => audioLink ?? const AudioLinkState(), _audioLinkController);
+
   int _volumeBeforeMute = maxVolume ~/ 2;
   final StreamController<PlayerState> _playerController = StreamController<PlayerState>.broadcast();
   final StreamController<NowPlaying> _nowPlayingController = StreamController<NowPlaying>.broadcast();
@@ -795,7 +856,7 @@ class FakeBadgeLink implements BadgeLink {
     final op = bytes[0];
     final takesArgument = op == commandSetVolume || op == commandSleepStart;
     final known = op == commandResetSettings || op == commandForgetAllPhones ||
-        (op >= commandPlayPause && op <= commandSleepCancel);
+        (op >= commandPlayPause && op <= commandAudioPage);
     if (!known || bytes.length != (takesArgument ? 2 : 1)) return;
     if (op == commandSleepStart && bytes[1] == 0) return;
     final s = currentStatus;

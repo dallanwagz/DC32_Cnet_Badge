@@ -17,8 +17,11 @@ const uint32_t CAP_SLEEP_TIMER = 1u << 4;
 const uint32_t CAP_PALETTE = 1u << 5;     // SPEC-V3 V8
 const uint32_t CAP_BEAT_FLASH = 1u << 6;
 const uint32_t CAP_DIM_IDLE = 1u << 7;
+const uint32_t CAP_AUDIO_LINK = 1u << 8;  // SPEC-PAIR K9: one-step audio pairing
+const uint32_t CAP_AUDIO_PAGE = 1u << 9;
+const uint32_t CAP_PAIRING = CAP_AUDIO_LINK | CAP_AUDIO_PAGE;  // left out when the SDK is not the pinned one (K4)
 const uint32_t CAPABILITIES = CAP_TRANSPORT | CAP_VOLUME | CAP_NOW_PLAYING | CAP_LED_FRAMES | CAP_SLEEP_TIMER |
-  CAP_PALETTE | CAP_BEAT_FLASH | CAP_DIM_IDLE;
+  CAP_PALETTE | CAP_BEAT_FLASH | CAP_DIM_IDLE | CAP_PAIRING;
 
 enum SleepState { SLEEP_OFF = 0, SLEEP_RUNNING, SLEEP_FADING, SLEEP_ASLEEP };
 
@@ -41,10 +44,11 @@ enum Op {
   OP_MUTE_TOGGLE = 0x23,
   OP_SET_VOLUME = 0x24,
   OP_SLEEP_START = 0x25,
-  OP_SLEEP_CANCEL = 0x26
+  OP_SLEEP_CANCEL = 0x26,
+  OP_AUDIO_PAGE = 0x27     // SPEC-PAIR K10
 };
 const uint8_t MAX_SLEEP_MINUTES = 240;
-struct Command { uint8_t op; uint8_t arg; };
+struct Command { uint8_t op; uint8_t arg; uint16_t connId; };  // connId: who wrote it; set by player_service
 bool parseCommand(const uint8_t *data, size_t len, Command *out);  // false: ignore the write
 
 // N8, N9

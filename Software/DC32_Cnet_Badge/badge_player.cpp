@@ -64,7 +64,7 @@ void encodeState(const State &s, uint8_t out[STATE_LEN]) {
 
 bool parseCommand(const uint8_t *data, size_t len, Command *out) {
   if (data == NULL || len == 0) return false;
-  Command c = { data[0], 0 };
+  Command c = { data[0], 0, 0 };
   switch (data[0]) {
     case OP_RESET_SETTINGS:
     case OP_FORGET_BONDS:
@@ -73,6 +73,7 @@ bool parseCommand(const uint8_t *data, size_t len, Command *out) {
     case OP_PREVIOUS:
     case OP_MUTE_TOGGLE:
     case OP_SLEEP_CANCEL:
+    case OP_AUDIO_PAGE:
       if (len != 1) return false;
       break;
     case OP_SET_VOLUME:

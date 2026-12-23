@@ -13,7 +13,8 @@
                                              twinkle | fire | breathe | comets | cycle (or 0-8)
     badgectl.py set brightness=96 fall=30    change settings (names below), then shows them
     badgectl.py pads                         live touch readings, for tuning thresholds (Ctrl-C stops)
-    badgectl.py reset | forget               defaults / unpair every phone (asks first; --yes skips)
+    badgectl.py reset | forget               defaults / unpair every phone, for settings and for music
+                                             (asks first; --yes skips)
     badgectl.py scan                         list badges in range
     badgectl.py info                         firmware version and update state
     badgectl.py ota FILE.bin                 install firmware over BLE (stop music first; a FILE.json manifest next
@@ -22,7 +23,9 @@
     badgectl.py vol 64                       set the volume (0-127)
     badgectl.py now                          the track that is playing, if the phone says
     badgectl.py sleep 30 | off               pause and go dark after 1-240 minutes / cancel
-    badgectl.py player                       what this badge supports, and its sleep timer
+    badgectl.py player                       what this badge supports, its sleep timer, and the sound connection
+                                             with this computer
+    badgectl.py page                         the badge calls this computer, once, to connect the sound (an experiment)
     badgectl.py frames                       live LED colours (Ctrl-C stops)
     badgectl.py selftest                     check the protocol code against the spec's vectors (no badge)
 
@@ -36,7 +39,7 @@ dim-after (minutes without music or touch until the idle lights dim, 1-240, or o
 
 The first time, pair: hold Play on the badge for 3 s (the lights pulse blue), then run any command
 that reads settings; macOS pairs on its own. The protocol is SPEC-BLE.md part P, amended to v2 by
-SPEC-IDLE.md part Q and to v3 by SPEC-V3.md, in Software/led_fx_tests.
+SPEC-IDLE.md part Q and to v3 by SPEC-V3.md; the sound connection is SPEC-PAIR.md. All are in Software/led_fx_tests.
 """
 import argparse
 import asyncio
@@ -54,12 +57,19 @@ OTA_DATA = "3be38367-8c57-4f88-8836-1d8f82cade6e"
 PLAYER = "3be38368-8c57-4f88-8836-1d8f82cade6e"       # SPEC-PLAYER N1
 NOW_PLAYING = "3be38369-8c57-4f88-8836-1d8f82cade6e"
 LED_FRAME = "3be3836a-8c57-4f88-8836-1d8f82cade6e"
+AUDIO_LINK = "3be3836b-8c57-4f88-8836-1d8f82cade6e"   # SPEC-PAIR K8
 CAPABILITIES = ["transport", "volume", "now playing", "LED frames", "sleep timer", "palettes", "beat flash",
-                "dim when idle"]  # bits 0.. (SPEC-PLAYER N3, SPEC-V3 V8)
+                "dim when idle", "one-step pairing", "page for sound"]  # bits 0.. (SPEC-PLAYER N3, SPEC-V3 V8, SPEC-PAIR K9)
 SLEEP_STATES = ["off", "running", "fading", "asleep"]
 # command: (COMMAND byte, capability bit) (N4)
 PLAYER_COMMANDS = {"play": (0x20, 0), "next": (0x21, 0), "prev": (0x22, 0), "mute": (0x23, 1), "vol": (0x24, 1),
                    "sleep": (0x25, 4)}
+AUDIO_PAGE = 0x27  # SPEC-PAIR K10
+AUDIO_KEYS = ["not known", "none", "stored"]
+AUDIO_STATES = ["not connected", "connecting", "connected to this computer", "connected to another device"]
+AUDIO_PAGES = [None, "calling", "connected", "failed"]
+AUDIO_RESULTS = ["no reason given", "this computer has no public address", "audio is already connected", "too soon",
+                 "an update is running", "no answer", "no audio key for this computer"]
 OTA_SLOT_SIZE = 0x1E0000
 OTA_STATES = ["idle", "receiving", "verifying", "done", "error", "preparing"]
 OTA_ERRORS = ["none", "busy (another phone is updating)", "music is playing: stop it first", "bad size",
@@ -173,6 +183,14 @@ def decode_player(data):
     return (*struct.unpack("<IBHB", bytes(data[1:9])), len(data) > 9 and bool(data[9] & 1))
 
 
+def decode_audio_link(data):
+    """SPEC-PAIR K8 -> (key, audio, page, page result, seconds to the next page), or None. Unknown values read as 0."""
+    if len(data) < 6 or data[0] == 0:
+        return None
+    sizes = (len(AUDIO_KEYS), len(AUDIO_STATES), len(AUDIO_PAGES), len(AUDIO_RESULTS))
+    return (*(v if v < n else 0 for v, n in zip(data[1:5], sizes)), data[5])
+
+
 def decode_now_playing(data):
     """SPEC-PLAYER N5 -> (title, artist, album, duration ms), or None when malformed or cut short."""
     if len(data) < 8 or data[0] == 0 or len(data) < 8 + sum(data[5:8]):
@@ -207,6 +225,14 @@ def show_player(p):
           + (f", {left // 60}:{left % 60:02d} left of {minutes} min" if state == 1 else ""))
     if resting:
         print("lights       resting (dimmed to off)")
+
+
+def show_audio_link(a):
+    key, audio, page, result, wait = a
+    print(f"audio key    {AUDIO_KEYS[key]}\nsound        {AUDIO_STATES[audio]}")
+    if page:
+        print(f"page         {AUDIO_PAGES[page]}" + (f": {AUDIO_RESULTS[result]}" if page == 3 else "")
+              + (f" (next one in {wait} s)" if wait else ""))
 
 
 def show_settings(v):
@@ -316,7 +342,7 @@ def selftest():
     check("VV3", all(decode(bytes([k]) + bytes(n - 1))[0] == "badLength" for n in (15, 17, 19, 21, 35, 37) for k in (1, 2, 3))
           and decode(b"\x02" + vv1[1:])[0] == decode(b"\x03" + w1[1:])[0] == decode(b"\x03" + v1[1:])[0] == "badVersion")
     check("VV5", encode([2] + v[1:]) == h("02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 02 01 08"))
-    check("VV6", decode_player(h("01 FF 00 00 00 00 00 00 00")) == (0xFF, 0, 0, 0, False) and len(CAPABILITIES) == 8)
+    check("VV6", decode_player(h("01 FF 00 00 00 00 00 00 00")) == (0xFF, 0, 0, 0, False) and len(CAPABILITIES) == 10)
     vv8 = h("01 FF 00 00 00 00 00 00 00 01")
     check("VV8", decode_player(vv8) == (0xFF, 0, 0, 0, True) and not decode_player(vv8[:9])[4]
           and not decode_player(vv8[:9] + b"\xFE")[4])
@@ -359,6 +385,14 @@ def selftest():
     check("NV7", [player_command(*c).hex() for c in (("play",), ("next",), ("prev",), ("mute",), ("vol", 64),
           ("vol", 200), ("sleep", 30), ("sleep", 999), ("sleep", "off"))] ==
           ["20", "21", "22", "23", "2440", "247f", "251e", "25f0", "26"])
+    # SPEC-PAIR KV3..KV8
+    check("KV3..KV5", [decode_audio_link(h(v)) for v in ("01 02 00 00 00 00", "01 02 01 01 00 1E", "01 01 00 03 06 00")] ==
+          [(2, 0, 0, 0, 0), (2, 1, 1, 0, 30), (1, 0, 3, 6, 0)])
+    check("KV6", decode_audio_link(h("01 02 00 03 05 0F AA")) == (2, 0, 3, 5, 15)
+          and decode_audio_link(h("01 09 09 09 09 00")) == (0, 0, 0, 0, 0)
+          and decode_audio_link(h("00 02 00 00 00 00")) is None and decode_audio_link(h("01 02 00 00 00")) is None)
+    check("KV7", decode_player(h("01 FF 03 00 00 00 00 00 00 00")) == (0x3FF, 0, 0, 0, False))
+    check("KV8", AUDIO_PAGE == 0x27)
     return 0 if ok else 1
 
 
@@ -583,7 +617,24 @@ async def read_player(client, bit=None):
 async def run_player(client, args):
     """play | next | prev | mute | vol | sleep | now | player | frames"""
     if args.cmd == "player":
-        show_player(await read_player(client))
+        p = await read_player(client)
+        show_player(p)
+        if p[0] >> 8 & 1 and client.services.get_characteristic(AUDIO_LINK) is not None:
+            await read_settings(client)  # pairs first if needed
+            a = decode_audio_link(await client.read_gatt_char(AUDIO_LINK))
+            if a:
+                show_audio_link(a)
+    elif args.cmd == "page":
+        await read_player(client, 9)
+        await read_settings(client)
+        await client.write_gatt_char(COMMAND, bytes([AUDIO_PAGE]), response=True)
+        for _ in range(34):  # the badge gives it 15 s
+            await asyncio.sleep(0.5)
+            a = decode_audio_link(await client.read_gatt_char(AUDIO_LINK))
+            if a and a[2] != 1:
+                break
+        if a:
+            show_audio_link(a)
     elif args.cmd == "now":
         await read_player(client, 2)
         await read_settings(client)  # pairs first if needed
@@ -629,7 +680,7 @@ async def run(args):
         return await run_ota(args)
     client = await connect(args)
     try:
-        if args.cmd in PLAYER_COMMANDS or args.cmd in ("now", "player", "frames"):
+        if args.cmd in PLAYER_COMMANDS or args.cmd in ("now", "player", "page", "frames"):
             await run_player(client, args)
         elif args.cmd == "info":
             show_info(decode_info(await client.read_gatt_char(INFO)))
@@ -673,7 +724,7 @@ async def run(args):
                 await asyncio.sleep(1)
         elif args.cmd in ("reset", "forget"):
             what = "reset every setting to its default" if args.cmd == "reset" else \
-                "unpair every phone and computer (each must pair again)"
+                "unpair every phone and computer, for settings and for music (each must pair again)"
             if not args.yes and input(f"This will {what}. Type yes: ").strip().lower() != "yes":
                 print("Cancelled.")
                 return 1
@@ -694,7 +745,7 @@ async def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=["status", "get", "set", "mode", "idle", "pads", "reset", "forget", "scan", "selftest",
-                                   "info", "ota", *PLAYER_COMMANDS, "now", "player", "frames"])
+                                   "info", "ota", *PLAYER_COMMANDS, "now", "player", "page", "frames"])
     p.add_argument("values", nargs="*", help="for set: name=value ...; for mode: a mode name or number")
     p.add_argument("--name", help="badge name or address, when several are in range")
     p.add_argument("--timeout", type=float, default=10.0, help="most seconds to look for the badge (default 10)")
@@ -709,7 +760,7 @@ def main():
     if args.cmd == "sleep" and not (len(args.values) == 1 and (args.values[0].lower() == "off" or
                                     (args.values[0].isdigit() and int(args.values[0]) > 0))):
         p.error("sleep takes minutes (1-240) or off, e.g. `sleep 30`")
-    if args.cmd in ("play", "next", "prev", "mute") and args.values:
+    if args.cmd in ("play", "next", "prev", "mute", "page") and args.values:
         p.error(f"{args.cmd} takes no value")
     if args.cmd == "ota" and len(args.values) != 1:
         p.error("ota takes one firmware file, e.g. `ota badge.bin`")

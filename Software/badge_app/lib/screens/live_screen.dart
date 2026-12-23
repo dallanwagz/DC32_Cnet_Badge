@@ -196,7 +196,7 @@ class _LiveScreenState extends State<LiveScreen> {
                   ? Padding(
                       key: const Key('sound-prompt'),
                       padding: const EdgeInsets.fromLTRB(kSide, 16, kSide, 0),
-                      child: SoundPrompt(phone: c.access.port),
+                      child: SoundPrompt(phone: c.access.port, sound: c.sound),
                     )
                   : const SizedBox.shrink(key: Key('no-prompt')),
             ),

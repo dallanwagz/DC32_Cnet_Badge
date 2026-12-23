@@ -688,6 +688,9 @@ const int commandSetVolume = 0x24;
 const int commandSleepStart = 0x25;
 const int commandSleepCancel = 0x26;
 
+/// The badge calls the phone that writes this, to connect the sound (SPEC-PAIR K10).
+const int commandAudioPage = 0x27;
+
 const int maxVolume = 127;
 const int maxSleepMinutes = 240;
 
@@ -729,7 +732,7 @@ class PlayerState {
   static const PlayerState unsupported = PlayerState(capabilities: 0);
 
   /// Every capability this app knows.
-  static const int allCapabilities = 0xFF;
+  static const int allCapabilities = 0x3FF;
 
   bool get hasTransport => capabilities & 0x01 != 0;
   bool get hasVolume => capabilities & 0x02 != 0;
@@ -741,6 +744,10 @@ class PlayerState {
   bool get hasPalette => capabilities & 0x20 != 0;
   bool get hasBeatFlash => capabilities & 0x40 != 0;
   bool get hasIdleDim => capabilities & 0x80 != 0;
+
+  // SPEC-PAIR K9
+  bool get hasAudioLink => capabilities & 0x100 != 0;
+  bool get hasAudioPage => capabilities & 0x200 != 0;
 
   Uint8List encode() {
     final out = Uint8List(10);
@@ -769,6 +776,54 @@ class PlayerState {
   @override
   String toString() => 'PlayerState(capabilities: $capabilities, sleep: ${sleepState.name}, '
       'left: $sleepSecondsLeft s, set: $sleepMinutesSet min)';
+}
+
+/// AUDIO_LINK characteristic (SPEC-PAIR K8): the sound connection as seen from this phone. Encryption required.
+const String audioLinkCharacteristicUuid = '3be3836b-8c57-4f88-8836-1d8f82cade6e';
+
+/// Whether the badge holds a key for this phone's sound connection.
+enum AudioKey { unknown, none, stored }
+
+enum AudioConnection { none, connecting, thisPhone, other }
+
+/// The badge calling this phone.
+enum AudioPage { none, calling, connected, failed }
+
+/// Why a call failed or was refused.
+enum AudioPageResult { none, noAddress, audioBusy, tooSoon, updating, noAnswer, noKey }
+
+/// The AUDIO_LINK value (SPEC-PAIR K8).
+class AudioLinkState {
+  const AudioLinkState({
+    this.key = AudioKey.unknown,
+    this.audio = AudioConnection.none,
+    this.page = AudioPage.none,
+    this.result = AudioPageResult.none,
+    this.waitSeconds = 0,
+  });
+
+  final AudioKey key;
+  final AudioConnection audio;
+  final AudioPage page;
+  final AudioPageResult result;
+
+  /// Until the badge may call again. Changes of this alone are not notified.
+  final int waitSeconds;
+
+  Uint8List encode() => Uint8List.fromList(<int>[1, key.index, audio.index, page.index, result.index, waitSeconds]);
+
+  /// Null when shorter than 6 bytes or version 0. Unknown values count as the first one, extra bytes are ignored.
+  static AudioLinkState? decode(List<int> bytes) {
+    if (bytes.length < 6 || bytes[0] == 0) return null;
+    T at<T>(List<T> values, int i) => i < values.length ? values[i] : values.first;
+    return AudioLinkState(
+      key: at(AudioKey.values, bytes[1]),
+      audio: at(AudioConnection.values, bytes[2]),
+      page: at(AudioPage.values, bytes[3]),
+      result: at(AudioPageResult.values, bytes[4]),
+      waitSeconds: bytes[5],
+    );
+  }
 }
 
 /// The NOW_PLAYING value (N5). Empty texts and no duration mean the source has told the badge nothing.

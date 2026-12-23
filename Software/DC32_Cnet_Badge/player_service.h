@@ -3,17 +3,19 @@
 // per-connection subscriptions, the command queue and the hand-off of AVRCP metadata to loop().
 #include <stddef.h>
 #include <stdint.h>
+#include <esp_gatts_api.h>
 #include "badge_player.h"
 
 class BLEService;
 
 namespace playersvc {
 
-// Creates the three characteristics on `service`, before service->start(). Installs the custom GATTS handler.
-void begin(BLEService *service);
+// Creates the three characteristics on `service`, before service->start(). `caps`: what PLAYER reports (N3).
+void begin(BLEService *service, uint32_t caps);
 
 // From the Bluetooth tasks
-void queueCommand(const uint8_t *data, size_t len);     // a COMMAND write (N4, N8)
+void gattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gattsIf, esp_ble_gatts_cb_param_t *param);
+void queueCommand(uint16_t connId, const uint8_t *data, size_t len);  // a COMMAND write (N4, N8)
 void metadata(uint8_t id, const uint8_t *text);         // set_avrc_metadata_callback (N11)
 void sourceDisconnected();                              // N12, NA15
 void sourceConnected();

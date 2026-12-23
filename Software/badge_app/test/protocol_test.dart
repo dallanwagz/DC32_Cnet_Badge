@@ -110,7 +110,7 @@ void main() {
 
     test('VV6 capability bits', () {
       final p = PlayerState.decode(hex('01 FF 00 00 00 00 00 00 00'))!;
-      expect(p.capabilities, PlayerState.allCapabilities);
+      expect(p.capabilities, 0xFF);
       expect([p.hasPalette, p.hasBeatFlash, p.hasIdleDim], [true, true, true]);
       final old = PlayerState.decode(hex('01 1F 00 00 00 00 00 00 00'))!;
       expect([old.hasSleepTimer, old.hasPalette, old.hasBeatFlash, old.hasIdleDim], [true, false, false, false]);
