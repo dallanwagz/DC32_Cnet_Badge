@@ -908,6 +908,7 @@ class AudioLinkState {
     this.page = AudioPage.none,
     this.result = AudioPageResult.none,
     this.waitSeconds = 0,
+    this.reconnecting = false,
   });
 
   final AudioKey key;
@@ -918,7 +919,11 @@ class AudioLinkState {
   /// Until the badge may call again. Changes of this alone are not notified.
   final int waitSeconds;
 
-  Uint8List encode() => Uint8List.fromList(<int>[1, key.index, audio.index, page.index, result.index, waitSeconds]);
+  /// After a start the badge calls this phone by itself, or will again in a moment (K25). Older firmware never says so.
+  final bool reconnecting;
+
+  Uint8List encode() => Uint8List.fromList(
+      <int>[1, key.index, audio.index, page.index, result.index, waitSeconds, reconnecting ? 1 : 0]);
 
   /// Null when shorter than 6 bytes or version 0. Unknown values count as the first one, extra bytes are ignored.
   static AudioLinkState? decode(List<int> bytes) {
@@ -930,6 +935,7 @@ class AudioLinkState {
       page: at(AudioPage.values, bytes[3]),
       result: at(AudioPageResult.values, bytes[4]),
       waitSeconds: bytes[5],
+      reconnecting: bytes.length > 6 && bytes[6] == 1,
     );
   }
 }

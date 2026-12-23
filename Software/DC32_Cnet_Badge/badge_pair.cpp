@@ -38,20 +38,22 @@ void encodeAudioLink(const AudioLink &a, uint8_t out[AUDIO_LINK_LEN]) {
   out[3] = a.page;
   out[4] = a.result;
   out[5] = a.waitSeconds;
+  out[6] = a.reconnecting;
 }
 
 bool decodeAudioLink(const uint8_t *data, size_t len, AudioLink *out) {
-  if (data == NULL || len < (size_t)AUDIO_LINK_LEN || data[0] == 0) return false;
+  if (data == NULL || len < (size_t)AUDIO_LINK_MIN || data[0] == 0) return false;
   out->key = data[1] > KEY_STORED ? 0 : data[1];
   out->audio = data[2] > AUDIO_OTHER ? 0 : data[2];
   out->page = data[3] > PAGE_FAILED ? 0 : data[3];
   out->result = data[4] > RESULT_NO_KEY ? 0 : data[4];
   out->waitSeconds = data[5];
+  out->reconnecting = len > 6 && data[6] == 1 ? 1 : 0;
   return true;
 }
 
 bool worthNotifying(const uint8_t before[AUDIO_LINK_LEN], const uint8_t now[AUDIO_LINK_LEN]) {
-  return memcmp(before, now, AUDIO_LINK_LEN - 1) != 0;
+  return memcmp(before, now, 5) != 0 || before[6] != now[6];  // not the seconds in between
 }
 
 Audio audioFor(bool connected, bool connecting, bool identityKnown, const uint8_t identity[6], const uint8_t peer[6]) {
@@ -114,9 +116,52 @@ void Pager::show(uint32_t nowMs, uint16_t connId, AudioLink *out) const {
   out->waitSeconds = ran_ && since < PAGE_GAP_MS ? (uint8_t)((PAGE_GAP_MS - since + 999u) / 1000u) : 0;
 }
 
-const char *startedBy(bool paging, bool reconnected, uint32_t sinceReconnectMs) {
-  if (paging) return "badge page";
-  return reconnected && sinceReconnectMs < RECONNECT_CREDIT_MS ? "badge reconnect" : "phone";
+const char *startedBy(bool paging, bool reconnecting) {
+  return paging ? "badge page" : reconnecting ? "badge reconnect" : "phone";
+}
+
+Reconnector::Reconnector() : state_(IDLE), calls_(0), startedAt_(0), at_(0) {}
+
+void Reconnector::start(uint32_t nowMs) {
+  state_ = WAITING;
+  calls_ = 0;
+  startedAt_ = at_ = nowMs;
+}
+
+uint32_t Reconnector::pauseMs() const {
+  static const uint32_t PAUSES[RECONNECT_CALLS] = { RECONNECT_FIRST_MS, 3000, 5000, 10000, 15000 };
+  return calls_ < RECONNECT_CALLS ? PAUSES[calls_] : 0;
+}
+
+ReconnectStep Reconnector::tick(uint32_t nowMs, const ReconnectInputs &in) {
+  if (state_ == IDLE) return RECONNECT_NOTHING;
+  ReconnectStep end = RECONNECT_NOTHING;
+  if (in.cameUp) end = RECONNECT_CONNECTED;
+  else if (in.updating) end = RECONNECT_UPDATING;
+  else if (in.refused && state_ == CALLING) end = RECONNECT_REFUSED;
+  if (end == RECONNECT_NOTHING && state_ == CALLING) {
+    if (!in.wentDown && (uint32_t)(nowMs - at_) < PAGE_LIMIT_MS) return RECONNECT_NOTHING;
+    if (calls_ < RECONNECT_CALLS) {
+      state_ = WAITING;
+      at_ = nowMs;
+      return RECONNECT_NO_ANSWER;
+    }
+    end = RECONNECT_GAVE_UP;
+  }
+  if (end == RECONNECT_NOTHING) {
+    if ((uint32_t)(nowMs - startedAt_) > RECONNECT_WINDOW_MS) {
+      end = RECONNECT_GAVE_UP;
+    } else if ((uint32_t)(nowMs - at_) < pauseMs() || in.pairing || !in.audioIdle) {
+      return RECONNECT_NOTHING;
+    } else {
+      state_ = CALLING;
+      ++calls_;
+      at_ = nowMs;
+      return RECONNECT_CALL;
+    }
+  }
+  state_ = IDLE;
+  return end;
 }
 
 bool endsOffer(const uint8_t event[6], const uint8_t offeredTo[6], bool eventIsAnotherLink) {

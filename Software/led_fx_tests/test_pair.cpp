@@ -81,9 +81,9 @@ static void offerEnds() {
 
 static void value() {
   gTest = "KV3..KV6 AUDIO_LINK";
-  CHECK(encodes(KEY_STORED, AUDIO_NONE, PAGE_NONE, 0, 0, "01 02 00 00 00 00"), "KV3");
-  CHECK(encodes(KEY_STORED, AUDIO_CONNECTING, PAGE_CALLING, 0, 30, "01 02 01 01 00 1E"), "KV4");
-  CHECK(encodes(KEY_NONE, AUDIO_NONE, PAGE_FAILED, RESULT_NO_KEY, 0, "01 01 00 03 06 00"), "KV5");
+  CHECK(encodes(KEY_STORED, AUDIO_NONE, PAGE_NONE, 0, 0, "01 02 00 00 00 00 00"), "KV3");
+  CHECK(encodes(KEY_STORED, AUDIO_CONNECTING, PAGE_CALLING, 0, 30, "01 02 01 01 00 1E 00"), "KV4");
+  CHECK(encodes(KEY_NONE, AUDIO_NONE, PAGE_FAILED, RESULT_NO_KEY, 0, "01 01 00 03 06 00 00"), "KV5");
   AudioLink a;
   CHECK(decodes("01 02 00 03 05 0F AA", &a) && a.key == KEY_STORED && a.page == PAGE_FAILED &&
     a.result == RESULT_NO_ANSWER && a.waitSeconds == 15, "KV6 longer");
@@ -180,9 +180,9 @@ static void page() {
   CHECK(p.request(100, 1, OK) == RESULT_NONE, "seven weeks later the clock is not mistaken for too soon");
 
   gTest = "K14 who";
-  CHECK(!strcmp(startedBy(true, true, 0), "badge page"), "page");
-  CHECK(!strcmp(startedBy(false, true, 11999), "badge reconnect"), "library");
-  CHECK(!strcmp(startedBy(false, true, 12000), "phone") && !strcmp(startedBy(false, false, 0), "phone"), "phone");
+  CHECK(!strcmp(startedBy(true, false), "badge page") && !strcmp(startedBy(true, true), "badge page"), "page");
+  CHECK(!strcmp(startedBy(false, true), "badge reconnect"), "by itself");
+  CHECK(!strcmp(startedBy(false, false), "phone"), "phone");
 }
 
 // A badge whose bonds go away when they are told to, unless `stuck`; the links close `closeMs` after they are told to
@@ -273,8 +273,98 @@ static void forget() {
   CHECK(f.tick(500, in) == FORGET_CLOSE, "and it is closed");
 }
 
+static const ReconnectInputs QUIET = { false, false, true, false, false, false };
+
+static void reconnect() {
+  const uint32_t starts[] = { 0, 1000, 0xFFFFFFFFu - 9000u };  // also across the wrap
+  for (uint32_t t0 : starts) {
+    gTest = "KV14 nobody answers";
+    static const uint32_t CALLS[] = { 2000, 10120, 20240, 35360, 55480 };
+    Reconnector r;
+    CHECK(r.tick(t0, QUIET) == RECONNECT_NOTHING && !r.running(), "nothing before start");
+    r.start(t0);
+    int calls = 0;
+    uint32_t calledAt = 0, over = 0;
+    for (uint32_t t = 0; t <= 200000; t += 10) {
+      ReconnectInputs in = QUIET;
+      if (r.calling()) {
+        in.audioIdle = false;
+        in.wentDown = t - calledAt >= 5120;
+      }
+      const ReconnectStep s = r.tick(t0 + t, in);
+      if (s == RECONNECT_CALL) {
+        CHECK(calls < 5 && t == CALLS[calls], "when");
+        ++calls;
+        calledAt = t;
+        CHECK(r.call() == calls, "number");
+      } else if (s == RECONNECT_NO_ANSWER) {
+        CHECK(calls < 5 && r.pauseMs() == CALLS[calls] - t, "says when the next one is");
+      } else if (s != RECONNECT_NOTHING) {
+        CHECK(s == RECONNECT_GAVE_UP && !over, "gives up once");
+        over = t;
+      }
+    }
+    CHECK(calls == 5 && over == 60600 && !r.running(), "five calls in about a minute");
+
+    gTest = "KV15 the stack says nothing";
+    r.start(t0);
+    CHECK(r.tick(t0 + 2000, QUIET) == RECONNECT_CALL, "call");
+    ReconnectInputs busy = QUIET;
+    busy.audioIdle = false;
+    CHECK(r.tick(t0 + 16999, busy) == RECONNECT_NOTHING, "still waiting");
+    CHECK(r.tick(t0 + 17000, busy) == RECONNECT_NO_ANSWER, "15 s");
+    CHECK(r.tick(t0 + 75000, busy) == RECONNECT_NOTHING, "another connection is being made");
+    CHECK(r.tick(t0 + 75001, QUIET) == RECONNECT_GAVE_UP && !r.running(), "too late for another");
+  }
+
+  gTest = "KV16 what ends it";
+  for (int calling = 0; calling < 2; ++calling) {
+    for (int what = 0; what < 4; ++what) {
+      Reconnector r;
+      r.start(0);
+      if (calling) CHECK(r.tick(2000, QUIET) == RECONNECT_CALL, "call");
+      ReconnectInputs in = QUIET;
+      ReconnectStep want = RECONNECT_NOTHING;
+      if (what == 0) { in.cameUp = in.wentDown = true; want = RECONNECT_CONNECTED; }  // up and down between two looks
+      if (what == 1) { in.updating = true; want = RECONNECT_UPDATING; }
+      if (what == 2) { in.refused = in.wentDown = true; want = calling ? RECONNECT_REFUSED : RECONNECT_NOTHING; }
+      if (what == 3) r.stop();
+      CHECK(r.tick(1999 + 2 * calling, in) == want, "the reason");
+      const bool goesOn = what == 2 && !calling;  // an older refusal is not this call's
+      CHECK(r.running() == goesOn, "over");
+      if (!goesOn) CHECK(r.tick(60000, QUIET) == RECONNECT_NOTHING, "nothing follows");
+    }
+  }
+  gTest = "KV16 what delays it";
+  for (int what = 0; what < 2; ++what) {
+    Reconnector r;
+    r.start(0);
+    ReconnectInputs in = QUIET;
+    if (what == 0) in.pairing = true;
+    else in.audioIdle = false;
+    CHECK(r.tick(2000, in) == RECONNECT_NOTHING && r.tick(30000, in) == RECONNECT_NOTHING, "waits");
+    CHECK(r.tick(30001, QUIET) == RECONNECT_CALL && r.call() == 1, "then calls");
+  }
+
+  gTest = "K8 reconnecting";
+  AudioLink a = { KEY_STORED, 0, 0, 0, 0, 1 };
+  uint8_t one[AUDIO_LINK_LEN], two[AUDIO_LINK_LEN];
+  encodeAudioLink(a, one);
+  CHECK(one[6] == 1, "KV3 byte 6");
+  a.waitSeconds = 9;
+  encodeAudioLink(a, two);
+  CHECK(!worthNotifying(one, two), "the seconds alone are not told");
+  a.reconnecting = 0;
+  encodeAudioLink(a, two);
+  CHECK(worthNotifying(one, two), "the end is told");
+  AudioLink d;
+  CHECK(decodes("01 02 00 00 00 00 01 77", &d) && d.reconnecting == 1, "KV6 an eighth byte");
+  CHECK(decodes("01 02 00 00 00 00 05", &d) && !d.reconnecting && decodes("01 02 00 00 00 00", &d) && !d.reconnecting, "KV6 unknown or missing");
+}
+
 int main() {
   forget();
+  reconnect();
   offer();
   offerEnds();
   value();

@@ -172,18 +172,19 @@ void smallScreenTests(Size size) {
           await settle(tester, 6000);
           await _lookThrough(tester, 'step, offered');
           await tapKey(tester, 'connect-sound-button');
+          await settle(tester, 18000); // the badge calls first
         }
         await settle(tester, 13000);
-        expect(find.byKey(const Key('sound-call-button')), findsOneWidget);
+        expect(find.byKey(const Key('sound-retry-button')), findsOneWidget);
         await _lookThrough(tester, 'step, failed');
         await tapKey(tester, 'skip-sound-button');
         await _lookThrough(tester, 'Live, offered');
         expect(find.byKey(const Key('connect-sound-button')).hitTestable(), findsOneWidget);
         await tapKey(tester, 'connect-sound-button');
         await _lookThrough(tester, 'Live, trying');
-        await settle(tester, 13000);
+        await settle(tester, 31000);
         await _lookThrough(tester, 'Live, failed');
-        expect(find.byKey(const Key('sound-call-button')).hitTestable(), findsOneWidget);
+        expect(find.byKey(const Key('sound-retry-button')).hitTestable(), findsOneWidget);
       });
     }
 

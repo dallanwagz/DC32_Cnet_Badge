@@ -30,16 +30,19 @@ void pairingEnded(const esp_ble_auth_cmpl_t &info);               // onAuthentic
 void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
 void gattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gattsIf, esp_ble_gatts_cb_param_t *param);
 void audioState(esp_a2d_connection_state_t state, const uint8_t peer[6]);
-void badgeReconnects();                                           // the A2DP library calls the last phone
 
 // From loop() only
-void windowOpened();                                              // K3
+void windowOpened();                                              // K3, K27
 void startForget(uint32_t nowMs);                                 // K6: every phone, both kinds of bond
 // Runs a started forget. The caller does FORGET_CLOSE (audio and advertising; the LE links are closed here), DONE and
 // GAVE_UP; the bonds are removed here.
 pairing::ForgetStep forgetLoop(uint32_t nowMs);
 // COMMAND 27 from connection `connId` (K10). True: call `out` now.
 bool pageRequested(uint32_t nowMs, uint16_t connId, bool updating, uint8_t out[6]);
+// After a start: call the last phone (K25). `last`: the recorded one, or NULL. After begin().
+void startReconnect(uint32_t nowMs, const uint8_t last[6]);
+bool reconnectLoop(uint32_t nowMs, bool updating, uint8_t out[6]);  // true: call `out` now
+bool newAudioPhone(uint8_t out[6]);                               // true once per change: record `out` (K26)
 // True: make the badge connectable on Classic again (K5, K12)
 bool loop(uint32_t nowMs);
 

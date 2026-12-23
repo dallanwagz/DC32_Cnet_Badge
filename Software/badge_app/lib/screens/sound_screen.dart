@@ -42,23 +42,16 @@ class SoundSteps extends StatelessWidget {
   }
 }
 
-/// "Try again" and "Let the badge call this phone", where they can do something (SPEC-PAIR K17, K20).
+/// "Try again", where it can do something (SPEC-PAIR K17).
 class _MoreWays extends StatelessWidget {
   const _MoreWays({required this.sound});
 
   final SoundConnect sound;
 
   @override
-  Widget build(BuildContext context) => Wrap(alignment: WrapAlignment.center, children: <Widget>[
-        // As wide as their words, so that both fit in one line where they can
-        if (sound.canRetry)
-          IntrinsicWidth(
-              child: QuietButton(key: const Key('sound-retry-button'), label: 'Try again', onTap: sound.tryNow)),
-        if (sound.canCall)
-          IntrinsicWidth(
-              child: QuietButton(
-                  key: const Key('sound-call-button'), label: 'Let the badge call this phone', onTap: sound.callPhone)),
-      ]);
+  Widget build(BuildContext context) => Center(
+      child: IntrinsicWidth(
+          child: QuietButton(key: const Key('sound-retry-button'), label: 'Try again', onTap: sound.tryNow)));
 }
 
 /// A line that fills while the phone has time to connect. Nothing when the phone asks something, or with reduce motion.
@@ -116,7 +109,11 @@ class SoundPrompt extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           Text(switch (phase) {
-            SoundPhase.trying => 'Your phone is making a second connection, for music.',
+            SoundPhase.trying when sound.way == SoundWay.badge => 'Your badge is calling this phone.',
+            SoundPhase.trying when sound.way == SoundWay.wait => 'A sound connection is being made.',
+            SoundPhase.trying => 'Waiting for this phone to make the connection for music.',
+            _ when sound.badgeCalling => 'Your badge is calling this phone. It tries for about a minute.',
+            _ when sound.connecting => 'A sound connection is being made.',
             SoundPhase.offer => 'Music needs a second connection to your badge.',
             SoundPhase.instructions when phone.isAndroid =>
               'Choose $badgeAdvertisedName in this phone’s Bluetooth settings, then play something.',
@@ -142,7 +139,7 @@ class SoundPrompt extends StatelessWidget {
               height: 44,
             ),
           ],
-          if (sound.canRetry || sound.canCall) _MoreWays(sound: sound),
+          if (sound.canRetry) _MoreWays(sound: sound),
         ],
       ),
     );
@@ -238,7 +235,7 @@ class SoundStepScreen extends StatelessWidget {
                           onTap: phone.openBluetoothSettings,
                         ),
                       ],
-                      if (sound.canRetry || sound.canCall) _MoreWays(sound: sound),
+                      if (sound.canRetry) _MoreWays(sound: sound),
                       QuietButton(
                         key: const Key('skip-sound-button'),
                         label: 'Skip for now',

@@ -160,7 +160,7 @@ void main() {
     await tapKey(tester, 'connect-sound-button');
     await settle(tester, 4000);
     await _shot(tester, '02j-live-sound-trying');
-    await settle(tester, 9000);
+    await settle(tester, 27000);
     await _shot(tester, '02k-live-sound-failed');
   });
 
