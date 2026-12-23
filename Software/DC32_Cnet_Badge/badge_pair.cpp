@@ -120,17 +120,18 @@ const char *startedBy(bool paging, bool reconnecting) {
   return paging ? "badge page" : reconnecting ? "badge reconnect" : "phone";
 }
 
-Reconnector::Reconnector() : state_(IDLE), calls_(0), startedAt_(0), at_(0) {}
+Reconnector::Reconnector() : state_(IDLE), calls_(0), firstMs_(RECONNECT_FIRST_MS), startedAt_(0), at_(0) {}
 
-void Reconnector::start(uint32_t nowMs) {
+void Reconnector::start(uint32_t nowMs, bool held) {
   state_ = WAITING;
+  firstMs_ = held ? RECONNECT_HELD_MS : RECONNECT_FIRST_MS;
   calls_ = 0;
   startedAt_ = at_ = nowMs;
 }
 
 uint32_t Reconnector::pauseMs() const {
-  static const uint32_t PAUSES[RECONNECT_CALLS] = { RECONNECT_FIRST_MS, 3000, 5000, 10000, 15000 };
-  return calls_ < RECONNECT_CALLS ? PAUSES[calls_] : 0;
+  static const uint32_t PAUSES[RECONNECT_CALLS] = { 0, 3000, 5000, 10000, 15000 };
+  return calls_ == 0 ? firstMs_ : calls_ < RECONNECT_CALLS ? PAUSES[calls_] : 0;
 }
 
 ReconnectStep Reconnector::tick(uint32_t nowMs, const ReconnectInputs &in) {

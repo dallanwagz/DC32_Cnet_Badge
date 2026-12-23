@@ -317,6 +317,52 @@ static void reconnect() {
     CHECK(r.tick(t0 + 75001, QUIET) == RECONNECT_GAVE_UP && !r.running(), "too late for another");
   }
 
+  gTest = "KV18 the phone may still hold the old link";
+  for (uint32_t t0 : starts) {
+    static const uint32_t CALLS[] = { 20000, 28120, 38240, 53360, 73480 };
+    Reconnector r;
+    r.start(t0, true);
+    CHECK(r.pauseMs() == 20000, "says when the first one is");
+    int calls = 0;
+    uint32_t calledAt = 0, over = 0;
+    for (uint32_t t = 0; t <= 200000; t += 10) {
+      ReconnectInputs in = QUIET;
+      if (r.calling()) {
+        in.audioIdle = false;
+        in.wentDown = t - calledAt >= 5120;
+      }
+      const ReconnectStep s = r.tick(t0 + t, in);
+      if (s == RECONNECT_CALL) {
+        CHECK(calls < 5 && t == CALLS[calls], "when");
+        ++calls;
+        calledAt = t;
+      }
+      if (s == RECONNECT_GAVE_UP) over = t;
+    }
+    CHECK(calls == 5 && over == 78600 && !r.running(), "all five calls fit");
+
+    r.start(t0, true);
+    ReconnectInputs up = QUIET;
+    up.cameUp = true;
+    CHECK(r.tick(t0 + 5000, up) == RECONNECT_CONNECTED && !r.running(), "the phone was first");
+    r.start(t0);
+    CHECK(r.tick(t0 + 1999, QUIET) == RECONNECT_NOTHING && r.tick(t0 + 2000, QUIET) == RECONNECT_CALL, "without it as before");
+
+    gTest = "KV19 refused, the stack waits";
+    r.start(t0);
+    ReconnectInputs waits = QUIET;
+    waits.audioIdle = false;
+    CHECK(r.tick(t0 + 2000, QUIET) == RECONNECT_CALL, "call 1");
+    CHECK(r.tick(t0 + 17000, waits) == RECONNECT_NO_ANSWER, "failed");
+    bool quiet = true;
+    for (uint32_t t = 17010; t < 62000; t += 10) quiet = quiet && r.tick(t0 + t, waits) == RECONNECT_NOTHING;
+    CHECK(quiet && r.running(), "no call into the wait");
+    ReconnectInputs down = QUIET;
+    down.wentDown = true;
+    CHECK(r.tick(t0 + 62000, down) == RECONNECT_CALL && r.call() == 2, "call 2 at once");
+    gTest = "KV18 the phone may still hold the old link";
+  }
+
   gTest = "KV16 what ends it";
   for (int calling = 0; calling < 2; ++calling) {
     for (int what = 0; what < 4; ++what) {

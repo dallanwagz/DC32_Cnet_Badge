@@ -27,6 +27,10 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
 - F9 One call takes 5.12 s when nobody answers (page timeout 8192 slots). While the badge calls, it cannot be called.
 - F10 When the called phone says it has no key any more, Bluedroid drops the stored one and pairs again by itself, once, on the same link (`btm_sec_auth_complete`). If that
   fails with an authentication error, the bond is deleted.
+- F11 A phone does not notice that the badge restarted. It keeps the Classic link until its supervision timeout (20 s by default) and refuses a call meanwhile with "connection already exists" (HCI 0x0B, logged as
+  0x10b). L2CAP takes that for two calls that crossed: it keeps the channel, goes back to "connecting" and waits for the phone's call until its own link timer of 60 s ends
+  (`l2c_csm_closed`, `l2c_link_hci_conn_comp`, `L2CAP_LINK_CONNECT_TOUT`). Only then is "disconnected" reported. Meanwhile a new `esp_a2d_connect` is ignored and a disconnect is not handled
+  (`btc_av_state_opening_handler`). `BTA_AvClose` would free the memory of the service search that still runs. So nothing public shortens these 60 s.
 
 ## Security
 
@@ -121,6 +125,15 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
   - BEGIN ends the calls of K25 for good (K27), and 27 is refused (4). The phone of K26 is recorded after the update, if it did not end in a restart.
   - A call that is already running cannot be taken back: the stack ignores a disconnect while it connects (`btc_av_state_opening_handler`). So the update is admitted at once but waits in
     PREPARING until the call has ended, however it ends, and at most 16 s (SPEC-OTA G16). No flash is erased and no data flows while the badge calls.
+- K33 The refusal of F11 is avoided, because it cannot be repaired. Two parts:
+  - Before the restart that ends an update, in the 1.5 s after DONE (SPEC-OTA G5), the badge closes its Classic links itself (`BTA_DmCloseACL`, which only posts a message, as every `esp_` call does) and lets
+    nobody connect or be called over Classic again. The restart does not wait for it. The phone then has no old link, and the first call after 2 s (K25) can connect: sound is expected about 5 s after the start.
+  - Every Classic link that comes up leaves a mark in memory that survives a reset (RTC, no flash), and the last one that goes down removes it. A badge that starts with the mark, after a crash, a
+    watchdog or a link that did not close in time, makes its first call after 20 s instead of 2 s. Sound then returns after about 25 s, not a minute. The mark is used once.
+- K34 The retry timing after a refusal with 0x0B, should it happen all the same: the call counts as failed after 15 s, and the next one goes out when the stack has given up its wait, 60 s after the call began,
+  still within the 75 s of K25. The log then says so instead of naming the pause. This remains after a power cut that is shorter than the phone's timeout (the mark is lost), after the first
+  update from build 13 or older (it restarts without closing the link), with a phone whose timeout is longer than 20 s, and after a 27 sent in the first 20 s with the mark.
+  *Rejected:* sending a second page by hand into the stack's wait (`btsnd_hcic_create_conn`). L2CAP would accept its result, but the function changes security-manager state that belongs to another task.
 
 ## App
 
@@ -169,6 +182,8 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
 - KV15 a call without any answer from the stack counts as failed after 15 s; no call begins after 75 s.
 - KV16 audio of any phone, an update, a refused key or a stop ends it, waiting or calling, and nothing follows; a pairing or a connection being made only delays the next call.
 - KV17 BEGIN during a call: SPEC-OTA G16.
+- KV18 started with the mark, nobody answers: calls at 20.0, 28.1, 38.2, 53.4 and 73.5 s, "gave up" at 78.6 s; audio that comes up before the first call ends it. A start without the mark is KV14 again.
+- KV19 a call refused with 0x0B at 2.0 s: failed at 17.0 s, no call while the stack still waits, call 2 as soon as it reports "disconnected" at 62.0 s.
 
 ## Review (2026-12-22, Gemma 4 31B through `harness`; GPT-6 was out of credit and Gemini out of quota)
 
@@ -196,3 +211,6 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
   came and went at once is recorded too; the card no longer says "calling this phone" after the badge refused to.
 - KH7 Build 12-3305483: after the restart of an update and after a power cycle the badge called the phone, and audio connected on call 1 of 5, 4 to 6 s after the start. K25 works.
   Not run yet: one tap after "gave up", the pairing window during the calls, and K32, which came later from a second review by GPT-6.
+- KH8 Build 13-1f974ab, installed by build 12 with audio connected and paused: audio came back 63 s after the start. Call 1 failed after 2 s with 0x10b, and call 2 went out exactly 60 s after call 1 and
+  connected at once. Cause: F11. Hence K33 and K34.
+- KH9 K33 and K34 were reviewed by GPT-6 through `harness` before any hardware run. Taken: the links that are up are closed, not the bonded phones, and also one that comes up after DONE.
