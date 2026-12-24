@@ -1,5 +1,5 @@
 #pragma once
-// Just enough of Arduino, the BLE library and Bluedroid to run pair_service.cpp on the host (SPEC-PAIR KV26..KV31).
+// Just enough of Arduino, the BLE library and Bluedroid to run pair_service.cpp on the host (SPEC-PAIR KV25..KV30).
 // run_host_tests.sh makes a header of each name pair_service.cpp includes, all of which come here.
 #include <stddef.h>
 #include <stdint.h>

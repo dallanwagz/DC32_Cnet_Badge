@@ -55,7 +55,7 @@ static void offer() {
       }
     }
   }
-  CHECK(offers == 3, "KV2, KV21: no bond (theirs or not is all the same), or only theirs");
+  CHECK(offers == 3, "KV2, KV21: no bond, whosever; or one, theirs");
   OfferInputs in = good;
   in.classicBonds = -1;
   CHECK(offerAudioKey(in) == OFFER_HAS_BOND, "an unreadable bond list counts as a bond");
@@ -71,12 +71,84 @@ static void offer() {
   }
 }
 
-static void offerEnds() {
-  gTest = "K5 end";
+static const char *IRK = "9b 7d 39 0a a6 10 10 34 05 ad c8 57 a3 34 02 ec";  // lowest byte first
+// Knows one block: the sample data of the Bluetooth Core specification
+static void sampleAes(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) {
+  const bool sample = eqHex(key, 16, "ec 02 34 a3 57 c8 ad 05 34 10 10 a6 0a 39 7d 9b") &&
+    eqHex(in, 16, "00 00 00 00 00 00 00 00 00 00 00 00 00 70 81 94");
+  memset(out, 0xEE, 16);
+  if (sample) hex("15 9d 5f b7 2e be 23 11 a4 8c 1b dc c4 0d fb aa", out);
+}
+
+static void admission() {
   const uint8_t phone[6] = { 1, 2, 3, 4, 5, 6 }, other[6] = { 6, 5, 4, 3, 2, 1 };
-  CHECK(endsOffer(phone, phone, false) && endsOffer(phone, phone, true), "its own phone");
-  CHECK(!endsOffer(other, phone, true), "a known phone coming back does not reopen Classic");
-  CHECK(endsOffer(other, phone, false), "an address of no link is the pairing's");
+  gTest = "KV22 one pairing, and whose result counts";
+  Admission a;
+  a.ask(1000, true, true);
+  a.from(phone);
+  a.ask(2000, true, false);
+  a.from(other);
+  CHECK(a.offered() && !a.poll(35999, true, 35000), "a second request changes nothing");
+  CHECK(!a.ended(other, true).paired && !a.ended(other, false).wasOffered && a.offered(), "another phone's result never counts");
+  Admission::End e = a.ended(phone, true);
+  CHECK(e.paired && e.wasOffered && !a.granted() && !a.ended(phone, true).paired, "its own does, once");
+  a.ask(1, true, false);
+  a.from(phone);
+  a.ask(2, false, false);
+  CHECK(!a.ended(other, false).paired && a.granted() && a.ended(phone, true).paired, "nor without an offer, nor a refused one");
+  a.ask(3, false, true);
+  a.from(phone);
+  CHECK(!a.granted() && !a.offered() && !a.ended(phone, true).paired, "a closed window lets nobody in");
+  a.ask(4, true, true);
+  a.from(phone);
+  CHECK(a.poll(35004, true, 35000) && !a.offered() && a.ended(phone, true).paired, "a success after the limit is still a new bond");
+
+  gTest = "KV23 when the offer is withdrawn";
+  Admission b;
+  b.ask(0xFFFFFF00u, true, true);
+  b.from(phone);
+  CHECK(!b.poll(0x100, true, 35000) && b.poll(0x100, false, 35000) && !b.withdrawn(), "one without an answer: stays");
+  b.ended(phone, false);
+  CHECK(!b.withdrawn(), "its late result does not count again");
+  b.ask(1, true, true);
+  CHECK(b.poll(35001, true, 35000) && b.withdrawn(), "two in a row");
+  b.windowOpened();
+  CHECK(b.withdrawn(), "also in the next window");
+  b.ask(1, true, false);
+  b.from(phone);
+  b.ended(phone, false);
+  b.windowOpened();
+  CHECK(!b.withdrawn(), "until a pairing without the offer is over");
+  b.ask(1, true, true);
+  b.from(phone);
+  b.gotKeys();
+  b.ended(phone, false);
+  CHECK(b.withdrawn(), "after the keys: at once (K3)");
+  b.windowOpened();
+  CHECK(!b.withdrawn(), "for this window");
+
+  b.ask(1, true, true); b.poll(2, false, 35000);
+  b.ask(3, true, true); b.poll(4, false, 35000);
+  b.ask(5, true, false); b.poll(6, false, 35000);
+  b.windowOpened();
+  CHECK(!b.withdrawn(), "also when the one without the offer just ends");
+
+  gTest = "KV24 whose address";
+  uint8_t irk[16], addr[6];
+  hex(IRK, irk);
+  hex("70 81 94 0d fb aa", addr);
+  CHECK(resolves(addr, irk, sampleAes), "sample data");
+  addr[5] ^= 1;
+  CHECK(!resolves(addr, irk, sampleAes), "another hash");
+  addr[5] ^= 1;
+  addr[0] = 0xF0;
+  CHECK(!resolves(addr, irk, sampleAes), "a static random address");
+
+  gTest = "KV24 one bond for one phone";
+  Bond l[4] = { { { 1 }, { 9 }, 0 }, { { 2 }, { 9 }, 1 }, { { 3 }, { 8 }, 2 }, { { 4 }, { 9 }, 3 } };
+  CHECK(!superseded(l, 4, 0) && superseded(l, 4, 1) && !superseded(l, 4, 2) && superseded(l, 4, 3), "the newest stays");
+  l[3].order = -1;
+  CHECK(superseded(l, 4, 0) && superseded(l, 4, 1) && !superseded(l, 4, 3), "or the one just made");
 }
 
 static void value() {
@@ -447,129 +519,12 @@ static void classicLinks() {
   CHECK(full.count() == ClassicLinks::MAX, "keeps the first ones");
 }
 
-static const char *IRK = "9b 7d 39 0a a6 10 10 34 05 ad c8 57 a3 34 02 ec";  // lowest byte first
-// Knows one block: the sample data of the Bluetooth Core specification
-static void sampleAes(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) {
-  const bool sample = eqHex(key, 16, "ec 02 34 a3 57 c8 ad 05 34 10 10 a6 0a 39 7d 9b") &&
-    eqHex(in, 16, "00 00 00 00 00 00 00 00 00 00 00 00 00 70 81 94");
-  memset(out, 0xEE, 16);
-  if (sample) hex("15 9d 5f b7 2e be 23 11 a4 8c 1b dc c4 0d fb aa", out);
-}
-
-static Bond bond(uint8_t addr, uint8_t identity) {  // identity 0: none
-  Bond b;
-  memset(&b, 0, sizeof(b));
-  memset(b.addr, addr, 6);
-  b.hasIdentity = identity != 0;
-  memset(b.identity, identity, 6);
-  return b;
-}
-
-static void whoAsks() {
-  gTest = "KV22 which phone is behind an address";
-  uint8_t irk[16], addr[6];
-  hex(IRK, irk);
-  hex("70 81 94 0d fb aa", addr);
-  CHECK(resolves(addr, irk, sampleAes), "sample data");
-  addr[5] ^= 1;
-  CHECK(!resolves(addr, irk, sampleAes), "another hash");
-  addr[5] ^= 1;
-  addr[0] = 0xF0;
-  CHECK(!resolves(addr, irk, sampleAes), "a static random address");
-  addr[0] = 0x70;
-  Bond b[3] = { bond(1, 0), bond(2, 0xA2), bond(3, 0xA3) };
-  memcpy(b[2].irk, irk, 16);
-  CHECK(bondOf(b, 3, addr, sampleAes) == 2, "by the identity key");
-  CHECK(bondOf(b, 3, b[1].addr, sampleAes) == 1, "by the address it is filed under");
-  CHECK(bondOf(b, 3, b[1].identity, sampleAes) == 1, "by the identity address");
-  CHECK(bondOf(b, 2, addr, sampleAes) == -1 && bondOf(b, 0, addr, sampleAes) == -1, "nobody");
-  b[2].hasIdentity = false;
-  CHECK(bondOf(b, 3, addr, sampleAes) == -1, "no identity, no key to try");
-}
-
-static void oneBondEach() {
-  gTest = "KV23 one phone, one LE bond";
-  const Bond b[4] = { bond(1, 0xAA), bond(2, 0xAA), bond(3, 0xBB), bond(4, 0xAA) };
-  for (int i = 0; i < 4; ++i) {
-    CHECK(superseded(b, 4, i, NULL) == (i == 1 || i == 3), "the newest stays");
-    CHECK(superseded(b, 4, i, b[3].addr) == (i == 0 || i == 1), "the one just paired stays");
-    CHECK(superseded(b, 4, i, b[2].addr) == (i == 1 || i == 3), "another phone's pairing changes nothing");
-  }
-  const Bond none[2] = { bond(1, 0), bond(2, 0) };
-  CHECK(!superseded(none, 2, 0, NULL) && !superseded(none, 2, 1, NULL), "without an identity");
-}
-
-static void admission() {
-  gTest = "KV24 one pairing at a time";
-  Admission a;
-  a.ask(1000, true, true);
-  CHECK(a.granted() && a.offered() && !a.poll(1100, true, 35000), "runs");
-  a.ask(2000, true, false);
-  CHECK(a.offered() && a.askedAt() == 1000, "a second request changes nothing");
-  CHECK(a.poll(36000, true, 35000) && !a.granted() && !a.offered() && !a.withdrawn(), "silent for 35 s");
-  Admission::End e = a.ended(false);
-  CHECK(!e.wasOffered && !e.paired, "its late end is nobody's");
-  a.ask(40000, true, true);
-  e = a.ended(false);
-  CHECK(e.wasOffered && a.withdrawn(), "the second in a row withdraws the offer; the late end did not count");
-  a.windowOpened();
-  CHECK(a.withdrawn(), "in the next window too");
-  a.ask(50000, true, false);
-  a.ended(false);
-  a.windowOpened();
-  CHECK(!a.withdrawn(), "until one without the audio key has failed as well");
-  a.ask(60000, true, true);
-  a.gotKeys();
-  a.ended(false);
-  CHECK(a.withdrawn(), "after the keys: at once");
-  Admission b;
-  b.ask(0xFFFFFF00u, true, true);
-  CHECK(!b.poll(0x100, true, 35000) && b.poll(0x100, false, 35000), "over the clock's end; no link, no pairing");
-  b.ask(1, false, true);
-  CHECK(!b.granted() && !b.offered() && !b.ended(true).paired, "a closed window lets nobody in");
-}
-
-static void bondCare() {
-  gTest = "KV25 when bonds are looked after";
-  for (int m = 0; m < 256; ++m) {
-    const CareInputs in = { (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0, (m & 16) != 0, (m & 32) != 0, (m & 64) != 0, (m & 128) != 0 };
-    BondCare c;
-    const CareStep s = c.next(CARE_QUIET_MS, in);
-    if (in.held) CHECK(s == CARE_NOTHING, "never during an update or a forget");
-    if (in.pairing) CHECK(s == CARE_NOTHING || s == CARE_PUT_BACK, "nothing is deleted while somebody pairs");
-    if (in.classicBusy) CHECK(s != CARE_REPLACE_CLASSIC && s != CARE_RELOAD, "Classic is in use");
-    if (in.anyLeLink) CHECK(s != CARE_RELOAD, "LE is in use");
-    if (!in.held && in.putBack) CHECK(s == CARE_PUT_BACK, "first of all");
-    if (!in.putBack && !in.paired && !in.oldClassic && !in.reload) CHECK(s == CARE_NOTHING, "nothing to do");
-  }
-  BondCare c;
-  CareInputs in = {};
-  in.reload = in.anyLeLink = true;
-  CHECK(c.next(5000, in) == CARE_NOTHING, "a link");
-  in.anyLeLink = false;
-  CHECK(c.next(5000 + CARE_QUIET_MS - 1, in) == CARE_NOTHING && c.next(5000 + CARE_QUIET_MS, in) == CARE_RELOAD, "300 ms after it");
-}
-
-static void failedPairings() {
-  gTest = "KV24 what a failed pairing means";
-  CHECK(!withdrawsOffer(false, 1), "nobody answered the question");
-  CHECK(withdrawsOffer(false, 2), "twice");
-  CHECK(withdrawsOffer(true, 1), "after the keys");
-  CHECK(strstr(failText(0x55), "phone") != NULL && strstr(failText(0x56), "refused") != NULL, "F15");
-  CHECK(strcmp(failText(0xEE), "other") == 0, "unknown");
-}
-
 int main() {
   classicLinks();
   forget();
   reconnect();
   offer();
-  whoAsks();
-  oneBondEach();
   admission();
-  bondCare();
-  failedPairings();
-  offerEnds();
   value();
   page();
   printf("%d passed, %d failed\n", gPass, gFail);

@@ -25,92 +25,6 @@ const char *offerText(Offer offer) {
   }
 }
 
-bool withdrawsOffer(bool keysExchanged, int failures) { return keysExchanged || failures >= 2; }
-
-const char *failText(uint8_t reason) {
-  switch (reason) {
-    case 0x50: return "authentication requirements";
-    case 0x51: return "confirm value wrong";
-    case 0x52: return "pairing not supported";
-    case 0x55: return "the phone gave no reason, or a key could not be derived";
-    case 0x56: return "refused, or too many attempts";
-    case 0x58: return "key check wrong";
-    case 0x61: return "encryption failed";
-    case 0x63: return "no answer for 30 s";
-    case 0x66: return "the link ended";
-    default: return "other";
-  }
-}
-
-bool resolves(const uint8_t addr[6], const uint8_t irk[16], Aes128 aes) {
-  if ((addr[0] & 0xC0) != 0x40) return false;  // not a resolvable address
-  uint8_t key[16], in[16] = {}, out[16];
-  for (int i = 0; i < 16; ++i) key[i] = irk[15 - i];
-  memcpy(in + 13, addr, 3);
-  aes(key, in, out);
-  return memcmp(out + 13, addr + 3, 3) == 0;
-}
-
-int bondOf(const Bond *bonds, int count, const uint8_t addr[6], Aes128 aes) {
-  for (int i = 0; i < count; ++i) {
-    if (memcmp(bonds[i].addr, addr, 6) == 0) return i;
-    if (bonds[i].hasIdentity && memcmp(bonds[i].identity, addr, 6) == 0) return i;
-  }
-  for (int i = 0; i < count; ++i) {
-    if (bonds[i].hasIdentity && resolves(addr, bonds[i].irk, aes)) return i;
-  }
-  return -1;
-}
-
-bool superseded(const Bond *bonds, int count, int i, const uint8_t *fresh) {
-  if (!bonds[i].hasIdentity) return false;
-  if (fresh != NULL && memcmp(bonds[i].addr, fresh, 6) == 0) return false;
-  for (int j = 0; j < count; ++j) {
-    if (j == i || !bonds[j].hasIdentity || memcmp(bonds[j].identity, bonds[i].identity, 6) != 0) continue;
-    if (j < i || (fresh != NULL && memcmp(bonds[j].addr, fresh, 6) == 0)) return true;
-  }
-  return false;
-}
-
-void Admission::offerFailed() {
-  if (withdrawsOffer(keys_, ++failures_)) withdrawn_ = true;
-}
-
-void Admission::ask(uint32_t nowMs, bool windowOpen, bool offer) {
-  if (offered_) return;  // a second request during an offered pairing: that one keeps its clock and its protection (K5)
-  if (granted_ && !windowOpen) return;  // somebody else's, refused
-  granted_ = windowOpen;
-  offered_ = windowOpen && offer;
-  keys_ = false;
-  at_ = nowMs;
-}
-
-Admission::End Admission::ended(bool success) {
-  const End end = { success && granted_, offered_ };
-  if (end.wasOffered && !success) offerFailed();
-  if (granted_ && (success || !end.wasOffered)) failures_ = 0;  // it worked, or it failed without the audio key as well
-  granted_ = offered_ = false;
-  return end;
-}
-
-bool Admission::poll(uint32_t nowMs, bool anyLink, uint32_t limitMs) {
-  const bool silent = offered_ && (!anyLink || (uint32_t)(nowMs - at_) >= limitMs);
-  if (silent) offerFailed();
-  if (silent || !anyLink) granted_ = offered_ = false;
-  return silent;
-}
-
-CareStep BondCare::next(uint32_t nowMs, const CareInputs &in) {
-  if (in.anyLeLink || in.classicBusy || in.pairing) busyAt_ = nowMs;
-  if (in.held) return CARE_NOTHING;
-  if (in.putBack) return CARE_PUT_BACK;
-  if (in.pairing) return CARE_NOTHING;
-  if (in.paired) return CARE_REPLACE_LE;
-  if (in.oldClassic && !in.classicBusy) return CARE_REPLACE_CLASSIC;
-  if (in.reload && (uint32_t)(nowMs - busyAt_) >= CARE_QUIET_MS) return CARE_RELOAD;
-  return CARE_NOTHING;
-}
-
 bool knownSdkConfig(const uint8_t config[SDK_CONFIG_LEN]) {
   // auth SC+MITM+bond, IO keyboard+display, both key sets 0x0F, key size 16..7, no required auth, no OOB
   static const uint8_t PINNED[SDK_CONFIG_LEN] = { 0x0D, 0x04, 0x0F, 0x0F, 0x10, 0x07, 0x00, 0x00 };
@@ -251,8 +165,60 @@ ReconnectStep Reconnector::tick(uint32_t nowMs, const ReconnectInputs &in) {
   return end;
 }
 
-bool endsOffer(const uint8_t event[6], const uint8_t offeredTo[6], bool eventIsAnotherLink) {
-  return !eventIsAnotherLink || memcmp(event, offeredTo, 6) == 0;
+bool resolves(const uint8_t addr[6], const uint8_t irk[16], Aes128 aes) {
+  if ((addr[0] & 0xC0) != 0x40) return false;  // not a resolvable address
+  uint8_t key[16], in[16] = {}, out[16];
+  for (int i = 0; i < 16; ++i) key[i] = irk[15 - i];
+  memcpy(in + 13, addr, 3);
+  aes(key, in, out);
+  return memcmp(out + 13, addr + 3, 3) == 0;
+}
+
+bool superseded(const Bond *bonds, int count, int i) {
+  for (int j = 0; j < count; ++j) {
+    if (bonds[j].order < bonds[i].order && memcmp(bonds[j].identity, bonds[i].identity, 6) == 0) return true;
+  }
+  return false;
+}
+
+void Admission::ask(uint32_t nowMs, bool windowOpen, bool offer) {
+  if (offered_ || (granted_ && !windowOpen)) return;  // the one that runs keeps its protection (K5)
+  granted_ = windowOpen;
+  offered_ = windowOpen && offer;
+  addressed_ = keys_ = false;
+  at_ = nowMs;
+}
+
+void Admission::from(const uint8_t addr[6]) {
+  if (!granted_ || addressed_) return;
+  addressed_ = true;
+  memcpy(addr_, addr, 6);
+}
+
+void Admission::offerFailed() {
+  if (++failures_ >= 2 || keys_) withdrawn_ = true;
+}
+
+Admission::End Admission::ended(const uint8_t addr[6], bool success) {
+  End end = { false, false };
+  if (!addressed_ || memcmp(addr, addr_, 6) != 0) return end;
+  addressed_ = false;
+  end.paired = success;
+  end.wasOffered = offered_;
+  if (offered_ && !success) offerFailed();
+  else if (granted_ || success) failures_ = 0;  // it worked, or it failed without the audio key as well
+  granted_ = offered_ = false;
+  return end;
+}
+
+bool Admission::poll(uint32_t nowMs, bool anyLink, uint32_t limitMs) {
+  if (!anyLink) addressed_ = false;  // no result can follow; after the limit alone one still can
+  if (!granted_ || (anyLink && (uint32_t)(nowMs - at_) < limitMs)) return false;
+  const bool silent = offered_;
+  if (silent) offerFailed();
+  else failures_ = 0;
+  granted_ = offered_ = false;
+  return silent;
 }
 
 ClassicLinks::ClassicLinks() { memset(slots_, 0, sizeof(slots_)); }

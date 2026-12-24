@@ -11,7 +11,7 @@ for h in Arduino BLEDevice BLE2902 esp_attr esp_a2dp_api esp_gap_ble_api esp_gap
 done
 one() {
   X=
-  [ "$1" = test_bonds ] && X="-I$O/inc -I. $S/pair_service.cpp $S/bond_store.cpp"
+  [ "$1" = test_bonds ] && X="-I$O/inc -I. $S/pair_service.cpp"
   clang++ -std=c++11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -I$S "$1.cpp" $S/led_fx.cpp \
     $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp $S/badge_pair.cpp $S/badge_pads.cpp $X -o "$O/$1" >"$O/$1.log" 2>&1 &&
     "$O/$1" >>"$O/$1.log" 2>&1

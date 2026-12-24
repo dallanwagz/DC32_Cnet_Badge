@@ -949,7 +949,7 @@ void reconnectLoop(uint32_t now) {
 	if (pairsvc::reconnectLoop(now, gate.updating(), phone)) a2dp_sink.connect_to(phone);
 	gate.setCalling(pairsvc::calling());
 	if (!gate.updating() && pairsvc::newAudioPhone(phone)) prefs.putBytes("lastphone", phone, sizeof(phone));  // K26
-	pairsvc::bondLoop(now, gate.updating());  // K36, K37, K40
+	pairsvc::bondLoop(now, gate.updating());  // K36, K40
 }
 
 void bleLoop(uint32_t now) {
@@ -1330,7 +1330,7 @@ void setup() {
 	pairsvc::takeOverClassicEvents(ccall_app_gap_callback);
 
 	resumeForget();
-	pairsvc::startBonds();  // SPEC-PAIR K36
+	pairsvc::bondLoop(millis(), false);  // SPEC-PAIR K36
 
 	// The BLE control channel comes up after the A2DP sink (I10)
 	startBle();
