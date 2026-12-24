@@ -200,8 +200,34 @@ What the serial log of 9 transfers shows (builds 8 to 14, one badge, one iPhone 
 - H8 The errors after the tap were made by the old app, not by the radio. It found RECEIVING from the stopped transfer, its BEGIN was refused (11, G4), it took that state for the answer to BEGIN and sent
   offset 0 to a transfer that stood at 10100: error 5.
 
+- H9 (2026-12-22, build 15) 12 transfers of 12 dropped, all 0x08, with audio connected and stopped; then one of the same image from the same phone went through, at 6.5 KB/s instead of 13 to 20.
+  All 15 drops so far follow the bytes sent since BEGIN, not the time: the last "received" lines are number 0, 1, 18, 20, 28, 36, 37, 38, 45 or 54, that is 0, 1 or 2 modulo 9, a period of about 147 KB.
+  None of 4000 random sets of 15 drops fits any period from 80 to 500 KB that well, and three of the drops were only found in the log after the period had been seen in the others. The time since BEGIN has no such period.
+- H10 Only one thing on the badge has that period: the progress bar lights the next LED every size / 8 = 149 KB (U3). The loss comes from about 3 KB before to 36 KB after such a step, each
+  known to +-10 KB, and the blinking LED sends the same kind of frame twice a second all the time. So the step is a suspect without a mechanism; something that counts packets, in the phone or in either
+  controller, fits as well (H6). Flash does not: sectors are erased one by one, every 4 KB, at any offset alike.
+- H11 Page scan is out for these 12: the library switches it off while audio is connected, and the log says "Classic page scan off". LE advertising (every 500 ms) goes on during a transfer.
+  Builds 14 and 15 run the same code (only the version differs), and drops began with build 11, before the Gate (K32) existed. Speed alone does not separate them either: two drops of build 11 ran at 9 to 10 KB/s.
+- H12 One drop came 3 s after a chunk, with a timeout of 6 s confirmed 0.5 s after BEGIN. Not explained.
+- H13 Trial 4 (2026-12-24, no modem sleep): chunks stopped at 9595 bytes, 0.6 s after BEGIN, with the link up. The badge's packets piled up as "unsent", and later transfers on the same link ran normally with 5 to 6
+  still counted. LE delivers in order, so the controller lost these packets or never reported them; they stay lost until the link ends. "encrypted" was 1 throughout, which speaks against the guess in H7.
+  The new "LE link secure" fits the app: it gave up, hung up and connected again, iOS had kept the link, and reading SETTINGS encrypts. It is then a result of the stall and not its cause.
+- H14 Five of the 18 failures and stalls came within about 2 s of BEGIN. On a new link the parameter update of G15 falls into that time. Not so in trial 4: the link already had the parameters, and then Bluedroid sends
+  nothing and only reports success (`L2CA_UpdateBleConnParams`). So the update can be the reason for four of the five at most.
+- H15 After a transfer that did not install, the app reads STATUS and SETTINGS on the same link and shows "Reconnecting" until it has them. If a read gets no answer for 8 s it hangs up (reason 0x13) and connects
+  again: seen once, 9 s after trial 6, on the link with the lost packets of H13.
+
 Rules:
 
+- G21 Trial builds, for finding the cause; never a release. Compiled with -DOTA_TRIALS=<mask>, without it nothing changes. Bits: 1 plain, 2 still lights (one unchanging picture, no LED frames),
+  4 no modem sleep, 8 no LE advertising, 16 slow (75 ms pause after each chunk), 32 early parameters, 64 LE power +9 dBm for this link (otherwise the level found at the first transfer, by default +3). Each transfer has one variant, chosen at BEGIN; with bit 1 every other transfer is plain, the others take turns.
+  loop() prints "[ota] trial <n> begins: <variant>" and "[ota] trial <n> ended: <variant>, complete|stopped after <bytes>/<size>". When a transfer ends, sleep and advertising are as before.
+  Early parameters: the badge asks as soon as the link is encrypted, not at BEGIN, and stays in PREPARING until they have been in place for 500 ms, 5 s at most. So no update runs while data flows. If they are
+  neither in place nor asked for at BEGIN, it asks then and waits the same way. The "begins" line says "asked for now", "already set" (nothing goes out, H14) or "asked for early", and the power level before and after.
+  -DOTA_TRIAL_SECONDS=<n> makes short trials: n seconds after RECEIVING began, and only while chunks arrive (the last one less than 1 s ago), the badge closes the link. The client takes that for a lost link and
+  starts over by itself (G18), so every trial begins on a new link. The log has "time over", reason 0x16 and G19's "lost its link"; a real loss has reason 0x08. A silence is never cut.
+  The app starts over 3 times, so one tap is 4 trials; built with --dart-define=OTA_RESTARTS=80 it is 81. After each trial one line counts, for each variant, the trials without a silence of 1 s and without a lost link.
+  A trial build verifies as always but never installs: the commit fails with error 6, the badge keeps its firmware and the next transfer can follow. So it is left over USB only.
 - G18 (amends V3, G4, G9) A link lost before the commit does not end the update. The client closes the link, waits 1 s and connects again, at most 5 times with 15 s each, reads
   SETTINGS (encrypts) and INFO, and then:
   1. END was sent, in this transfer or an earlier one. While INFO says that a transfer still runs, ask again every 0.5 s, 30 s at most: VERIFYING, or RECEIVING with END still in the badge's queue. OTA state DONE: the badge is about to restart; go on with G8.
@@ -245,4 +271,7 @@ Vectors:
 - OV8 The badge ends the transfer with an error at END and the link drops before the client has read it: 3, 6, 7 and 8 end the update with that error after 1 BEGIN; 5, 12 and 14 give 2 BEGINs and success. An error 7
   from before the update does not end it. If the link drops again while the error is read, the client connects again, 5 times at most.
 - OV9 Cancel right after END: BEGIN, END, CONFIRM and no ABORT, and the update succeeds; with a bad image it ends with error 7. A drop at END before the commit, then Cancel in the second transfer: ABORT; and Cancel after that one lost its link too, with the badge out of reach: it ends at once.
+- OV11 Mask 31: plain, still lights, plain, no modem sleep, plain, no advertising, plain, slow, and again. Mask 1 or 0: always plain. Mask 16: always slow. Mask 5: plain and no modem sleep in turn. Mask 0x61: plain, early parameters, plain, +9 dBm.
+- OV12 Interval 12 to 24, latency 0 and timeout 600 count as in place. In place since t+100: the wait ends at t+600. Never in place: at t+5000. In place 500 ms before BEGIN: no wait.
+- OV13 10 s: no cut at 9999 ms, a cut at 10000 ms if the last chunk is 999 ms old, none if it is 1000 ms old. 0 s: never. All across the wrap of millis().
 - OV10 Two badges with the same name, the wrong one heard first after the start; a drop at 3000 bytes: only the first badge gets connections and writes. If it is gone, the update ends and the other one is untouched.

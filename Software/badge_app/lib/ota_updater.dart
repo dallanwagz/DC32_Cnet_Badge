@@ -91,8 +91,9 @@ class OtaUpdater {
 
   Future<void> get _stopped => _ending ? Completer<void>().future : _cancel.future;
 
-  /// How often an update starts over by itself after a lost link (G18).
-  static const int maxRestarts = 3;
+  /// How often an update starts over by itself after a lost link (G18). Only a build for a series of short trials sets
+  /// another number, with --dart-define=OTA_RESTARTS=80 (G21).
+  static const int maxRestarts = int.fromEnvironment('OTA_RESTARTS', defaultValue: 3);
 
   /// Tries to reach the badge after a lost link, and the time limit of each (G18).
   static const int comeBackTries = 5;
