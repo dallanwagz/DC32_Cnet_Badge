@@ -342,9 +342,9 @@ bool grantPairing(bool windowOpen) {
   int open = 0;
   uint8_t asking[6] = {};
   portENTER_CRITICAL(&mux);
-  // Bluedroid runs one pairing at a time. Should a request still come in the middle of an offered one, it gets no key,
+  // Bluedroid runs one pairing at a time. Should a request still come in the middle of one the window let in, it gets no key,
   // and the first keeps its protection (K5).
-  in.failed = admission.withdrawn() || admission.offered();
+  in.failed = admission.withdrawn() || admission.granted();
   in.audioIdle = audio == ESP_A2D_CONNECTION_STATE_DISCONNECTED;
   for (int i = 0; i < MAX_LINKS; ++i) {
     if (!links[i].used || links[i].secure) continue;

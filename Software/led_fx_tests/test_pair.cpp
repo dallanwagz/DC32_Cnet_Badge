@@ -96,6 +96,11 @@ static void admission() {
   a.from(phone);
   a.ask(2, false, false);
   CHECK(!a.ended(other, false).paired && a.granted() && a.ended(phone, true).paired, "nor without an offer, nor a refused one");
+  a.ask(1, true, false);
+  a.from(phone);
+  a.ask(2, true, true);
+  a.from(other);
+  CHECK(!a.offered() && !a.ended(other, true).paired && a.ended(phone, true).paired, "nor one the window would let in");
   a.ask(3, false, true);
   a.from(phone);
   CHECK(!a.granted() && !a.offered() && !a.ended(phone, true).paired, "a closed window lets nobody in");

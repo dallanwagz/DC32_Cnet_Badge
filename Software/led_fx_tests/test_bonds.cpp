@@ -351,6 +351,20 @@ static void lateResult() {
   CHECK(!pairsvc::classicClosed() && logged("newly paired"), "B's own does");
 }
 
+static void secondRequest() {
+  begin("KV30 a request during a pairing without the audio key");
+  connects(C1);
+  CHECK(asks(C1, true) && !offeredKey(), "C pairs");
+  esp_bt_gap_remove_bond_device((uint8_t *)A.b);
+  connects(B1);
+  asks(B1, true);
+  CHECK(!offeredKey() && !pairsvc::classicClosed(), "B gets no offer, although nothing else forbids it now");
+  result(B1, true);
+  CHECK(!logged("newly paired"), "nor C's place");
+  pairs(C1, C, '3');
+  CHECK(logged("newly paired"), "which is still C's");
+}
+
 static void oneEach() {
   begin("KV27 one LE bond for one phone");
   storeLe(B1, B, 'b');
@@ -440,6 +454,7 @@ int main() {
   start();
   pairsAgain();
   lateResult();
+  secondRequest();
   oneEach();
   manyBonds();
   reload();

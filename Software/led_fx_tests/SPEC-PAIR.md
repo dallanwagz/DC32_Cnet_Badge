@@ -93,12 +93,18 @@ A phone that forgot the badge must be able to pair again, with the audio key, wh
 - K39 Changes K3: a pairing that failed before any key was exchanged, for example because nobody answered the phone's question, says nothing about the derivation. The first such failure keeps the offer.
   Two in a row withdraw it, also in a window opened later (each takes about 26 s, so the 60 s are over by then): the next pairing goes without the audio key. When that one is over, or any pairing works, the count starts again.
   So a phone that cannot pair with the offer still gets in, and one that can is not locked out of it.
-- K40 After a failed Classic authentication the LE keys are loaded from flash again (F14), as soon as no link is up. Otherwise the phone's LE link fails until the badge restarts. If a phone connects meanwhile, they are loaded once more
-  when it has gone.
-- K41 *Known limits.* The stack deletes a known phone's LE bond after a failed or refused request (F14), also when somebody only uses its address, and a Classic bond after a failed Classic authentication (F10). Both were so before
+- K40 After a failed Classic authentication the LE keys are loaded from flash again (F14), as soon as no link is up. Otherwise the phone's LE link fails until the badge restarts. The load can overlap a phone that connects:
+  see K43.
+- K41 *Known limits.* What K38 leaves open: while the window is open, a device that claims the identity of the stored phone can replace its Classic key. The stack deletes a known phone's LE bond after a failed or refused request (F14), also when somebody only uses its address, and a Classic bond after a failed Classic authentication (F10). Both were so before
   and are left as they are. A Classic bond that is out of date and was not replaced by K38 stays: one call with it fails, the stack removes it (F10), and K40 keeps the LE side alive.
   *Proposal, not built:* keep a copy of the LE bond and put it back after a request that failed or was refused.
 - K43 K36 and K40 wait while an update or "Forget all phones" runs (also one that goes on after a restart), while a pairing runs and while any LE link is up. They run in loop() under the OTA Gate (K32). No link is closed for them.
+  For K36 that is exclusive. For the load of K40 it is not: loop() looks for links and pairings first, and a phone can connect between that look and the load, or during it. For a phone that is known and has not paired anew, the same keys are
+  loaded, so nothing changes. *Worst case:* a phone pairs anew during the load, and the badge has that phone's older keys in memory, so its encryption can fail until the load is repeated. When the load call returns, loop() looks
+  again, and if there is a link or a pairing by then, it loads once more when all is quiet. That repairs it, because flash has the new keys. The second look does not show that the load is complete: the call only queues messages
+  for the stack's thread, and a phone whose connection is reported after that look causes no repeat.
+  *Proposal, not built:* post a marker to the stack's thread after the load, and look again only when it has run. The load itself should not move to that thread: it can queue up to 105 messages (15 bonds) and the queue takes 100, so the
+  thread could wait for itself.
 - K44 Whether a pairing runs, whether it was offered the key, and the table of links change under one lock, and loop() decides from one look at all of them. A result counts for the running pairing only if it comes from the address that
   asked, whether or not other addresses have a link: the stack uses one address for the request and for its result (`pairing_bda`).
 
@@ -231,13 +237,14 @@ A phone that forgot the badge must be able to pair again, with the audio key, wh
 - KV20 the link table: up twice counts once; down counts once, unknown is ignored; before a restart each link is closed once, also one that comes up meanwhile and a new one of the same phone; a fifth link is
   ignored. No link: first call after 2 s; one link: 20 s.
 - KV21 K38: one Classic bond that can be the asking phone's = yes, all other conditions as in KV2; two bonds, or one that cannot be its = no.
-- KV22 K44: a second request during a pairing changes nothing; another address's result, good or bad, never ends it, with or without the offer; its own counts once, also a success after the 35 s.
+- KV22 K44: a second request during a pairing the window let in changes nothing and gets no audio key, whether the first was offered it or not, and whether the window is open or closed; another address's result, good or bad, never ends it, with or without the offer; its own counts once, also a success after the 35 s.
 - KV23 K39: no keys, first failure = the offer stays; second = withdrawn, also in the next window; one without the offer, or one that worked = the count starts again; keys exchanged = withdrawn at once.
 - KV24 bonds A1 (new), A2, B, A3 of the phones A, A, B, A: A2 and A3 go; A3 just made: A1 and A2 go. Address resolution, Bluetooth Core sample data: identity key `ec0234a357c8ad05341010a60a397d9b`, address
   `70:81:94:0d:fb:aa` = that phone; one bit changed, or an address that is not of the resolvable kind = not.
 - KV25 to KV30 run the real pair_service.cpp on a fake stack (`test_bonds.cpp`, `fake_stack.h`): KV25 the start, and a forget that goes on = first the forget. KV26 a phone that forgot the badge, refused before or not = offered, both bonds
-  new; a stranger = the bonds of the other phone untouched. KV27 not while a link is up or an update runs, then one write. KV28 K40. KV29 a pairing that begins, stores its bond or ends in every gap of loop() = its bond stays.
-  KV30 a late result of a phone whose link is gone = the running pairing goes on.
+  new; a stranger = the bonds of the other phone untouched. KV27 not while a link is up or an update runs, then one write. KV28 K40: not loaded while a link is up or an update runs; a phone
+  that connects during the load and is reported before the load call returns = loaded once more after it has gone. KV29 a pairing that begins, stores its bond or ends in every gap of loop() = its bond stays.
+  KV30 a late result of a phone whose link is gone, or a second request = the running pairing goes on.
 
 ## Review (2026-12-22, Gemma 4 31B through `harness`; GPT-6 was out of credit and Gemini out of quota)
 
@@ -282,5 +289,6 @@ A phone that forgot the badge must be able to pair again, with the audio key, wh
 - KH13 (2026-12-24, plain firmware 16, erased badge, same iPhone) The 0x55 of KH12 came from the phone. Two more pairings with the audio key failed after 26 to 27 s, one of them without a refusal before it, no bond on the badge. The owner
   then turned Bluetooth on the iPhone off and on: the next pairing worked in 2 s, audio key and sound included, with nothing changed on the badge. So the iPhone had kept something that "Forget This Device" did not clear.
   What it was is not known. The app's pairing help says what to do. This replaces the guess in KH12 about an unanswered question.
-- KH14 Two reviews of PR 23 by the coordinator (with GPT-6). First: nothing may be deleted on a claim, flash was written during updates, loop() could end a new pairing; hence K43 and K44. Second: putting lost bonds back was too much
-  for this change and is out (K41), the choice and the removal of a bond are one step (K36), only the asking address ends a pairing (K44). Not run on hardware yet.
+- KH14 Three reviews of PR 23 by the coordinator (with GPT-6). First: nothing may be deleted on a claim, flash was written during updates, loop() could end a new pairing; hence K43 and K44. Second: putting lost bonds back was too much
+  for this change and is out (K41), the choice and the removal of a bond are one step (K36), only the asking address ends a pairing (K44). Third: K43 says
+  what the load does not exclude, and a second request never takes over a pairing (KV22). Not run on hardware yet.

@@ -182,7 +182,7 @@ bool superseded(const Bond *bonds, int count, int i) {
 }
 
 void Admission::ask(uint32_t nowMs, bool windowOpen, bool offer) {
-  if (offered_ || (granted_ && !windowOpen)) return;  // the one that runs keeps its protection (K5)
+  if (granted_) return;  // the one that runs keeps its protection (K5)
   granted_ = windowOpen;
   offered_ = windowOpen && offer;
   addressed_ = keys_ = false;
