@@ -7,6 +7,7 @@
 #include <string.h>
 #include <atomic>
 #include "esp_attr.h"
+#include "mbedtls/aes.h"
 #include "bt_task.h"
 
 // The security settings Bluedroid reads for every pairing (F5): tBTE_APPL_CFG in the SDK's bte_appl.h, eight bytes.
@@ -23,6 +24,16 @@ extern "C" void BTA_DmCloseACL(uint8_t bda[6], uint8_t removeDevice, uint8_t tra
 
 // Whether a link is up (stack/btm_api.h). Only for Bluedroid's own task, which owns the list. Transport 1 is Classic.
 extern "C" uint8_t BTM_IsAclConnectionUp(uint8_t bda[6], uint8_t transport);
+
+// Bluedroid's bond store (btc_ble_storage.h, btc_storage.h). Each takes the store's own lock and may write flash: loop()
+// only. They leave the keys in memory alone, which the public calls do not (F14). `addr` is a bt_bdaddr_t.
+extern "C" int btc_storage_remove_ble_dev_type(uint8_t *addr, bool flush);
+extern "C" int btc_storage_remove_remote_addr_type(uint8_t *addr, bool flush);
+extern "C" int btc_storage_remove_ble_dev_auth_mode(uint8_t *addr, bool flush);
+extern "C" int btc_storage_remove_ble_bonding_keys(uint8_t *addr);  // writes
+extern "C" int btc_storage_remove_bonded_device(uint8_t *addr);     // Classic; writes
+// What Bluedroid runs at its start: posts every stored LE bond to its own task (K36, K40)
+extern "C" int btc_storage_load_bonded_ble_devices(void);
 
 // K33: LINK_MARK while a Classic link is up. Survives a reset; after a power cut it holds anything.
 const uint32_t LINK_MARK = 0x4C494E4B;
@@ -41,6 +52,7 @@ const uint32_t SEND_RETRY_MS = 100;
 const uint32_t FORGET_LOOK_MS = 50;
 const uint32_t LINK_LOOK_MS = 500;       // K35
 const uint32_t LINK_LOOK_CLOSING_MS = 50;
+const uint32_t QUIET_MS = 300;           // K38, K40: the stack cleans up just after a link has gone
 
 struct Link {
   bool used;
@@ -50,6 +62,11 @@ struct Link {
   bool subscribed;
   bool pending;                             // the value must still be sent
   uint8_t value[pairing::AUDIO_LINK_LEN];   // what a read answers
+  bool secure;                              // encrypted
+  bool asked;                               // it sent a pairing request
+  bool known;                               // K37, K38: its address belongs to the LE bond of this phone:
+  uint8_t identity[6];
+  uint8_t irk[16];
 };
 
 struct Identity {  // loop() only, one per link
@@ -72,11 +89,27 @@ bool audioCameUp = false, audioWentDown = false;  // guarded by mux; for the pag
 bool callCameUp = false, callWentDown = false;    // guarded by mux; the same for the reconnector
 bool recordPending = false;                 // guarded by mux; audioPhone has had audio (K26)
 uint8_t audioPhone[6] = {};                 // guarded by mux
+pairing::StalePhones stale;                 // guarded by mux (K37)
+bool staleChanged = false;                  // guarded by mux: not in flash yet
+bool deadPending = false;                   // guarded by mux; deadPhone paired, but its Classic key is stale (K37)
+uint8_t deadPhone[6] = {};                  // guarded by mux
+bool freshPending = false;                  // guarded by mux; fresh has just paired (K36)
+uint8_t fresh[6] = {};                      // guarded by mux
+pairing::Bond bondCopy[MAX_BONDS];          // guarded by mux: the LE bonds, for a link that comes in
+int bondCopies = 0;                         // guarded by mux
+uint8_t undoPhone[6] = {};                  // guarded by mux (K38)
+uint8_t replaceOf[6] = {};                  // Bluetooth task only: whose Classic key the offer may replace (K38)...
+uint8_t replaceIrk[16] = {};                // ...and how that phone proves it is the one
+bool replaces = false;                      // Bluetooth task only
 
 std::atomic<bool> sdkKnown(false);
 std::atomic<bool> granted(false);           // a pairing the window let in is running
 std::atomic<bool> offered(false);           // ...and it was offered the audio key
 std::atomic<bool> failedInWindow(false);
+std::atomic<int> failures(0);               // offered pairings that failed in a row (K39)
+std::atomic<bool> keysCame(false);          // the running pairing got as far as the keys
+std::atomic<bool> undoing(false);           // K38: a pairing is being taken back
+std::atomic<bool> reloadLe(false);          // K40
 std::atomic<bool> pageRunning(false);       // written by loop()
 std::atomic<bool> reconnectRunning(false);  // written by loop(): the badge calls the last phone by itself
 std::atomic<bool> classicRefused(false);    // a Classic authentication failed
@@ -152,12 +185,6 @@ void watchClassicLinks(uint32_t nowMs) {  // loop()
   if (!looking.exchange(true) && !runInBluetooth(lookAtLinks)) looking = false;
 }
 
-// The offered pairing is over, however it ended: Classic may answer again (K5)
-void endOffer() {
-  granted = false;
-  if (offered.exchange(false)) wantConnectable = true;
-}
-
 const char *keyName(esp_ble_key_type_t type) {
   switch (type) {
     case ESP_LE_KEY_PENC: return "phone's encryption key";
@@ -172,6 +199,20 @@ const char *keyName(esp_ble_key_type_t type) {
   }
 }
 
+void aes128(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) {
+  mbedtls_aes_context ctx;
+  mbedtls_aes_init(&ctx);
+  if (mbedtls_aes_setkey_enc(&ctx, key, 128) != 0 || mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_ENCRYPT, in, out) != 0) {
+    memset(out, 0, 16);
+  }
+  mbedtls_aes_free(&ctx);
+}
+
+// The offered pairing failed (K3, K39)
+void offerFailed() {
+  if (pairing::withdrawsOffer(keysCame, ++failures)) failedInWindow = true;
+}
+
 // Classic GAP events (Bluetooth task). The A2DP library gets them too.
 void classicEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
   if (event == ESP_BT_GAP_AUTH_CMPL_EVT) {
@@ -179,6 +220,7 @@ void classicEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
     if (param->auth_cmpl.stat != ESP_BT_STATUS_SUCCESS) {
       Serial.printf("[pair] Classic authentication failed, " ADDR ", status %d\n", ADDR_ARGS(a), (int)param->auth_cmpl.stat);
       classicRefused = true;
+      reloadLe = true;  // K40
     } else if (offered) {
       // Derived keys are reported here before the LE pairing ends. Classic answers nobody meanwhile (K5), unless a
       // link was coming up at that very moment.
@@ -220,27 +262,67 @@ class AudioLinkCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+// The LE bonds in flash, newest first (F13). Only public identities: no other can have an audio key.
+int leBondList(pairing::Bond out[MAX_BONDS]) {
+  static esp_ble_bond_dev_t list[MAX_BONDS];  // loop() only
+  memset(list, 0, sizeof(list));  // the stack only adds bits to key_mask
+  int count = MAX_BONDS;
+  const int stored = esp_ble_get_bond_device_num();
+  if (stored <= 0 || esp_ble_get_bond_device_list(&count, list) != ESP_OK) {
+    portENTER_CRITICAL(&mux);
+    bondCopies = 0;
+    portEXIT_CRITICAL(&mux);
+    return 0;
+  }
+  if (count > stored) count = stored;
+  for (int i = 0; i < count; ++i) {
+    const esp_ble_pid_keys_t &pid = list[i].bond_key.pid_key;
+    memcpy(out[i].addr, list[i].bd_addr, 6);
+    out[i].hasIdentity = (list[i].bond_key.key_mask & ESP_LE_KEY_PID) && pid.addr_type == BLE_ADDR_TYPE_PUBLIC;
+    memcpy(out[i].identity, pid.static_addr, 6);
+    memcpy(out[i].irk, pid.irk, 16);
+  }
+  memset(list, 0, sizeof(list));  // keys
+  portENTER_CRITICAL(&mux);
+  memcpy(bondCopy, out, (size_t)count * sizeof(out[0]));
+  bondCopies = count;
+  portEXIT_CRITICAL(&mux);
+  return count;
+}
+
 // Which phone is behind each link, and whether it has a Classic key. Reads the stack's bond lists.
 void lookUpIdentities(const Link copy[MAX_LINKS]) {
-  static esp_ble_bond_dev_t le[MAX_BONDS];
+  static pairing::Bond le[MAX_BONDS];
   static esp_bd_addr_t classic[MAX_BONDS];
-  memset(le, 0, sizeof(le));  // the stack only adds bits to key_mask
-  int leCount = MAX_BONDS, classicCount = MAX_BONDS;
-  if (esp_ble_get_bond_device_num() <= 0 || esp_ble_get_bond_device_list(&leCount, le) != ESP_OK) leCount = 0;
+  static uint16_t toldConn[MAX_LINKS];
+  static bool told[MAX_LINKS] = {};
+  int classicCount = MAX_BONDS;
+  const int leCount = leBondList(le);
   if (esp_bt_gap_get_bond_device_num() <= 0 || esp_bt_gap_get_bond_device_list(&classicCount, classic) != ESP_OK) {
     classicCount = 0;
   }
   for (int i = 0; i < MAX_LINKS; ++i) {
     Identity id = {};
-    for (int b = 0; copy[i].used && b < leCount; ++b) {
-      const esp_ble_pid_keys_t &pid = le[b].bond_key.pid_key;
-      const bool hasPid = le[b].bond_key.key_mask & ESP_LE_KEY_PID;
-      if (memcmp(le[b].bd_addr, copy[i].addr, 6) != 0 &&
-          !(hasPid && memcmp(pid.static_addr, copy[i].addr, 6) == 0)) continue;
-      if (!hasPid || pid.addr_type != BLE_ADDR_TYPE_PUBLIC) continue;
+    const int b = copy[i].used ? pairing::bondOf(le, leCount, copy[i].addr, aes128) : -1;
+    if (b >= 0 && le[b].hasIdentity) {
       id.known = true;
-      memcpy(id.addr, pid.static_addr, 6);
-      break;
+      memcpy(id.addr, le[b].identity, 6);
+      portENTER_CRITICAL(&mux);
+      Link &l = links[i];
+      if (l.used && l.connId == copy[i].connId && !l.known) {
+        memcpy(l.identity, le[b].identity, 6);
+        memcpy(l.irk, le[b].irk, 16);
+        l.known = true;
+      }
+      portEXIT_CRITICAL(&mux);
+    }
+    if (!copy[i].used) {
+      told[i] = false;
+    } else if (!told[i] || toldConn[i] != copy[i].connId) {  // K42
+      told[i] = true;
+      toldConn[i] = copy[i].connId;
+      if (id.known) Serial.printf("[pair] LE link from " ADDR ", the phone " ADDR "\n", ADDR_ARGS(copy[i].addr), ADDR_ARGS(id.addr));
+      else Serial.printf("[pair] LE link from " ADDR ", no bond here\n", ADDR_ARGS(copy[i].addr));
     }
     for (int c = 0; id.known && c < classicCount; ++c) {
       if (memcmp(classic[c], id.addr, 6) == 0) id.keyStored = true;
@@ -278,7 +360,7 @@ uint8_t begin(BLEService *service) {
 bool usable() { return sdkKnown; }
 
 bool grantPairing(bool windowOpen) {
-  windowOpen = windowOpen && !forgetRuns;  // K6
+  windowOpen = windowOpen && !forgetRuns && !undoing;  // K6, K38
   pairing::OfferInputs in;
   // Bluedroid runs one pairing at a time. Should a request still come in the middle of an offered one, it gets no key,
   // and the first keeps its protection (K5).
@@ -288,10 +370,22 @@ bool grantPairing(bool windowOpen) {
   in.failed = failedInWindow || running;
   in.classicBonds = esp_bt_gap_get_bond_device_num();
   in.classicLinks = classicLinks;
+  // The request comes without an address here, so it is only clear who asks when a single link is not encrypted (K38)
+  int open = 0;
+  Link asking = {};
   portENTER_CRITICAL(&mux);
   in.audioIdle = audio == ESP_A2D_CONNECTION_STATE_DISCONNECTED;
   if (!running) offeredAt = millis();
+  for (int i = 0; i < MAX_LINKS; ++i) {
+    if (!links[i].used || links[i].secure) continue;
+    ++open;
+    asking = links[i];
+  }
   portEXIT_CRITICAL(&mux);
+  esp_bd_addr_t theirs;
+  int one = 1;
+  in.bondIsTheirs = open == 1 && asking.known && in.classicBonds == 1 &&
+    esp_bt_gap_get_bond_device_list(&one, &theirs) == ESP_OK && one == 1 && memcmp(theirs, asking.identity, 6) == 0;
   const pairing::Offer offer = pairing::offerAudioKey(in);
   if (sdkKnown) {
     bte_appl_cfg[pairing::SDK_INIT_KEYS] = pairing::keysFor(offer);
@@ -299,10 +393,18 @@ bool grantPairing(bool windowOpen) {
   }
   granted = windowOpen || running;
   offerIsNew = offer == pairing::OFFER_YES;
+  if (!running) {
+    keysCame = false;
+    replaces = offerIsNew && in.bondIsTheirs;
+    memcpy(replaceOf, asking.identity, 6);
+    memcpy(replaceIrk, asking.irk, 16);
+  }
   // K5: nobody pairs over Classic until this pairing is over
   if (offerIsNew) offered = true;
   if (offerIsNew) esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
-  Serial.printf("[pair] LE pairing request %s%s\n", windowOpen ? "granted " : "", pairing::offerText(offer));
+  Serial.printf("[pair] LE pairing request %s%s%s\n", windowOpen ? "granted " : "", pairing::offerText(offer),
+    offerIsNew && in.bondIsTheirs ? ", in place of the old one of " : "");
+  if (offerIsNew && in.bondIsTheirs) Serial.printf("[pair] ... " ADDR "\n", ADDR_ARGS(asking.identity));
   return windowOpen;
 }
 
@@ -315,21 +417,56 @@ void pairingEnded(const esp_ble_auth_cmpl_t &info) {
     portEXIT_CRITICAL(&mux);
   }
   const bool ends = !offered || pairing::endsOffer(info.bd_addr, offeredTo, another);
+  const bool wasGranted = granted;
+  const bool wasOffered = ends && offered.exchange(false);  // loop() may have ended it already
+  const bool paired = info.success && wasGranted && ends;
+  uint32_t took;
+  portENTER_CRITICAL(&mux);
+  took = millis() - offeredAt;
+  for (int i = 0; i < MAX_LINKS; ++i) {
+    Link &l = links[i];
+    if (!l.used || memcmp(l.addr, info.bd_addr, 6) != 0) continue;
+    l.secure = info.success;
+    if (l.asked && l.known) {  // K37: it had a bond here and asked from scratch
+      if (!info.success) {
+        staleChanged = stale.add(l.identity) || staleChanged;
+      } else if (paired && !wasOffered) {
+        deadPending = true;
+        memcpy(deadPhone, l.identity, 6);
+      }
+    }
+    l.asked = false;
+  }
+  if (paired) {
+    freshPending = true;
+    memcpy(fresh, info.bd_addr, 6);
+  }
+  portEXIT_CRITICAL(&mux);
   if (info.success) {
     Serial.printf("[pair] LE link secure, " ADDR ", %s\n", ADDR_ARGS(info.bd_addr),
-      granted && ends ? "newly paired" : "known phone");
+      paired ? "newly paired" : "known phone");
   } else {
-    Serial.printf("[pair] LE pairing or encryption failed, " ADDR ", reason 0x%x\n", ADDR_ARGS(info.bd_addr),
-      (unsigned)info.fail_reason);
-    if (offered && ends) failedInWindow = true;  // K3
+    Serial.printf("[pair] LE pairing or encryption failed, " ADDR ", reason 0x%x (%s), %u.%u s after the request, %s\n",
+      ADDR_ARGS(info.bd_addr), (unsigned)info.fail_reason, pairing::failText(info.fail_reason), (unsigned)(took / 1000),
+      (unsigned)(took / 100 % 10), keysCame ? "after the keys came" : "no keys yet");
+    if (wasOffered) offerFailed();
   }
   bondsChanged = true;
   if (!ends) return;
-  if (info.success && granted) wantConnectable = true;  // K12
-  endOffer();
+  if (wasGranted && (paired || !wasOffered)) failures = 0;  // it worked, or it failed without the audio key as well (K39)
+  // K12; and an offered pairing is over, however it ended (K5)
+  if (paired || wasOffered) wantConnectable = true;
+  granted = false;
 }
 
 void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
+  if (event == ESP_GAP_BLE_SEC_REQ_EVT) {
+    portENTER_CRITICAL(&mux);
+    for (int i = 0; i < MAX_LINKS; ++i) {
+      if (links[i].used && memcmp(links[i].addr, param->ble_security.ble_req.bd_addr, 6) == 0) links[i].asked = true;
+    }
+    portEXIT_CRITICAL(&mux);
+  }
   if (event == ESP_GAP_BLE_SEC_REQ_EVT && offerIsNew) {  // grantPairing() has just answered it, without an address
     memcpy(offeredTo, param->ble_security.ble_req.bd_addr, 6);
     offerIsNew = false;
@@ -343,8 +480,16 @@ void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
   const esp_ble_key_t &key = param->ble_security.ble_key;
   Serial.printf("[pair] got the %s%s\n", keyName(key.key_type),
     granted ? "" : " WITHOUT a request (derived from a Classic pairing?)");  // K7
+  if (key.key_type == ESP_LE_KEY_PENC || key.key_type == ESP_LE_KEY_PID) keysCame = true;
   if (key.key_type == ESP_LE_KEY_PID) {
     const esp_ble_pid_keys_t &pid = key.p_key_value.pid_key;
+    if (offered && replaces && memcmp(pid.static_addr, replaceOf, 6) == 0 && memcmp(pid.irk, replaceIrk, 16) != 0) {
+      portENTER_CRITICAL(&mux);
+      memcpy(undoPhone, replaceOf, 6);
+      portEXIT_CRITICAL(&mux);
+      undoing = true;  // loop() takes the pairing back (K38)
+      Serial.println("[pair] WARNING: another device uses the address of a paired phone");
+    }
     Serial.printf("[pair] identity address " ADDR ", %s\n", ADDR_ARGS(pid.static_addr),
       pid.addr_type == BLE_ADDR_TYPE_PUBLIC ? "public" : "random: no audio key can be derived");
   }
@@ -353,6 +498,17 @@ void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
 
 void gattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gattsIf, esp_ble_gatts_cb_param_t *param) {
   if (event == ESP_GATTS_CONNECT_EVT) {
+    // Who it is must be known before it can ask to pair: a refusal deletes the bond that tells (K37)
+    pairing::Bond who = {};
+    bool known = false;
+    for (int i = 0; !known && i < MAX_BONDS; ++i) {
+      portENTER_CRITICAL(&mux);
+      const bool there = i < bondCopies;
+      if (there) who = bondCopy[i];
+      portEXIT_CRITICAL(&mux);
+      if (!there) break;
+      known = who.hasIdentity && pairing::bondOf(&who, 1, param->connect.remote_bda, aes128) == 0;
+    }
     portENTER_CRITICAL(&mux);
     gatts = gattsIf;
     Link *l = findLink(param->connect.conn_id);
@@ -365,6 +521,9 @@ void gattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gattsIf, esp_ble_gatts
       l->connId = param->connect.conn_id;
       memcpy(l->addr, param->connect.remote_bda, 6);
       l->value[0] = 1;
+      l->known = known;
+      memcpy(l->identity, who.identity, 6);
+      memcpy(l->irk, who.irk, 16);
     }
     portEXIT_CRITICAL(&mux);
     bondsChanged = true;
@@ -373,6 +532,9 @@ void gattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gattsIf, esp_ble_gatts
     Link *l = findLink(param->disconnect.conn_id);
     if (l != NULL) l->used = false;
     portEXIT_CRITICAL(&mux);
+    if (param->disconnect.reason == 0x3D) {  // K42
+      Serial.println("[pair] LE link ended with 0x3d: the phone and the badge have different keys");
+    }
     bondsChanged = true;
   } else if (event == ESP_GATTS_CONGEST_EVT) {
     portENTER_CRITICAL(&mux);
@@ -404,6 +566,7 @@ void audioState(esp_a2d_connection_state_t state, const uint8_t peer[6]) {
   if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
     audioCameUp = callCameUp = recordPending = true;
     memcpy(audioPhone, peer, 6);
+    staleChanged = stale.remove(peer) || staleChanged;  // its key is good (K37)
   }
   if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) audioWentDown = callWentDown = true;
   portEXIT_CRITICAL(&mux);
@@ -439,12 +602,12 @@ bool hasClassicKey(const uint8_t phone[6]) {
 }  // namespace
 
 void windowOpened() {
-  failedInWindow = false;
+  failedInWindow = pairing::withdrawsOffer(false, failures);  // K39: two in a row count in the next window too
   endReconnect("the pairing window was opened");
 }
 
 bool forgetting() { return forgetRuns; }
-bool classicClosed() { return forgetRuns || offered || closing; }
+bool classicClosed() { return forgetRuns || offered || closing || undoing; }
 bool calling() { return pageRunning || reconnectRunning; }
 void callCameTooLate() { lateCalls++; }
 
@@ -452,6 +615,7 @@ void startForget(uint32_t nowMs) {
   endReconnect("every phone is being forgotten");
   lastKnown = false;
   forgetRuns = true;
+  undoing = false;  // everything goes
   forgetter.start(nowMs);
   Serial.printf("[pair] forgetting %d LE and %d Classic bonds\n", esp_ble_get_bond_device_num(),
     esp_bt_gap_get_bond_device_num());
@@ -484,6 +648,141 @@ void removeClassicBonds() {
 }
 
 }  // namespace
+
+namespace {
+
+void logBonds() {  // K42
+  static pairing::Bond le[MAX_BONDS];
+  esp_bd_addr_t classic[MAX_BONDS];
+  const int leCount = leBondList(le), classicCount = classicBondList(classic);
+  for (int i = 0; i < leCount; ++i) {
+    if (le[i].hasIdentity) Serial.printf("[pair] LE bond " ADDR " of the phone " ADDR "\n", ADDR_ARGS(le[i].addr), ADDR_ARGS(le[i].identity));
+    else Serial.printf("[pair] LE bond " ADDR ", no public identity\n", ADDR_ARGS(le[i].addr));
+  }
+  for (int i = 0; i < classicCount; ++i) Serial.printf("[pair] Classic bond " ADDR "\n", ADDR_ARGS(classic[i]));
+  if (leCount + classicCount == 0) Serial.println("[pair] no bonds");
+}
+
+// K36. `keep`: the bond just made, or NULL. Returns how many went.
+int removeSuperseded(const uint8_t *keep) {
+  static pairing::Bond le[MAX_BONDS];
+  const int count = leBondList(le);
+  int gone = 0;
+  for (int i = 0; i < count; ++i) {
+    if (!pairing::superseded(le, count, i, keep)) continue;
+    uint8_t a[6];
+    memcpy(a, le[i].addr, 6);
+    btc_storage_remove_ble_dev_type(a, false);
+    btc_storage_remove_remote_addr_type(a, false);
+    btc_storage_remove_ble_dev_auth_mode(a, false);
+    btc_storage_remove_ble_bonding_keys(a);
+    Serial.printf("[pair] older LE bond " ADDR " of the phone " ADDR " removed\n", ADDR_ARGS(a), ADDR_ARGS(le[i].identity));
+    ++gone;
+  }
+  return gone;
+}
+
+void removeStaleClassic(const uint8_t phone[6]) {
+  if (classicLinks != 0) return;  // looked at again: a flash write may lie in between, and that phone may be pairing
+  uint8_t a[6];
+  memcpy(a, phone, 6);
+  btc_storage_remove_bonded_device(a);
+  bondsChanged = true;
+  Serial.printf("[pair] Classic bond of " ADDR " removed: that phone has lost its keys\n", ADDR_ARGS(a));
+}
+
+// K37. No Classic link, audio or pairing is there.
+void removeStaleBonds(bool windowOpen) {
+  uint8_t phones[pairing::StalePhones::MAX][6], dead[6];
+  portENTER_CRITICAL(&mux);
+  const int count = stale.count();
+  for (int i = 0; i < count; ++i) memcpy(phones[i], stale.at(i), 6);
+  const bool hasDead = deadPending;
+  deadPending = false;
+  memcpy(dead, deadPhone, 6);
+  portEXIT_CRITICAL(&mux);
+  if (hasDead && hasClassicKey(dead)) removeStaleClassic(dead);
+  for (int i = 0; i < count; ++i) {
+    const bool stored = hasClassicKey(phones[i]);
+    if (stored && !windowOpen) continue;
+    if (stored) removeStaleClassic(phones[i]);
+    portENTER_CRITICAL(&mux);
+    staleChanged = stale.remove(phones[i]) || staleChanged;
+    portEXIT_CRITICAL(&mux);
+  }
+}
+
+// K38: whoever paired as undoPhone keeps nothing
+void undoPairing(uint32_t nowMs, bool anyLink) {
+  static uint32_t busyAt = 0, askedAt = 0;
+  uint8_t phone[6];
+  portENTER_CRITICAL(&mux);
+  memcpy(phone, undoPhone, 6);
+  portEXIT_CRITICAL(&mux);
+  if (anyLink || classicLinks != 0 || offered) {
+    busyAt = nowMs;
+    if ((uint32_t)(nowMs - askedAt) < LOOK_AGAIN_MS) return;
+    askedAt = nowMs;
+    closeLeLinks();
+    if (classicLinks != 0) BTA_DmCloseACL(phone, 0, 1);
+    return;
+  }
+  if ((uint32_t)(nowMs - busyAt) < QUIET_MS) return;
+  static pairing::Bond le[MAX_BONDS];
+  const int count = leBondList(le);
+  for (int i = 0; i < count; ++i) {
+    if (le[i].hasIdentity && memcmp(le[i].identity, phone, 6) == 0) esp_ble_remove_bond_device(le[i].addr);
+  }
+  esp_bt_gap_remove_bond_device(phone);
+  undoing = false;
+  wantConnectable = true;
+  Serial.printf("[pair] both bonds of " ADDR " removed, that phone has to pair again\n", ADDR_ARGS(phone));
+}
+
+// Everything about bonds that waits for a quiet moment
+void bondLoop(uint32_t nowMs, bool windowOpen, bool anyLink, bool audioIdle) {
+  static uint32_t busyAt = 0;
+  if (anyLink || classicLinks != 0 || !audioIdle || granted) busyAt = nowMs;
+  if (undoing) return undoPairing(nowMs, anyLink);
+
+  uint8_t keep[6];
+  portENTER_CRITICAL(&mux);
+  const bool paired = freshPending;
+  freshPending = false;
+  memcpy(keep, fresh, 6);
+  portEXIT_CRITICAL(&mux);
+  if (paired) {
+    removeSuperseded(keep);
+    logBonds();
+    bondsChanged = true;
+  }
+  if (classicLinks == 0 && audioIdle && !granted) removeStaleBonds(windowOpen);
+  if (reloadLe && (uint32_t)(nowMs - busyAt) >= QUIET_MS) {
+    reloadLe = false;
+    btc_storage_load_bonded_ble_devices();
+    Serial.println("[pair] LE keys loaded again");
+  }
+}
+
+}  // namespace
+
+void startBonds(const uint8_t *staleData, size_t len) {
+  portENTER_CRITICAL(&mux);
+  stale.load(staleData, len);
+  portEXIT_CRITICAL(&mux);
+  if (removeSuperseded(NULL) != 0) btc_storage_load_bonded_ble_devices();  // the oldest keys are in memory (F13)
+  logBonds();
+}
+
+bool newStalePhones(uint8_t out[STALE_LEN], size_t *len) {
+  portENTER_CRITICAL(&mux);
+  const bool changed = staleChanged;
+  staleChanged = false;
+  *len = stale.size();
+  memcpy(out, stale.data(), *len);
+  portEXIT_CRITICAL(&mux);
+  return changed;
+}
 
 pairing::ForgetStep forgetLoop(uint32_t nowMs) {
   static uint32_t lookedAt = 0;
@@ -652,7 +951,7 @@ void logClassicScan() {
   Serial.printf("[pair] Classic page scan %s, discoverable %s\n", now & 1 ? "on" : "off", now & 2 ? "yes" : "no");
 }
 
-bool loop(uint32_t nowMs) {
+bool loop(uint32_t nowMs, bool windowOpen) {
   watchClassicLinks(nowMs);
   logClassicScan();
   for (int n = lateCalls.exchange(0); n > 0; --n) Serial.println("[pair] a call came too late, another phone is connected");
@@ -666,18 +965,23 @@ bool loop(uint32_t nowMs) {
   const bool up = audioCameUp, down = audioWentDown;
   audioCameUp = audioWentDown = false;
   // millis(), not nowMs: the callback may have run since loop() read the clock
-  const bool offerStale = offered && (uint32_t)(millis() - offeredAt) >= OFFER_LIMIT_MS;
+  bool anyLink = false;
+  for (int i = 0; i < MAX_LINKS; ++i) anyLink = anyLink || copy[i].used;
+  // Looked at together with the links: a pairing is only offered on a link that is in the table
+  const bool offerOver = offered && (!anyLink || (uint32_t)(millis() - offeredAt) >= OFFER_LIMIT_MS);
   portEXIT_CRITICAL(&mux);
 
   // K5: the phone left, or went silent, in the middle of an offered pairing
-  bool anyLink = false;
-  for (int i = 0; i < MAX_LINKS; ++i) anyLink = anyLink || copy[i].used;
-  if (offered && (offerStale || !anyLink)) {
-    failedInWindow = true;
-    endOffer();
+  if (offerOver) {
+    granted = false;
+    if (offered.exchange(false)) {  // unless pairingEnded() was faster: one failure counts once
+      offerFailed();
+      wantConnectable = true;
+    }
   } else if (!anyLink) {
     granted = false;
   }
+  if (!forgetRuns) bondLoop(nowMs, windowOpen, anyLink, state == ESP_A2D_CONNECTION_STATE_DISCONNECTED);
 
   if (up) pager.connected();
   if (down && pager.ended()) Serial.println("[pair] page failed: no answer, or the phone refused");

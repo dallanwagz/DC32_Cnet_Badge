@@ -34,18 +34,29 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
 - F12 This SDK never reports the end of a Classic link (`ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT`): `btm_acl_disconnected` first lets L2CAP remove the link's record and then looks for that record to report it. The
   serial log of builds 8 to 15 has not one "Classic link down". So the badge counted links up and never down.
 
+- F13 Bluedroid files an LE bond under the random address the phone had when it paired, not under its identity. The same phone pairing again under another address makes a second bond in flash; nothing
+  removes the first. The list is newest first, and at the start each bond is written over the one before when its address resolves with the same identity key (`btm_find_dev`, `BTM_SecAddBleDevice`,
+  `BTM_SecAddBleKey`). An iPhone keeps its identity key, so **after a restart the oldest bond's keys count**. The phone uses the newest ones, and the link ends with 0x3D (MIC failure).
+- F14 The stack keeps one record in memory for the LE and the Classic keys of a phone and always deletes it whole (`btm_sec_free_dev`): after a failed Classic authentication, after a failed or refused LE
+  pairing, and when either bond is removed. After a failed Classic authentication the LE bond stays in flash, but the badge cannot encrypt with that phone any more until it restarts. After a failed LE
+  pairing the LE bond is deleted from flash too (`btc_dm_ble_auth_cmpl_evt`), but the Classic one stays: a phone that forgot the badge and is refused once leaves a Classic bond without an LE one.
+  Removing a superseded LE bond with `esp_ble_remove_bond_device` would delete the new keys from memory, because the old address resolves to the new record.
+- F15 LE pairing failures are reported as 0x4D plus the SMP reason (`BTA_DM_AUTH_CONVERT_SMP_CODE`). 0x55 is 8, "unspecified reason"; 0x56 is 9, which is how the badge's own refusal shows; 0x63 is the badge's own
+  limit of 30 s without an answer. Without a cancel, which this firmware never asks for, the badge makes an 8 itself only when a calculation or the derivation (F4) fails, and those do not wait.
+- F16 HCI 0x04, logged as 0x104, is a page timeout: the phone did not answer the call at all. Keys are not looked at before that.
+
 ## Security
 
 - K1 The 60 s window still decides who may pair over LE (I11). Nothing here opens it, lengthens it or answers for it.
 - K2 The badge offers the link-key bit for a pairing only when all of this holds as it grants the request: the window is open,
   the feature is usable (K4), **no Classic bond is stored for any device**, no Classic link of any kind is up, no A2DP connection is up or being made,
-  and no pairing has failed since this window was opened (K3). Otherwise it offers the same keys as before (ENC and ID), the pairing works as before, and nothing
+  and K3 has not withdrawn the offer. The one exception to "no Classic bond" is K38. Otherwise it offers the same keys as before (ENC and ID), the pairing works as before, and nothing
   is derived. The peer's identity is only known after the offer, so the rule is about all Classic bonds: with none stored,
   there is none to replace (F3).
   *Cost:* a second phone, or a badge that remembers an old Classic phone, uses the manual way. "Forget all phones"
   starts afresh (K6). *Rejected:* putting the old key back afterwards (wrong for a phone that really paired again), deleting
   the bond afterwards (the old key is lost all the same), changing the SDK.
-- K3 One failed pairing withdraws the offer until the window is opened again by holding Play. A phone for which the derivation fails (F4)
+- K3 (amended by K39) A failed pairing in which keys had been exchanged withdraws the offer until the window is opened again by holding Play. A phone for which the derivation fails (F4)
   therefore pairs at the second try, as it did before; it may have to forget the badge first, because it can believe the first try worked.
   That needs a phone that offers the link-key bit without a public identity address, which contradicts what the bit is for.
 - K4 The offer is made by writing the two key bytes of `bte_appl_cfg`. Before the first security call the firmware compares the
@@ -67,6 +78,28 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
   the middle of a forget and left the phone's LE bond in flash.
 - K24 The start of a forget is noted in flash and the note is removed when no bond is left. A badge that restarts in between goes on with it
   before it advertises, at three starts at most. *Cost:* after a forget that failed, a phone paired since then is forgotten at the next start.
+
+### A phone that forgot the badge (2026-12-24, KH12)
+
+A phone that forgot the badge must be able to pair again, with the audio key, while the window is open: without USB and without a working encrypted link.
+
+- K36 One phone, one LE bond. When a pairing completes, every other LE bond with the same identity address is removed; the one just made stays. At the start, before anybody can connect, the newest of
+  several stays, and the LE keys are loaded again. Removed from flash only (F14).
+- K37 A phone whose address belongs to an LE bond here and that asks to pair from scratch has lost its keys, so its Classic bond is stale as well. If that request is refused or fails, the badge notes the
+  identity in flash (`ledfx`/`stale`, four at most). While the window is open, and no Classic link, audio connection or pairing is there, the Classic bond of every noted phone is removed; then K2 finds none and offers the
+  audio key. Outside the window nothing is removed on the word of a request. The note goes when that bond is gone or that phone's audio connects.
+  If such a phone pairs without getting the audio key (another phone's Classic bond is stored), its own stale Classic bond is removed after the pairing, so the badge does not call with a dead key.
+- K38 Exception to K2: if the only Classic bond belongs to the phone that is asking, the key is offered and replaces it. "Belongs" means: exactly one LE link is not encrypted yet, and its address is that of an LE bond here or
+  resolves with its identity key. An address can be recorded and sent again by somebody else, so the claim is checked when the identity arrives: the same identity address with **another identity key** is not that phone. Then
+  the badge closes Classic, ends the links and removes both bonds of that identity. Whoever it was keeps no key; the real phone has to pair again. No other phone's Classic key can be replaced.
+- K39 Changes K3: a pairing that failed before any key was exchanged, for example because nobody answered the phone's question, says nothing about the derivation. The first such failure keeps the offer.
+  Two in a row withdraw it, also in a window opened later (each takes about 26 s, so the 60 s are over by then): the next pairing goes without the audio key. When that one is over, or any pairing works, the count starts again.
+  So a phone that cannot pair with the offer still gets in, and one that can is not locked out of it.
+- K40 After a failed Classic authentication the LE keys are loaded from flash again (F14), as soon as no link is up. Otherwise the phone's LE link fails until the badge restarts.
+- K41 *Limits.* With another phone's Classic bond stored, a phone that pairs again still gets no audio key (K2) and uses the manual way. A Classic bond that no LE bond or note belongs to, for example of a phone paired in Settings or
+  left by older firmware, is not touched: it may be good. If it is not, the first call fails, the stack removes it (F10), and K40 keeps the LE side alive.
+- K42 Log lines for this: every bond at the start and after a change; for each new LE link which phone it is, as far as the address tells; for a pairing how long it took, whether keys had been exchanged, and the reason in words;
+  bonds removed and why; LE keys loaded again; 0x3D in words.
 
 ## Protocol
 
@@ -196,6 +229,11 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
 - KV19 a call refused with 0x0B at 2.0 s: failed at 17.0 s, no call while the stack still waits, call 2 as soon as it reports "disconnected" at 62.0 s.
 - KV20 the link table: up twice counts once; down counts once, unknown is ignored; before a restart each link is closed once, also one that comes up meanwhile and a new one of the same phone; a fifth link is
   ignored. No link: first call after 2 s; one link: 20 s.
+- KV21 K38: one Classic bond, the asking phone's = yes, all other conditions as in KV2; the same with two bonds, or a bond that is not its = no.
+- KV22 address resolution, Bluetooth Core sample data: identity key `ec0234a357c8ad05341010a60a397d9b`, address `70:81:94:0d:fb:aa` = that phone; one bit changed, or an address that is not of the resolvable kind = not.
+- KV23 bonds A1 (new), A2, B, A3 with the identities A, A, B, A: nothing just paired = A2 and A3 go; A3 just paired = A1 and A2 go; bonds without an identity are never duplicates.
+- KV24 notes: twice the same counts once; a fifth pushes out the oldest; saved and loaded again they are the same; bytes of a wrong length load as nothing.
+- KV25 K39: no keys, first failure = the offer stays; second = withdrawn; keys exchanged = withdrawn at once.
 
 ## Review (2026-12-22, Gemma 4 31B through `harness`; GPT-6 was out of credit and Gemini out of quota)
 
@@ -229,3 +267,13 @@ comes one second after pairing. It must be harmless when it does nothing. Amends
 - KH10 Build 14 to 15 on the badge: the badge closed the link in the second of DONE and audio went down in the same second, but build 15 still waited 20 s before its first call. No 0x10b; audio 21 s after
   the start. Cause: F12, the mark was never removed. Hence K35, which has not run on hardware yet.
 - KH11 K35 was reviewed against excerpts of the ESP-IDF sources by Claude Fable through `harness` (GPT-6 failed in its command line, Gemini was out of quota): no finding in it.
+- KH12 (2026-12-23/24, firmware 16 with the trial code of PR 22, same iPhone) Two dead ends.
+  - After "Connect sound" had failed, the phone asked to pair from scratch and was refused (window closed): LE bond gone, Classic bond left (F14). The next pairing got no audio key for that reason, the badge called with the
+    stale key, Classic authentication failed, and from then on the LE link broke every few seconds (F14). After forgetting and pairing again there were two LE bonds for one phone (F13).
+  - After a restart seven links ended with 0x3D. The refused request that followed was logged under the address of the *older* bond, which shows which record the badge used (F13). It left a Classic bond alone again, so two
+    pairings were granted without the audio key. Both, and two with the audio key on an erased badge, failed 26 s after the request with 0x55 (F15); the plain ones right after those two worked.
+  Hence K36 to K42. The phone sent the 0x55; why is not known. An unanswered pairing question fits (pairings that worked took 1 to 2 s), but nobody saw the screen. The bonds are not the cause: it happened
+  with none stored. Nor is the audio key alone: it happened without it. The trial code did nothing during these pairings (no transfer had run since the start).
+  The five calls that failed with 0x104 after the restart have nothing to do with keys (F16).
+- KH13 K36 to K42 were reviewed by GPT-6 through `harness` before any hardware run. Taken: who a new link belongs to is worked out as it comes in, not in the next turn of loop(); one failed pairing counts once; loop() no longer
+  ends a pairing that began while it looked at an older list of links; the Classic links are looked at again right before a stale bond goes. Not run on hardware yet.

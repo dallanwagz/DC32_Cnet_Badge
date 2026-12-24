@@ -7,7 +7,7 @@ Offer offerAudioKey(const OfferInputs &in) {
   if (!in.usable) return OFFER_OFF;
   if (!in.windowOpen) return OFFER_CLOSED;
   if (in.failed) return OFFER_FAILED;
-  if (in.classicBonds != 0) return OFFER_HAS_BOND;
+  if (in.classicBonds != 0 && !(in.classicBonds == 1 && in.bondIsTheirs)) return OFFER_HAS_BOND;
   if (in.classicLinks != 0 || !in.audioIdle) return OFFER_AUDIO_BUSY;
   return OFFER_YES;
 }
@@ -23,6 +23,78 @@ const char *offerText(Offer offer) {
     case OFFER_HAS_BOND: return "without the audio key: a Classic bond is stored";
     default: return "without the audio key: a Classic link is up";
   }
+}
+
+bool withdrawsOffer(bool keysExchanged, int failures) { return keysExchanged || failures >= 2; }
+
+const char *failText(uint8_t reason) {
+  switch (reason) {
+    case 0x50: return "authentication requirements";
+    case 0x51: return "confirm value wrong";
+    case 0x52: return "pairing not supported";
+    case 0x55: return "the phone gave no reason, or a key could not be derived";
+    case 0x56: return "refused, or too many attempts";
+    case 0x58: return "key check wrong";
+    case 0x61: return "encryption failed";
+    case 0x63: return "no answer for 30 s";
+    case 0x66: return "the link ended";
+    default: return "other";
+  }
+}
+
+bool resolves(const uint8_t addr[6], const uint8_t irk[16], Aes128 aes) {
+  if ((addr[0] & 0xC0) != 0x40) return false;  // not a resolvable address
+  uint8_t key[16], in[16] = {}, out[16];
+  for (int i = 0; i < 16; ++i) key[i] = irk[15 - i];
+  memcpy(in + 13, addr, 3);
+  aes(key, in, out);
+  return memcmp(out + 13, addr + 3, 3) == 0;
+}
+
+int bondOf(const Bond *bonds, int count, const uint8_t addr[6], Aes128 aes) {
+  for (int i = 0; i < count; ++i) {
+    if (memcmp(bonds[i].addr, addr, 6) == 0) return i;
+    if (bonds[i].hasIdentity && memcmp(bonds[i].identity, addr, 6) == 0) return i;
+  }
+  for (int i = 0; i < count; ++i) {
+    if (bonds[i].hasIdentity && resolves(addr, bonds[i].irk, aes)) return i;
+  }
+  return -1;
+}
+
+bool superseded(const Bond *bonds, int count, int i, const uint8_t *fresh) {
+  if (!bonds[i].hasIdentity) return false;
+  if (fresh != NULL && memcmp(bonds[i].addr, fresh, 6) == 0) return false;
+  for (int j = 0; j < count; ++j) {
+    if (j == i || !bonds[j].hasIdentity || memcmp(bonds[j].identity, bonds[i].identity, 6) != 0) continue;
+    if (j < i || (fresh != NULL && memcmp(bonds[j].addr, fresh, 6) == 0)) return true;
+  }
+  return false;
+}
+
+bool StalePhones::add(const uint8_t addr[6]) {
+  for (int i = 0; i < count_; ++i) {
+    if (memcmp(addrs_[i], addr, 6) == 0) return false;
+  }
+  if (count_ == MAX) memmove(addrs_[0], addrs_[1], (size_t)(--count_) * 6);
+  memcpy(addrs_[count_++], addr, 6);
+  return true;
+}
+
+bool StalePhones::remove(const uint8_t addr[6]) {
+  for (int i = 0; i < count_; ++i) {
+    if (memcmp(addrs_[i], addr, 6) != 0) continue;
+    for (int j = i + 1; j < count_; ++j) memcpy(addrs_[j - 1], addrs_[j], 6);
+    --count_;
+    return true;
+  }
+  return false;
+}
+
+void StalePhones::load(const uint8_t *data, size_t len) {
+  count_ = 0;
+  if (len % 6 != 0 || len > sizeof(addrs_)) return;
+  for (size_t i = 0; i < len; i += 6) add(data + i);
 }
 
 bool knownSdkConfig(const uint8_t config[SDK_CONFIG_LEN]) {

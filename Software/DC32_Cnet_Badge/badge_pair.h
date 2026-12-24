@@ -24,10 +24,45 @@ struct OfferInputs {
   int classicBonds;   // negative: could not be read
   int classicLinks;
   bool audioIdle;
+  bool bondIsTheirs;  // the only Classic bond is that of the phone that asks (K38)
 };
 Offer offerAudioKey(const OfferInputs &in);
 uint8_t keysFor(Offer offer);
 const char *offerText(Offer offer);
+// K39: whether failed pairings withdraw the offer. `failures`: offered ones in a row, with this one.
+bool withdrawsOffer(bool keysExchanged, int failures);
+// K42: esp_ble_auth_cmpl_t's fail_reason in words (F15)
+const char *failText(uint8_t reason);
+
+// K36..K38: which phone is behind an address
+struct Bond {
+  uint8_t addr[6];              // what the stack files it under
+  bool hasIdentity;
+  uint8_t identity[6];
+  uint8_t irk[16];              // as the stack stores it, lowest byte first
+};
+typedef void (*Aes128)(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
+bool resolves(const uint8_t addr[6], const uint8_t irk[16], Aes128 aes);
+int bondOf(const Bond *bonds, int count, const uint8_t addr[6], Aes128 aes);  // -1: nobody known
+// K36: bond i is an older one of a phone with another bond here. Newest first; `fresh`: just paired, or NULL.
+bool superseded(const Bond *bonds, int count, int i, const uint8_t *fresh);
+
+// K37: phones that asked to pair from scratch. The caller locks.
+class StalePhones {
+public:
+  static const int MAX = 4;
+  StalePhones() : count_(0) {}
+  bool add(const uint8_t addr[6]);              // false: it was noted already
+  bool remove(const uint8_t addr[6]);
+  int count() const { return count_; }
+  const uint8_t *at(int i) const { return addrs_[i]; }
+  const uint8_t *data() const { return addrs_[0]; }
+  size_t size() const { return (size_t)count_ * 6; }
+  void load(const uint8_t *data, size_t len);
+private:
+  int count_;
+  uint8_t addrs_[MAX][6];
+};
 
 // K4: what the pinned SDK's bte_appl_cfg holds before the first security call
 const size_t SDK_CONFIG_LEN = 8;

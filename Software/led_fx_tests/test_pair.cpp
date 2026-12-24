@@ -36,7 +36,7 @@ static bool decodes(const char *s, AudioLink *out) {
 
 static void offer() {
   gTest = "KV1/KV2 offer";
-  const OfferInputs good = { true, true, false, 0, 0, true };
+  const OfferInputs good = { true, true, false, 0, 0, true, false };
   CHECK(offerAudioKey(good) == OFFER_YES, "all conditions hold");
   CHECK(keysFor(OFFER_YES) == 0x0B, "KV1 offered");
   for (int o = OFFER_OFF; o <= OFFER_AUDIO_BUSY; ++o) {
@@ -45,17 +45,17 @@ static void offer() {
   }
   // Exhaustive: exactly one of all combinations offers the key
   int offers = 0;
-  for (int m = 0; m < 16; ++m) {
+  for (int m = 0; m < 32; ++m) {
     for (int bonds = -1; bonds <= 2; ++bonds) {
       for (int links = 0; links <= 2; ++links) {
-        const OfferInputs in = { (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, bonds, links, (m & 8) != 0 };
+        const OfferInputs in = { (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, bonds, links, (m & 8) != 0, (m & 16) != 0 };
         if (offerAudioKey(in) != OFFER_YES) continue;
         ++offers;
-        CHECK(in.usable && in.windowOpen && !in.failed && bonds == 0 && links == 0 && in.audioIdle, "only when all hold");
+        CHECK(in.usable && in.windowOpen && !in.failed && (bonds == 0 || (bonds == 1 && in.bondIsTheirs)) && links == 0 && in.audioIdle, "only when all hold");
       }
     }
   }
-  CHECK(offers == 1, "KV2 one combination");
+  CHECK(offers == 3, "KV2, KV21: no bond (theirs or not is all the same), or only theirs");
   OfferInputs in = good;
   in.classicBonds = -1;
   CHECK(offerAudioKey(in) == OFFER_HAS_BOND, "an unreadable bond list counts as a bond");
@@ -447,11 +447,96 @@ static void classicLinks() {
   CHECK(full.count() == ClassicLinks::MAX, "keeps the first ones");
 }
 
+static const char *IRK = "9b 7d 39 0a a6 10 10 34 05 ad c8 57 a3 34 02 ec";  // lowest byte first
+// Knows one block: the sample data of the Bluetooth Core specification
+static void sampleAes(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) {
+  const bool sample = eqHex(key, 16, "ec 02 34 a3 57 c8 ad 05 34 10 10 a6 0a 39 7d 9b") &&
+    eqHex(in, 16, "00 00 00 00 00 00 00 00 00 00 00 00 00 70 81 94");
+  memset(out, 0xEE, 16);
+  if (sample) hex("15 9d 5f b7 2e be 23 11 a4 8c 1b dc c4 0d fb aa", out);
+}
+
+static Bond bond(uint8_t addr, uint8_t identity) {  // identity 0: none
+  Bond b;
+  memset(&b, 0, sizeof(b));
+  memset(b.addr, addr, 6);
+  b.hasIdentity = identity != 0;
+  memset(b.identity, identity, 6);
+  return b;
+}
+
+static void whoAsks() {
+  gTest = "KV22 which phone is behind an address";
+  uint8_t irk[16], addr[6];
+  hex(IRK, irk);
+  hex("70 81 94 0d fb aa", addr);
+  CHECK(resolves(addr, irk, sampleAes), "sample data");
+  addr[5] ^= 1;
+  CHECK(!resolves(addr, irk, sampleAes), "another hash");
+  addr[5] ^= 1;
+  addr[0] = 0xF0;
+  CHECK(!resolves(addr, irk, sampleAes), "a static random address");
+  addr[0] = 0x70;
+  Bond b[3] = { bond(1, 0), bond(2, 0xA2), bond(3, 0xA3) };
+  memcpy(b[2].irk, irk, 16);
+  CHECK(bondOf(b, 3, addr, sampleAes) == 2, "by the identity key");
+  CHECK(bondOf(b, 3, b[1].addr, sampleAes) == 1, "by the address it is filed under");
+  CHECK(bondOf(b, 3, b[1].identity, sampleAes) == 1, "by the identity address");
+  CHECK(bondOf(b, 2, addr, sampleAes) == -1 && bondOf(b, 0, addr, sampleAes) == -1, "nobody");
+  b[2].hasIdentity = false;
+  CHECK(bondOf(b, 3, addr, sampleAes) == -1, "no identity, no key to try");
+}
+
+static void oneBondEach() {
+  gTest = "KV23 one phone, one LE bond";
+  const Bond b[4] = { bond(1, 0xAA), bond(2, 0xAA), bond(3, 0xBB), bond(4, 0xAA) };
+  for (int i = 0; i < 4; ++i) {
+    CHECK(superseded(b, 4, i, NULL) == (i == 1 || i == 3), "the newest stays");
+    CHECK(superseded(b, 4, i, b[3].addr) == (i == 0 || i == 1), "the one just paired stays");
+    CHECK(superseded(b, 4, i, b[2].addr) == (i == 1 || i == 3), "another phone's pairing changes nothing");
+  }
+  const Bond none[2] = { bond(1, 0), bond(2, 0) };
+  CHECK(!superseded(none, 2, 0, NULL) && !superseded(none, 2, 1, NULL), "without an identity");
+}
+
+static void stalePhones() {
+  gTest = "KV24 phones that lost their keys";
+  StalePhones s;
+  uint8_t a[6][6];
+  for (int i = 0; i < 6; ++i) memset(a[i], i + 1, 6);
+  CHECK(s.count() == 0 && s.size() == 0, "empty");
+  CHECK(s.add(a[0]) && !s.add(a[0]) && s.count() == 1, "once");
+  s.add(a[1]); s.add(a[2]); s.add(a[3]);
+  CHECK(s.add(a[4]) && s.count() == 4 && memcmp(s.at(0), a[1], 6) == 0 && memcmp(s.at(3), a[4], 6) == 0, "the oldest goes");
+  StalePhones t;
+  t.load(s.data(), s.size());
+  CHECK(t.size() == s.size() && memcmp(t.data(), s.data(), s.size()) == 0, "saved and loaded");
+  CHECK(t.remove(a[2]) && !t.remove(a[2]) && t.count() == 3 && memcmp(t.at(1), a[3], 6) == 0, "removed");
+  t.load(s.data(), 7);
+  CHECK(t.count() == 0, "a wrong length");
+  uint8_t big[30] = {};
+  t.load(big, sizeof(big));
+  CHECK(t.count() == 0, "too long");
+}
+
+static void failedPairings() {
+  gTest = "KV25 what a failed pairing means";
+  CHECK(!withdrawsOffer(false, 1), "nobody answered the question");
+  CHECK(withdrawsOffer(false, 2), "twice");
+  CHECK(withdrawsOffer(true, 1), "after the keys");
+  CHECK(strstr(failText(0x55), "phone") != NULL && strstr(failText(0x56), "refused") != NULL, "F15");
+  CHECK(strcmp(failText(0xEE), "other") == 0, "unknown");
+}
+
 int main() {
   classicLinks();
   forget();
   reconnect();
   offer();
+  whoAsks();
+  oneBondEach();
+  stalePhones();
+  failedPairings();
   offerEnds();
   value();
   page();
