@@ -349,13 +349,14 @@ void Updater::linkDropped(const Link &link) {
   if (active() && owner(link)) cancel();
 }
 
-void Updater::tick(bool playing, uint32_t nowMs) {
+void Updater::tick(bool playing, uint32_t nowMs, bool calling) {
   if (!active()) return;
   if (playing) {
     fail(E_PLAYING);
     return;
   }
   if (state_ == PREPARING) {
+    if (calling && (uint32_t)(nowMs - lastTraffic_) < HOLD_LIMIT_MS) return;  // lastTraffic_: the BEGIN
     if (flash_.begin(size_) != 0) {
       fail(E_FLASH);
       return;
@@ -412,6 +413,28 @@ void Updater::tick(bool playing, uint32_t nowMs) {
   hasOwner_ = false;
   doneAt_ = nowMs;
   notify_ = true;
+}
+
+void QuietWatch::begin(uint32_t nowMs) {
+  lastMs_ = nowMs;
+  steps_ = 0;
+  longestMs_ = 0;
+}
+
+bool QuietWatch::look(uint32_t dataMs, uint32_t nowMs) {
+  // A chunk that came after begin(), and after the last one seen
+  if ((int32_t)(dataMs - lastMs_) > 0) {
+    const uint32_t gap = dataMs - lastMs_;
+    if (gap > longestMs_) longestMs_ = gap;
+    lastMs_ = dataMs;
+    steps_ = 0;
+  }
+  if ((int32_t)(nowMs - lastMs_) <= 0) return false;  // it arrived after the caller looked at the clock
+  const uint32_t quiet = nowMs - lastMs_;
+  if (quiet > longestMs_) longestMs_ = quiet;
+  if (quiet / QUIET_STEP_MS <= steps_) return false;
+  steps_ = quiet / QUIET_STEP_MS;
+  return true;
 }
 
 }  // namespace ota

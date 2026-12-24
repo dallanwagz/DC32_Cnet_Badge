@@ -75,17 +75,21 @@ $A upload  --fqbn $FQBN --input-dir /tmp/badge-build -p /dev/cu.usbserial-XXXX S
 - **Serial console:** 921600 baud. Opening the port with DTR/RTS asserted resets the board, so open it with both
   low if you don't want a reset.
 - **Debug line, twice a second:** audio state, volume, raw pad readings, LED mode, BLE links, pairing window,
-  bond count, OTA state, image state and firmware version. Lines starting `[ble]` and `[ota]` are event logs.
+  bond count, OTA state, image state, firmware version, and the audio callback's cost since the last line
+  (`cb:<longest>/<average>us/<largest call>B x<calls> bands:<analysis on>`) and the band analysis's in `loop()`
+  (`an:<longest>/<average>us x<blocks> q:<most blocks waiting> drop:<blocks lost>`). Lines starting `[ble]` and `[ota]` are event logs.
   Set `DEBUG_SERIAL 0` to silence them.
 
-### Host tests (about 480 checks, all must pass)
+### Host tests (about 2050 checks, all must pass)
+
+`Software/led_fx_tests/run_host_tests.sh` builds and runs all fourteen suites in parallel. By hand:
 
 ```sh
 cd Software/led_fx_tests; S=../DC32_Cnet_Badge
-for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test; do
-  clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/badge_settings.cpp $S/badge_ota.cpp -o /tmp/$t && /tmp/$t | tail -1
+for t in test_t1 test_t2 test_c acceptance_test test_s acceptance_ble_test acceptance_idle_test acceptance_ota_test test_bands test_modes test_p test_v3 test_pair test_pads; do
+  clang++ -std=c++11 -O1 -fsanitize=address,undefined -I$S $t.cpp $S/led_fx.cpp $S/audio_bands.cpp $S/badge_settings.cpp $S/badge_ota.cpp $S/badge_player.cpp $S/badge_pair.cpp $S/badge_pads.cpp -o /tmp/$t && /tmp/$t | tail -1
 done
-cd ../badge_app && flutter analyze && flutter test        # 74 app tests
+cd ../badge_app && flutter analyze && flutter test        # 681 app tests
 cd ../tools && ./badgectl.py selftest                     # protocol vectors
 ```
 
@@ -95,7 +99,7 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
   1 and 2.
 - **iOS identity:** bundle id `com.dallanwagz.fonyBitman`, team `TLYZS5M3LM`. The Android applicationId is
   `com.dallanwagz.fony_bitman`.
-- **iOS 15+ only.** BLE is through `flutter_reactive_ble` 5.6.0, and there are no other runtime dependencies.
+- **iOS 15+ only.** BLE is through `flutter_reactive_ble` 5.6.0, and `shared_preferences` keeps the remembered badge and the presets; `wakelock_plus` keeps the screen on during an update.
 
 ## 3. Hardware
 
@@ -111,33 +115,47 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 | Power | Switch selects battery or USB; USB charges the battery; the charge module's gauge LEDs show through the front |
 | Schematics | `Hardware/DC32_Cnet_Badge_Main/*.kicad_sch` and the PDF |
 
-**Pad controls:**
+**Pad controls.** What a pad does is configurable since `SPEC-PADS.md`: each pad has a tap and a hold action, set in the app
+(Device > Touch pads) or with `badgectl.py pads set`. These are the defaults, which a reset to factory settings restores:
 
-| Pad and action | Effect |
-|---|---|
-| Play tap | Play/pause |
-| Play held 3 s | Open the 60 s BLE pairing window (blue pulse); green flash when a phone bonds |
-| Fwd/Rwd tap | Next/previous track |
-| Fwd/Rwd held 0.8 s, music playing | Next/previous LED mode |
-| Fwd/Rwd held 0.8 s, no music | Next/previous idle animation |
-| VUp/VDn | Volume (repeats while held) |
-| Mute | Mute toggle |
+| Pad and action | Default effect | Configurable |
+|---|---|---|
+| Play tap | Play/pause | yes, but to nothing that repeats |
+| **Play held 3 s** | Open the 60 s BLE pairing window (blue pulse); green flash when a phone bonds | **no, fixed in the firmware** |
+| Fwd/Rwd tap | Next/previous track | yes |
+| Fwd/Rwd held 0.8 s, music playing | Next/previous LED mode | yes |
+| Fwd/Rwd held 0.8 s, no music | Next/previous idle animation | yes (one action with the row above, "next/previous look") |
+| VUp/VDn | Volume (repeats while held) | yes |
+| Mute | Mute toggle | yes; a hold can be added |
+
+- **Other actions:** next/previous music mode or idle animation whatever plays, brighter, darker, lights off/on (not saved),
+  30 min sleep timer/cancel, nothing.
+- **Fixed:** volume and brightness as a tap repeat (at the press, after 600 ms, then every 250 ms), so such a pad has no hold.
+  With a hold action a tap acts on release, without one at the press. The hold time is 0.8 s, for Play 3 s.
+  The 10 ms scan, 30 ms debounce and thresholds are not part of the map.
+- The badge corrects a map that breaks these rules (PM6), and its dispatcher ignores the map for Play's hold.
 
 ## 4. Firmware architecture
 
 | File | Role | Host-tested |
 |---|---|---|
 | `DC32_Cnet_Badge.ino` | Sketch: setup/loop, pads, audio callbacks, BLE GATT server, settings persistence, LEDs out | no (hardware) |
-| `led_fx.h/.cpp` | LED renderer: music modes (gradient, classic, rainbow, comets), 8 idle animations, overlays, pairing and link pictures. Pure C++ | yes |
-| `badge_settings.h/.cpp` | Settings blob encode/decode (protocol v2, v1 accepted), STATUS/PADS encoders, pairing gate. Pure C++ | yes |
+| `led_fx.h/.cpp` | LED renderer: music modes (gradient, classic, rainbow, comets, spectrum, bass pulse, mirror), 8 idle animations, overlays, pairing and link pictures. Pure C++ | yes |
+| `audio_bands.h/.cpp` | 8-band spectrum of the decoded audio, fixed point (`SPEC.md` F1..F12, Y1..Y18). The A2DP callback only queues audio, `loop()` analyses it, and only while a band mode is showing. Pure C++ | yes |
+| `badge_pads.h/.cpp` | The pad map: actions, defaults, correction, and the dispatcher from presses to actions (`SPEC-PADS.md`). Pure C++ | yes |
+| `badge_settings.h/.cpp` | Settings blob encode/decode (v4; v1 to v3 accepted), STATUS/PADS encoders, pairing gate. Pure C++ | yes |
 | `badge_ota.h/.cpp` | OTA transfer state machine and SHA-256. Pure C++ behind an `OtaFlash` interface | yes |
 | `ota_service.h/.cpp` | ESP-IDF glue: OTA characteristics, OTA task, health check and rollback, LED progress | no (hardware) |
+| `badge_player.h/.cpp` | Player link: command queue, now-playing batching, frame scheduling, sleep timer. Pure C++ | yes |
+| `player_service.h/.cpp` | BLE glue for the player link: per-connection subscriptions and sends | no (hardware) |
+| `badge_pair.h/.cpp` | One-step audio pairing: when the audio key may be offered, AUDIO_LINK, the page's limits. Pure C++ | yes |
+| `pair_service.h/.cpp` | Its Bluedroid glue: key distribution, Classic scan and bonds, `[pair]` log | no (hardware) |
 | `fw_version.h` | `FW_BUILD` (release number, only goes up) and `FW_VERSION` | n/a |
 
 **Threads and the rules between them:**
 
-- **`loop()` (core 1):** pads, LED frames at 50 fps, settings saves, BLE bookkeeping, the health check.
-- **Bluetooth task (Bluedroid):** A2DP data callback (peak/bass levels into atomics) and the GATT callbacks.
+- **`loop()` (core 1):** pads, the band analysis (one 256-frame block per pass), LED frames at 50 fps, settings saves, BLE bookkeeping, the health check.
+- **Bluetooth task (Bluedroid):** A2DP data callback (peak and bass handed over under a portMUX, audio for the band analysis through a lock-free queue) and the GATT callbacks.
   **Callbacks never touch the renderer, Preferences, NeoPixels or the A2DP sink.** They copy into portMUX- or
   atomic-guarded variables that `loop()` picks up (rule I14).
 - **OTA task:** owns every flash call during an update, fed by a bounded queue from the GATT callbacks (G2).
@@ -147,16 +165,21 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
   > bonded flash > pairing pulse > link flash > volume/mute/mode overlay > muted > idle animation > music mode
 
   The OTA progress picture overrides all of these.
-- **Settings:** 20-byte blob in Preferences (namespace `ledfx`, key `settings`), saved 2 s after the last change.
-  A stored 16-byte v1 blob still loads.
+- **Settings:** three blobs in Preferences (namespace `ledfx`), saved 2 s after the last change: `settings` (20-byte v2) and
+  `settings3` (36-byte v3), which older firmware can still read after a rollback, and `settings4` (48-byte v4, with the pad
+  map). On load the older form wins for the fields it has (`SPEC-V3.md` B32, `SPEC-PADS.md` PS3). A stored 16-byte v1 blob still loads.
+- **Dim when idle** (`SPEC-V3.md` Z): scales only the idle animation; pads, playback, commands, settings writes and a
+  phone connecting wake it. PLAYER byte 9 tells the app when it has faded to off. The sleep timer scales the finished frame, so it ranks above.
+- **Lights off with a pad** (`SPEC-PADS.md` PM9): the same scale, 0. It ends with the same action, any accepted settings write, a reset, or
+  the pairing window, and does not survive a restart.
 
 **Budgets as of build 6:**
 
 - **Flash:** about 1.15 MB of 1.9 MB per slot (58%).
 - **RAM:** about 40 KB globals; earlier measurement while streaming with BLE connected: heap low-water about
   107 KB.
-- **BLE:** Bluedroid allows 3 links (`CONFIG_BTDM_CTRL_BLE_MAX_CONN=3`). The service was created with 32 attribute
-  handles; raise that before adding characteristics.
+- **BLE:** Bluedroid allows 3 links (`CONFIG_BTDM_CTRL_BLE_MAX_CONN=3`). The service was created with 40 attribute
+  handles, 27 used; raise that before running out.
 
 ## 5. BLE contract
 
@@ -166,12 +189,16 @@ One primary service, `3be38360-8c57-4f88-8836-1d8f82cade6e`, advertised every 50
 | Char (…`-8c57-4f88-8836-1d8f82cade6e`) | Name | Props | Security | Size | Spec |
 |---|---|---|---|---|---|
 | `3be38361` | STATUS | read, notify | open | 10 B | SPEC-BLE P3 + SPEC-IDLE Q2 |
-| `3be38362` | SETTINGS | read, write | encrypted | 20 B (16 B v1 accepted on write) | SPEC-BLE P4 + SPEC-IDLE Q1 |
+| `3be38362` | SETTINGS | read, write | encrypted | 48 B (16 B v1, 20 B v2 and 36 B v3 accepted on write) | SPEC-BLE P4 + SPEC-IDLE Q1 + SPEC-V3 V1 + SPEC-PADS PS1 |
 | `3be38363` | PADS | read, notify | encrypted | 13 B | SPEC-BLE P5 |
-| `3be38364` | COMMAND | write | encrypted | 1 B (`01` reset settings, `02` forget all phones) | SPEC-BLE P6 |
+| `3be38364` | COMMAND | write | encrypted | 1-2 B: `01` reset settings, `02` forget all phones, `20`..`26` player, `27` call this phone for sound | SPEC-BLE P6, SPEC-PLAYER N4, SPEC-PAIR K10 |
 | `3be38365` | INFO | read | open | 40 B (build, slot, image state, OTA state, version) | SPEC-OTA T1 |
 | `3be38366` | OTA_CONTROL | read, write, notify | encrypted | commands in, 6 B status out | SPEC-OTA T2/T4, G3 |
 | `3be38367` | OTA_DATA | write without response | encrypted | offset + up to 508 B | SPEC-OTA T3, G2 |
+| `3be38368` | PLAYER | read, notify | open | 11 B: capability bits, sleep timer, lights resting or switched off, count of settings changed with pads | SPEC-PLAYER N2, N3, SPEC-V3 VA12, SPEC-PADS PS5 |
+| `3be38369` | NOW_PLAYING | read, notify | encrypted | 8..180 B: duration, title, artist, album | SPEC-PLAYER N5 |
+| `3be3836a` | LED_FRAME | notify | encrypted | 25 B: the 8 pixels shown, at most 10 per second | SPEC-PLAYER N7, N13 |
+| `3be3836b` | AUDIO_LINK | read, notify | encrypted | 6 B: this phone's audio key, audio, the badge's call | SPEC-PAIR K8 |
 
 **Pairing and security:**
 
@@ -180,14 +207,22 @@ One primary service, `3be38360-8c57-4f88-8836-1d8f82cade6e`, advertised every 50
   time.
 - A link that isn't encrypted within 30 s is dropped.
 - Encrypted characteristics trigger pairing on first access.
+- **One-step audio pairing (SPEC-PAIR, not yet proven on hardware):** the first phone to pair inside the window, on a badge that
+  holds no Classic bond, also gets its audio key from that pairing (CTKD). A second phone pairs for music in its settings, as before.
+  "Forget all phones" removes the bonds of both kinds. The offer writes `bte_appl_cfg` of the pinned SDK: after any core
+  upgrade, check the log for `[pair]` saying the feature is on, and SPEC-PAIR F1 to F5 against the new source.
+- Classic pairing (choosing the badge in Bluetooth settings) is not behind the window. It never was.
 
 **Test vectors** (P7, W1–W5) exist for every encoding. The C++, Dart and Python implementations must all reproduce
 them. If you change the protocol, add vectors first.
 
 **Extending the protocol:**
 
-- **New setting:** append bytes, bump the version (v3), and keep decoding older lengths as the firmware does for
-  v1. Update the three implementations (`badge_settings.cpp`, `protocol.dart`, `badgectl.py`) and the vectors.
+- **New setting:** append bytes, bump the version (v5), and keep taking older lengths, which change only the fields
+  they carry (`mergeSettings`). Clients write in the version they read, because older firmware drops others. New fields
+  go into a new blob (`settings5`); the older ones keep their forms, or a rollback loses them. Update the three implementations (`badge_settings.cpp`, `protocol.dart`, `badgectl.py`) and the vectors.
+- **New feature:** give it the next capability bit in PLAYER (SPEC-PLAYER N3), so apps need not guess from the
+  build number.
 - **New characteristic:** add its UUID in `badge_link.dart` `connect()` → `servicesWithCharacteristicsToDiscover`,
   or iOS will never discover it (gotcha 4). Raise the service handle count too.
 - **GATT changes and iPhones:** the badge sends Service Changed to bonded phones automatically. An iPhone that
@@ -235,15 +270,31 @@ project.
 
 ## 7. The app (`Software/badge_app`)
 
+Behaviour rules: `Software/led_fx_tests/SPEC-APP.md`. Look: `Docs/app-design/DESIGN.md`.
+
 | File | What |
 |---|---|
-| `lib/protocol.dart` | Pure Dart protocol: UUIDs, `BadgeSettings` (v2, v1 decode), `BadgeStatus`, `PadReadings`, limits table, OTA packets, `BadgeInfo`, `OtaStatus`, `FirmwareManifest` |
+| `lib/protocol.dart` | Pure Dart protocol: UUIDs, `BadgeSettings` (v4; reads and writes v1 to v3), `BadgeStatus`, `PadReadings`, limits table, OTA packets, `BadgeInfo`, `OtaStatus`, `FirmwareManifest` |
 | `lib/badge_link.dart` | `BadgeLink` interface; `ReactiveBleBadgeLink` (real); `FakeBadgeLink` (in-memory badge, including a simulated OTA target) for tests |
 | `lib/ota_updater.dart` | The update sequence (independent of the UI, tested with the fake) |
-| `lib/screens/scan_screen.dart` | Finds badges and connects; explains pairing refusals |
-| `lib/screens/badge_screen.dart` | Lights tab (music modes, idle animations and sliders), Pads tab (live touch tuning), Settings tab (volume step, reset, forget phones, firmware section) |
-| `lib/screens/firmware_section.dart` | Badge vs bundled version, Update/Reinstall, progress screen |
-| `test/` | Protocol vectors, link, screens, updater (74 tests) |
+| `lib/app/` | State without widgets: `BadgeController` (connect, reconnect, commands), `SettingsSync` (coalesced writes), `PlayerSync` (volume, transport, sleep timer, live LED frames), presets, palettes, storage, pad calibration, `SoundConnect` (the sound without the phone's settings, SPEC-PAIR; native: `SoundBridge.swift`, `SoundConnector.kt`), and `phone_access.dart` (Bluetooth permission and system pages; the native half is `MainActivity.kt` and `AppDelegate.swift`) |
+| `lib/ui/` | Design system from `Docs/app-design/DESIGN.md`: tokens, components, sliders, the badge illustration (drawn in code, board millimetres), LED views and the LED preview |
+| `lib/screens/` | Connect, the first-run sound step (`sound_screen.dart`, also the prompt on Live), Live, Studio (palette and its editor, music, idle, presets), Device (pads, volume step, phones, firmware, reset) and the update screen |
+| `test/` | Protocol vectors, link, screens, player, palettes, updater, phone and background, sound connection, one-step pairing, pad map, small screens, icon files (681 tests); `SCREENSHOTS=<dir> flutter test test/screenshots_test.dart` renders every screen |
+| `tool/` | `make_icons.py` draws the icon in every size; `check_android_release.sh` checks a release APK |
+
+Build, test and release steps are in `Software/badge_app/README.md`.
+
+**Store readiness (SPEC-APP section SR):**
+
+- **Permissions:** `flutter_reactive_ble` never asks for any. The app asks itself on Android, and only when the person
+  taps. Android 12+ asks for "nearby devices"; Android 7 to 11 ask for location.
+- **Manifest:** RxAndroidBle adds location permissions without a limit. The manifest removes them, so Android 12+ shows
+  no location permission. Run `tool/check_android_release.sh` after updating the BLE library.
+- **Bluetooth off, not allowed or unsupported:** each has its own state on Connect, which opens at once.
+- **Background:** the app has no background Bluetooth. It sends what was already done, disconnects, and reconnects on
+  return. Updates and pairing keep their link.
+- **Signing:** `android/key.properties` holds the upload key; without it release builds use the debug key.
 
 **Building and installing on an iPhone from the command line:**
 
@@ -264,10 +315,16 @@ A `uv run` script using `bleak`.
 
 | Command | Does |
 |---|---|
+| `player`, `page` | Capabilities, sleep timer and sound connection; the badge calls this computer once (SPEC-PAIR K10) |
 | `status`, `get`, `set name=value…` | Read status, read all settings, change settings |
 | `mode rainbow`, `idle twinkle` | Choose the music mode or the idle animation |
+| `set palette=ff0000,ffaa00 beat-flash=on dim-after=10 dim-level=0` | Palette (or `off`), beat flash, dim when idle |
 | `pads` | Live touch readings, for tuning thresholds |
+| `pads map`, `pads set fwd.hold next-mode`, `pads defaults` | Show, change or restore what the pads do |
 | `reset`, `forget` | Reset settings; forget all paired phones |
+| `play`, `next`, `prev`, `mute`, `vol 64` | Transport and volume |
+| `now`, `frames` | The current track; live LED colours |
+| `sleep 30`, `sleep off`, `player` | Sleep timer; what the badge supports |
 | `info` | Firmware version and update state |
 | `ota FILE.bin` | Install a firmware image |
 | `selftest` | Check against the protocol vectors, no badge needed |
@@ -333,12 +390,11 @@ The first use pairs: hold Play for 3 s first.
 
 - **More idle animations:** add to `IdleAnim` and `drawIdle()` with exact integer rules (follow E3–E9), and add
   names in the app and badgectl. Protocol limit: `idleAnim` 0..N, with cycle as N+1.
-- **User-designed colours or palettes:** new settings bytes (protocol v3) consumed by the renderer.
 - **Clock-based quiet hours:** the app sets the time on connect; needs a new command or characteristic. Note the
   badge has no RTC.
 - **Badge-to-badge effects over BLE advertising:** link budget and coexistence need measuring.
 - **Equaliser or bass boost:** the audio path passes through `audioLevelReader`; DSP costs CPU in the Bluetooth
   task, so measure.
-- **Android release:** builds, but is untested on a device; check the BLE permissions in the manifest.
+- **Android release:** builds and its manifest is checked, but it is untested on a device.
 - **OTA hardening:** test power cuts, music during updates and a second phone; consider signed images.
 - **Mac/PC tool parity:** a desktop UI over the same protocol.

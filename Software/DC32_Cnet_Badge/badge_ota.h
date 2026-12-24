@@ -13,7 +13,9 @@ const size_t STATUS_LEN = 6;             // T4
 const size_t INFO_LEN = 40;              // T1
 const uint32_t RECEIVE_TIMEOUT_MS = 60000;  // G3
 const uint32_t RESTART_DELAY_MS = 1500;     // G5
+const uint32_t HOLD_LIMIT_MS = 16000;       // G16: longer than any call
 const uint32_t NOTIFY_EVERY_CHUNKS = 4;     // G2
+const uint32_t QUIET_STEP_MS = 1000;        // G19
 
 enum State { IDLE = 0, RECEIVING = 1, VERIFYING = 2, DONE = 3, ERROR = 4, PREPARING = 5 };
 enum Error {
@@ -85,8 +87,8 @@ public:
   // A link disconnected (G5: cancels an uncommitted transfer it owns).
   void linkDropped(const Link &link);
   // Runs the slow steps (PREPARING: flash.begin; VERIFYING: end, read-back hash, set boot) and the timeouts;
-  // `playing` aborts an uncommitted transfer (G6).
-  void tick(bool playing, uint32_t nowMs);
+  // `playing` aborts an uncommitted transfer (G6); `calling` keeps it in PREPARING for a while (G16).
+  void tick(bool playing, uint32_t nowMs, bool calling = false);
 
   Status status() const;
   bool active() const;                       // PREPARING, RECEIVING or VERIFYING
@@ -123,6 +125,21 @@ private:
   bool hasRejection_;
   Link rejectedLink_;
   Error rejectedError_;
+};
+
+// When a transfer has gone quiet and what to do about it (G19).
+class QuietWatch {
+public:
+  QuietWatch() : lastMs_(0), steps_(0), longestMs_(0) {}
+  void begin(uint32_t nowMs);            // RECEIVING starts
+  // `dataMs`: when the last chunk arrived. True once at 1 s of quiet and at every further second.
+  bool look(uint32_t dataMs, uint32_t nowMs);
+  uint32_t lastMs() const { return lastMs_; }    // the last chunk seen, or begin()
+  uint32_t longestMs() const { return longestMs_; }
+private:
+  uint32_t lastMs_;
+  uint32_t steps_;
+  uint32_t longestMs_;
 };
 
 }  // namespace ota

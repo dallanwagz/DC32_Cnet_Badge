@@ -67,7 +67,7 @@ From your phone connect to Bluetooth device “FONY BITMAN”. Sound should play
 
 ### LED modes
 
-The two LED sticks show the same 8 pixels (they share one data line). With no phone connected a blue dot sweeps up and down; when the phone is paused the sticks breathe softly in teal; when muted the bottom pixel glows red. While music plays you get one of four modes:
+The two LED sticks show the same 8 pixels (they share one data line). With no phone connected a blue dot sweeps up and down; when the phone is paused the sticks breathe softly in teal; when muted the bottom pixel glows red. While music plays you get one of seven modes:
 
 | Mode | Look |
 |---|---|
@@ -75,6 +75,9 @@ The two LED sticks show the same 8 pixels (they share one data line). With no ph
 | 1 Classic | the original look: a solid bar that changes to a random colour every 1.5 s |
 | 2 Rainbow | a rainbow along the sticks; brightness follows the music and it spins faster when it is loud |
 | 3 Comets | each bass beat launches a coloured comet up the sticks |
+| 4 Spectrum | each pixel is one frequency band, bass at the bottom (red) to treble at the top (blue); loud bands glow towards white |
+| 5 Bass pulse | the whole stick thumps with the bass and changes colour on every beat; treble shifts the hue |
+| 6 Mirror | the bass pushes a coloured bar out from the centre both ways; treble glitters in the pixels outside it |
 
 Hold **Fwd** for about a second to go to the next mode, or **Rwd** for the previous one; the sticks briefly show the mode number in purple, and the badge remembers it after power-off. A quick tap on Fwd/Rwd still skips tracks (on release). Tapping volume or mute briefly shows the volume as a white bar.
 

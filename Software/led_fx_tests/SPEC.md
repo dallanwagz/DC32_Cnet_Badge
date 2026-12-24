@@ -210,3 +210,245 @@ anonymous namespace). Nothing else may be added to the public interface.
 - I7 The Renderer is seeded with esp_random().
 - I8 The debug line shows the mode instead of `vu:` (e.g. `| led:2`).
 - I9 Everything else in the sketch is unchanged.
+
+# Band analysis and band modes (rules F1..F12, M1..M9), added 2026-12-22
+
+Seven music modes instead of four. Three of them use a real spectrum of the decoded audio: eight logarithmic bands,
+one per pixel. The analysis is a pure C++11 module, `audio_bands.h` + `audio_bands.cpp` (only <stdint.h> and
+<string.h>), in the sketch folder. It runs in the A2DP data callback, so it does no allocation, no float
+arithmetic, no locking and a bounded amount of work per audio frame.
+
+## F. Band analysis
+
+Interface (exact):
+
+```cpp
+namespace bands {
+const int NUM_BANDS = 8;
+const uint32_t STALE_MS = 100;
+
+// True power-of-two FFT analysis of interleaved 16-bit stereo. About 2.6 KB, fixed size.
+class Analyzer {
+public:
+  Analyzer();                            // same as reset(44100)
+  void reset(uint32_t sampleRate);       // forget all audio and levels; 0 means 44100
+  uint32_t sampleRate() const;
+  // Feeds `frames` stereo frames. Returns how many ticks (F5) completed. If > 0, out[i] is the highest level
+  // of band i over those ticks; if 0, out is not written.
+  int process(const int16_t *stereo, uint32_t frames, uint8_t out[NUM_BANDS]);
+  int32_t reference() const;             // R of F8
+  uint16_t edgeBin(int i) const;         // K[i] of F4, i = 0..NUM_BANDS
+};
+
+// loop() side: turns "a new result, sometimes" into a value for every LED frame (F10)
+class Hold {
+public:
+  Hold();
+  void update(bool fresh, const uint8_t in[NUM_BANDS], uint32_t nowMs, uint8_t out[NUM_BANDS]);
+};
+}
+```
+
+- F1 Input is mono m = (L + R) >> 1 (arithmetic shift, int32). All state is integer. Results do not depend on how
+  the stream is cut into process() calls, except for which ticks are merged into one return value.
+- F2 Two paths share one transform of N = 256 points. The HIGH path is m itself, in consecutive blocks of 256
+  frames (no overlap). The LOW path is m low-passed and decimated by D, analysed over the latest 256 decimated
+  samples every 128 of them (50 % overlap; samples before the reset count as 0). D = 8 for rates >= 40000, 4 for
+  rates >= 24000, else 2. A single short transform cannot separate 60 Hz from 116 Hz, and a long one costs more RAM.
+- F3 The decimator is a third-order CIC: three integrators per frame, three combs every D frames, uint32 modular
+  arithmetic, output >> (3 * log2 D) (so 9, 6 or 3) with rounding half up.
+- F4 Band edges in Hz: EDGE = 60, 116, 226, 438, 849, 1645, 3191, 6188, 12000 (ratio about 1.94). Band i is
+  EDGE[i]..EDGE[i+1]; band 0 is the bass and belongs to the bottom pixel. Bands 0..4 come from LOW, 5..7 from HIGH.
+  The bin of an edge is K = (EDGE * 256 * d + fs / 2) / fs (integer), with d = D for LOW and 1 for HIGH, at most
+  128. Band i sums bins K(EDGE[i]) .. K(EDGE[i+1]) - 1 of its own path. edgeBin(i) gives K(EDGE[i]) in the path of
+  band i, and edgeBin(8) gives K(EDGE[8]) in HIGH. Above the Nyquist frequency a band is cut short.
+- F5 A tick happens every 128 * D frames (23.2 ms at 44.1 kHz, 21.3 ms at 48 kHz, 16 ms at 32 and 16 kHz). Each tick
+  uses one LOW transform and the mean power of the D / 2 HIGH blocks since the last tick.
+- F6 Transform. S[n] = round(32767 * sin(2 pi n / 256)); window w[n] = (32767 - S[(n + 64) & 255]) >> 1 (Hann).
+  Input is (x[n] * w[n]) >> 11, that is 4 extra fraction bits. The 256 real points go through a 128-point complex
+  radix-2 FFT and a split step computed only for the bins that are summed. Twiddle products are int64 with rounding,
+  >> 15; no per-stage scaling (|X| < 2^27). Power is |X|^2 in uint64.
+- F7 lg(E) = 256 * n + the 8 bits below the top bit, n = floor(log2 E); lg(0) = 0. One unit is 3.01 / 256 dB. (The
+  linear interpolation is at most 0.26 dB low.) A full-scale sine inside a band gives E = 6144 * 32767^2 * 2^8,
+  so lg is about 12950.
+- F8 Level per tick, in this order:
+  1. v[i] = lg(E[i]) + TILT[i] if E[i] > 0, else 0. TILT = 0, 64, 256, 512, 832, 1024, 1280, 1600 (0 to +18.8 dB:
+     music has much less energy in the treble).
+  2. The reference R falls by 256 per second (3 dB/s): acc += 128 * D * 256; R -= acc / fs; acc %= fs.
+  3. R = max(R, v[0..7], REF_MIN), REF_MIN = 8960 (about -47 dBFS). After reset R = REF_MIN and acc = 0.
+  4. level[i] = clamp((v[i] - (R - RANGE)) * 255 / RANGE, 0, 255), RANGE = 2560 (30 dB).
+  So the loudest band is 255 at once whatever the phone's volume (attack is immediate), quieter passages come back up
+  at 3 dB/s, and silence or noise below REF_MIN - RANGE (-77 dBFS) is 0.
+- F9 The per-band attack is immediate and the decay belongs to the renderer (M2), which runs at the LED rate.
+- F10 Hold: a fresh result is copied to out and remembered with nowMs. Otherwise out is the remembered value while
+  nowMs - t < STALE_MS (uint32 difference), then 0; once stale it is forgotten, so it cannot come back on a wrap.
+  Before the first result out is 0.
+- F11 Cost bound: any 128 * D frames cost at most D / 2 + 1 transforms, and a call costs at most one transform per
+  128 frames, plus one. No division except in F8.
+- F12 Accuracy the tests may assert: a sine at the geometric centre of band i, peak 1000..32767, at 44.1 and 48 kHz,
+  gives level 255 in band i and less in every other band from the second tick on.
+
+## M. Renderer
+
+- M1 `Inputs` gains `uint8_t bands[NUM_LEDS]`, 0..255, default 0, band 0 = bass. `Mode` becomes GRADIENT 0,
+  CLASSIC 1, RAINBOW 2, COMET 3, SPECTRUM 4, PULSE 5, MIRROR 6 (MODE_COUNT = 7). New function
+  `bool modeUsesBands(int mode)`: true for 4, 5, 6 only.
+- M2 Smoothed bands: B[i] starts at 0. Each render T = bands[i] * LEVEL_MAX / 255; B[i] follows T exactly as L
+  follows its target in R12 (rise at once, fall at cfg.fallPxPerS * 256 * dt / 1000), so the fall-speed setting
+  applies. B updates in every state (R5).
+- M3 SPECTRUM. Pixel i shows band i. Colour C = wheel(24 * i) (red at the bottom, through yellow and green, to blue).
+  f = B[i] / 8 (0..256). w = max(0, f - 192). Each channel c = (C * (128 - w) + 85 * w) / 128 (hot bands go half way
+  to white), then c * g / 256 with g = f * f / 256.
+- M4 The beat of R16 step 1 also drives the pulse: P = LEVEL_MAX and hueStep = (hueStep + 43) & 255 on a beat, else
+  P = max(0, P - LEVEL_MAX * dt / PULSE_MS), PULSE_MS = 350. P and hueStep start at 0 and update in every state.
+- M5 PULSE (bass pulse). All 8 pixels are the same colour. bass = max(B[0], B[1]); e = max(P, bass / 2);
+  k = 12 + 244 * (e * e / LEVEL_MAX) / LEVEL_MAX (12..256). treble = max(B[5], B[6], B[7]).
+  hue = (hueStep + treble * 32 / LEVEL_MAX) & 255. Pixel = wheel(hue) * k / 256.
+- M6 MIRROR (centre-out). Pair j = 0..3 is pixels 3 - j and 4 + j, always equal. H = max(B[0], B[1], B[2]) / 2
+  (0..1024). cover = clamp(H - 256 * j, 0, 256). hue = (drift + j * 20 + max(B[3], B[4]) * 40 / LEVEL_MAX) & 255.
+  If cover > 0 the pair is wheel(hue) * cover / 256. Else with s = max(B[6], B[7]) it is
+  (32, 32, 48) * s / LEVEL_MAX: treble glitter outside the bar. drift = driftMs / 50, driftMs advances by dt modulo
+  12800 and starts at 0, in every state.
+- M7 R1 holds in every mode and state: each formula scales a colour whose sum is at most 255 by at most 1 with floors.
+- M8 The new modes use no random numbers, so the generator's sequence for existing modes does not change. All
+  arithmetic is int32.
+- M9 The mode overlay (R11) shows mode + 1 pixels; NUM_LEDS = 8 is therefore the most modes this overlay can show.
+
+## Protocol (mode count only; still protocol version 2, same lengths)
+
+- Settings byte 1 (mode) is valid 0..6; above 6 becomes 0. STATUS byte 1 likewise; STATUS byte 7 is 7. This amends P3,
+  P4, B1, Q1 and Q2 in SPEC-BLE.md and SPEC-IDLE.md.
+- X1 encodeStatus(mode 2, connected 1, playing 0, muted 1, volume 127, secondsLeft 60, idle 5) =
+  `02 02 01 00 01 7F 3C 07 08 05` (replaces W5 for encoding; W5 still decodes, as a badge with 4 modes).
+- X2 decode(W1 with byte 1 = `06`) = OK with mode 6, and it encodes back to the same bytes; with byte 1 = `07` the mode
+  is 0.
+- An app or tool talking to older firmware must offer only the first STATUS[7] modes; older firmware turns an unknown
+  mode into 0.
+
+## Sketch integration (I20..I24)
+
+- I20 The callback analyses audio only while `bandsWanted` (atomic, written by loop() every LED frame) is true:
+  modeUsesBands(mode) and connected and playing and not muted. When it turns true, or a2dp_sink.sample_rate()
+  changes, the analyser is reset first.
+- I21 A result is merged into shared variables under audioPeakMux (per-band maximum if loop() has not taken the last
+  one, else a copy) with a fresh flag. updateLeds() takes both under the lock and runs Hold. The lock is never held
+  during analysis.
+- I22 The debug line gains `cb:<us>us/<bytes>B x<n> bands:<0|1>`: the longest audioLevelReader() call in microseconds,
+  the largest call in bytes and the number of calls since the last line, and whether analysis is on.
+- I23 The old "mode" key migration keeps its own limit of 3: those badges had four modes.
+- I24 The callback runs before the library queues the audio for I2S, so its time adds to audio latency. Budget: under
+  2 ms per call and under 10 % of the time the call's audio lasts.
+
+## Amendments after review (2026-12-22, GPT-6 Astra; these override anything above that disagrees)
+
+- Y1 (F3) The last comb result is reinterpreted as a signed 32-bit two's-complement number before scaling:
+  out = (int32(y) + 2^(s-1)) >> s, s = 3 * log2 D, arithmetic shift, stored as int16. The combs run right after the
+  integrators of every D-th frame, so the first output comes after D frames.
+- Y2 (F6) Exact transform arithmetic. A complex twiddle product rounds once, after the sum, in int64:
+  mul(a, c, b, s) = (a * c + b * s + 2^14) >> 15 (arithmetic shift). Butterfly with W = c - i s:
+  tr = mul(re, c, im, s), ti = mul(im, c, re, -s). Split, with m = 128 - k: er = (re[k] + re[m]) >> 1,
+  ei = (im[k] - im[m]) >> 1, or = (im[k] + im[m]) >> 1, oi = (re[m] - re[k]) >> 1; X = (er + mul(or, c, oi, s),
+  ei + mul(oi, c, or, -s)). Tests compare levels with a tolerance of 2, not bit for bit.
+- Y3 (I20, I21) A boolean is not enough: with no audio callbacks during a pause, loop() can turn analysis off and on
+  again unseen and the old track's audio would stay in the analyser. Instead loop() publishes an atomic session
+  number: 0 = off, and every off-to-on change takes a new non-zero number. The callback resets the analyser when the
+  session or the sample rate differs from the last one it used, and tags its result with the session. updateLeds()
+  discards a result with another tag and calls `Hold::clear()` (new: back to the state of a new Hold) when a
+  session starts.
+- Y4 (protocol) Apps and tools from before this change clamp the mode they read to 0..3 and write whole settings
+  values, so an old app that changes any setting on a badge in mode 4..6 also sets mode 0. Harmless but surprising:
+  ship the app and the firmware together (the app bundles the firmware anyway). badgectl must be updated too.
+- Y5 (F11) The bound per call is ceil(frames / 256) + ceil(frames / (128 * D)) transforms. The worst short call does
+  two (a HIGH block and a tick ending on the same frame).
+- Y6 (F8, F12) F12 holds from a fresh reset with a constant-amplitude sine that is the same in both channels. "The
+  loudest band is 255 at once" (F8) holds whenever its power reaches the reference; after a drop in volume the
+  reference first has to fall, at 3 dB/s.
+- Y7 (I24) The 10 % budget is an average over calls lasting a tick or more; a short call that ends a tick is only held to
+  the 2 ms limit.
+- Y8 (protocol) badgectl from before this change also fails on `status` with mode 4..6 (its name list has four entries).
+  From now on an unknown mode number must print as `?`.
+- Y9 (F6, F8) The transform's own rounding noise is about -93 dBFS. Only a steady full-scale DC input makes it visible (at
+  most 40 of 255 in band 7, because of the treble tilt); decoded music has no DC. DC up to 8000 shows 0 everywhere.
+- Y10 (F11, I24) Estimated cost at 44.1 kHz, from the instruction counts of the compiled ESP32 code (core 2.0.12, -Os):
+  a transform is about 32 k instructions, a summed bin about 115, a frame about 31. The times assume 240 MHz and 1.0 to
+  1.5 cycles per instruction. They are estimates, NOT measurements, and exclude the older peak/bass loop, which `cb:` includes.
+
+  | call | audio | most transforms | instructions | time | share of the audio time |
+  |---|---|---|---|---|---|
+  | 2048 B (512 frames) | 11.6 ms | 3 | 134 k worst, 114 k mean | 0.6 to 0.8 ms worst | 4 to 6 % mean |
+  | 4096 B (1024 frames) | 23.2 ms | 5 | 228 k | 0.95 to 1.4 ms | 4 to 6 % |
+  | any size, analysis off | | 0 | 0 | 0 | 0 |
+
+  Host comparison (`bench_bands.cpp`): this module costs about the same as a Goertzel bank with one 43 Hz wide bin per
+  band, which misses most of the spectrum, and far less than one that covers every bin.
+- Y11 (replaces Y3; from the review of the pull request) loop() cannot see every restart: a same-rate suspend and restart
+  while the phone still reports "playing", or one that fits between two LED frames, would keep the old windows,
+  filter state and reference, and hide a quieter restart until the reference had fallen. So there are two atomics.
+  `bandsWanted` (I20) is written by loop() only. `bandsGeneration` is raised by loop() just before bandsWanted turns true,
+  and by the A2DP audio-state and connection-state callbacks on every change. The data callback reads bandsWanted, then
+  the generation, and calls `Analyzer::sync(generation, rate)`, which resets when either differs from the last sync.
+  Results carry their generation. `Hold::update(fresh, tag, generation, in, nowMs, out)` forgets its value when the
+  generation changes and ignores a result whose tag is not the current generation. The library delivers state changes
+  through a queue, so a reset can come slightly after the first audio of the new stream; that audio is then dropped from
+  the analysis, never from playback.
+- Y12 (app) The mode cards are the first min(STATUS[7], known names) modes, or the first four while no STATUS has been read.
+
+## Amendments after the first hardware pass (2026-12-22, firmware build 8; these override anything above that disagrees)
+
+Measured on the badge, 44.1 kHz, 4096-byte calls, app connected, about a minute: the longest call per half second averaged
+2448 us and peaked at 3606 us in SPECTRUM, against 345 us and 1220 us in GRADIENT. The budget of I24 was broken.
+
+- Y13 (replaces the times of Y10) Why the estimate was wrong. `esp32_cost.sh` now runs the compiled ESP32 code in an instruction
+  simulator (`xtensa_cost.py`) whose results equal the host's.
+  - The instruction count was nearly right: 241.5 k simulated against 228 k estimated. 64-bit products, the per-sample
+    decimation and -Os were all in it. The code uses no floating point and takes the lock only after the analysis.
+  - Pipeline waits (loads, products, taken branches) make it 1.10 to 1.29 cycles per instruction: 1.11 to 1.30 ms. Y10 had
+    allowed for that too, as 0.95 to 1.4 ms.
+  - Y10 left out the peak/bass loop: another 0.10 to 0.14 ms.
+  - The rest, 1.0 to 1.2 ms on average, is not in the instruction stream. The badge reports elapsed time, and the longest of
+    about 21 calls, not CPU time: the Bluetooth controller, interrupts and the stack share core 0 and pre-empt the callback,
+    and code runs from flash through a cache they also use (the analysis touches 55 lines of 32 bytes). The level loop
+    shows the same thing without any analysis: 0.10 to 0.14 ms simulated, 0.345 ms measured. How it divides
+    between pre-emption and cache misses CANNOT be told from these figures.
+  - So the mistake was to treat a CPU-time estimate as the elapsed worst case. A longer call is also exposed to more
+    pre-emption, so the cure is a short callback, not a slightly faster one.
+- Y14 (replaces "It runs in the A2DP data callback", F2's buffering, I20's and I21's hand-off) The callback only stores mono samples.
+  `bands::BlockQueue` is a single-producer, single-consumer ring of 16 blocks of 256 mono frames (8.3 KB; 15 can wait, 87 ms
+  at 44.1 kHz), each tagged with generation and sample rate:
+  - `push(stereo, frames, generation, rate)` (Bluetooth task) fills blocks and publishes full ones. If the generation or
+    rate differs from the block being filled, that part block is discarded and the block starts again. If no block is
+    free, the block just filled is discarded and counted in `dropped()`; it never waits and never overwrites a waiting block.
+  - `front()` / `pop()` / `waiting()` (loop() only) read the oldest full block. No lock: head and tail are atomics.
+  - `Analyzer::analyse(mono, out)` replaces `process()`: it takes exactly one block, returns true if a tick completed and
+    only then writes out. A tick is still every 128 * D frames, which is always a whole number of blocks.
+  - Each pass of loop() discards waiting blocks that are not of the current generation (or all, if bandsWanted is false),
+    then analyses at most ONE block. Ticks not yet shown are merged by maximum within a generation, as in I21, but in
+    variables only loop() uses. A result can so arrive a few ms later, one LED frame at the most in normal running.
+  - Lost blocks leave a splice in the audio, which can show as one short flash. Playback is never affected.
+- Y15 (replaces F6's and Y2's arithmetic) 32-bit products. The input is (x[n] * w[n]) >> 7, that is 8 extra fraction bits
+  (|X| < 2^29.5). The first two stages are one radix-4 pass without products; later stages skip the product for W = 1. A
+  twiddle product is (hi(a * c') + hi(b * s')) << 1, with c' = c << 16 and hi the upper 32 bits of the signed 64-bit product.
+  Bins are shifted right by 4 before squaring, so E keeps the scale of F7. The levels stay within 2 of the double-precision
+  model at every rate, as before.
+- Y16 (replaces F11 and Y5) analyse() costs at most two transforms (the HIGH block, and the LOW one when a tick ends).
+  push() costs a fixed amount per frame plus a fixed amount per block, and does no transform.
+- Y17 (replaces I22) The debug line gains, since the last line:
+  `cb:<max>/<avg>us/<bytes>B x<n> bands:<0|1> an:<max>/<avg>us x<blocks> q:<most waiting> drop:<blocks>`. cb is the whole
+  audioLevelReader() call up to the hand-off; an is analyse() alone, one block, on loop()'s core. All are elapsed times. The
+  average is what separates cost from pre-emption: compare cb's average with the simulated time.
+- Y18 (replaces I24 and Y7) Budget: the longest callback of 4096 bytes takes at most 1.5 ms on the badge with the analysis on.
+
+  Simulated cost of a 4096-byte call at 44.1 kHz (random audio, -Os, 240 MHz; exact instruction counts; the range comes from
+  assumed pipeline penalties, 1 to 2 cycles for a load or product used at once and 2 to 4 for a taken branch, as no
+  official figures were found; no cache misses, interrupts or other tasks):
+
+  | | instructions | time |
+  |---|---|---|
+  | build 8: level loop + process() | 19.5 k + 241.5 k | 1.21 to 1.43 ms, in the callback |
+  | now, in the callback: level loop + push() | 19.5 k + 10.5 k | 0.15 to 0.20 ms |
+  | now, in loop(): analyse(), three blocks in four | 25.8 k | 0.12 to 0.14 ms |
+  | now, in loop(): analyse(), the block that ends a tick | 49.7 k | 0.23 to 0.26 ms |
+
+  Expected on the badge, NOT measured: cb's longest call per half second 0.4 to 0.55 ms on average (GRADIENT's 0.345 ms
+  plus push() stretched by the same factor), with rare peaks near GRADIENT's own 1.2 ms plus 0.2 ms. Those peaks are
+  pre-emption, so this change cannot lower them.

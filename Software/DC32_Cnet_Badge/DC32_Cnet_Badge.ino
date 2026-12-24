@@ -11,6 +11,7 @@ ESP32-A2DP 1.7.x (see Software/Notes.txt and Docs/programming.md).
 */
 
 #include <esp_bt.h>
+#include <esp_system.h>
 #include <esp_gap_ble_api.h>
 #include <math.h>
 #include <string.h>
@@ -23,8 +24,12 @@ ESP32-A2DP 1.7.x (see Software/Notes.txt and Docs/programming.md).
 #include <BLESecurity.h>
 #include "BluetoothA2DPSink.h"
 #include "led_fx.h"
+#include "audio_bands.h"
 #include "badge_settings.h"
+#include "badge_pads.h"
 #include "ota_service.h"
+#include "player_service.h"
+#include "pair_service.h"
 #include "fw_version.h"
 #include "esp_gap_ble_api.h"
 
@@ -67,12 +72,10 @@ const uint16_t TOUCH_THRESHOLD     = 20;
 const uint16_t TOUCH_HYSTERESIS    = 3;
 const uint32_t TOUCH_SCAN_MS       = 10;   // how often the pads are read
 const uint32_t TOUCH_DEBOUNCE_MS   = 30;   // state must hold this long to count
-const uint32_t VOL_REPEAT_DELAY_MS = 600;  // hold volume: first repeat after...
-const uint32_t VOL_REPEAT_MS       = 250;  // ...then repeat this often
-const uint32_t LED_HOLD_MS         = 800;  // hold Fwd/Rwd this long to change mode
-const uint32_t PAIR_HOLD_MS        = 3000; // hold Play this long to open the pairing window
+// Repeat and hold times, and what each pad does: badge_pads.h
 const uint32_t STATUS_REFRESH_MS   = 200;  // STATUS and PADS refresh period
 const uint32_t SETTINGS_SAVE_MS    = 2000; // save settings this long after the last change
+const uint8_t FORGET_BOOTS          = 3;     // starts that may finish an interrupted "forget all phones"
 const uint32_t LINK_ENCRYPT_MS     = 30000; // a link must be encrypted this long after connecting
 
 // A2DP volume is 0..127 (AVRCP absolute volume)
@@ -100,33 +103,64 @@ const uint32_t CASSETTE_REWIND_MS = 75;
 // ---------------------------------------------------------------------------
 
 Adafruit_NeoPixel pixels(NUMPIXELS, LEDPIN, NEO_GRB + NEO_KHZ800);
-BluetoothA2DPSink a2dp_sink;
 
-enum ButtonId { BTN_PLAY, BTN_RWD, BTN_FWD, BTN_VDN, BTN_VUP, BTN_MUTE, BTN_COUNT };
+// The library's own reconnect stays off (SPEC-PAIR F7, K26); reconnectLoop() does it.
+class BadgeSink : public BluetoothA2DPSink {
+protected:
+	// The stack turns down a call that comes too late, because another phone has just connected, by reporting
+	// "disconnected" for the phone it did not call. The library would end the live audio for it (SPEC-PAIR K31).
+	void handle_connection_state(uint16_t event, void *param) override {
+		const esp_a2d_cb_param_t *a2d = (const esp_a2d_cb_param_t *)param;
+		if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED && is_connected() &&
+				memcmp(a2d->conn_stat.remote_bda, connectedPhone, ESP_BD_ADDR_LEN) != 0) {
+			pairsvc::callCameTooLate();
+			return;
+		}
+		if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+			memcpy(connectedPhone, a2d->conn_stat.remote_bda, ESP_BD_ADDR_LEN);
+		}
+		BluetoothA2DPSink::handle_connection_state(event, param);
+	}
+
+	// The library opens Classic again whenever audio ends, also in the middle of a pairing or a forget (SPEC-PAIR K5, K6)
+	void set_scan_mode_connectable(bool connectable) override {
+		BluetoothA2DPSink::set_scan_mode_connectable(connectable && !pairsvc::classicClosed());
+		// Closed by another task just now: its request may have gone out before this one
+		if (connectable && pairsvc::classicClosed()) BluetoothA2DPSink::set_scan_mode_connectable(false);
+	}
+
+private:
+	// Not the library's peer_bd_addr: a pairing request from anybody overwrites that
+	esp_bd_addr_t connectedPhone = {};
+};
+BadgeSink a2dp_sink;
 
 struct TouchButton {
 	const char *name;
 	uint8_t pin;
-	bool repeats;           // auto-repeat while held
 	bool pressed;           // debounced state
 	bool touching;          // raw state from the last scan
 	uint16_t raw;           // last touchRead() value
 	uint16_t threshold;     // live from settings.touchThreshold[] (I15)
 	uint32_t changedAt;     // when `touching` last flipped
-	uint32_t nextRepeatAt;
-	uint32_t pressedAt;     // when `pressed` went true, for the hold test
-	bool holdDone;          // this hold already changed the mode
+	bool wasDark;           // at the press: the lights were switched off, asleep, fading or dimmed to off (SPEC-PADS PM9)
+	bool wasTimed;          // at the press: a sleep timer was active (PM10)
 };
 
-#define TOUCH_BUTTON(name, pin, repeats) { name, pin, repeats, false, false, 0, 0, 0, 0, 0, false }
-TouchButton buttons[BTN_COUNT] = {
-	TOUCH_BUTTON("Play", PLAYPIN, false),
-	TOUCH_BUTTON("Rwd",  RWDPIN,  false),
-	TOUCH_BUTTON("Fwd",  FWDPIN,  false),
-	TOUCH_BUTTON("VDn",  VDNPIN,  true),
-	TOUCH_BUTTON("VUp",  VUPPIN,  true),
-	TOUCH_BUTTON("Mute", MUTEPIN, false),
+#define TOUCH_BUTTON(name, pin) { name, pin, false, false, 0, 0, 0, false, false }
+// In pad order (pads::Pad)
+TouchButton buttons[pads::COUNT] = {
+	TOUCH_BUTTON("Play", PLAYPIN),
+	TOUCH_BUTTON("Rwd",  RWDPIN),
+	TOUCH_BUTTON("Fwd",  FWDPIN),
+	TOUCH_BUTTON("VDn",  VDNPIN),
+	TOUCH_BUTTON("VUp",  VUPPIN),
+	TOUCH_BUTTON("Mute", MUTEPIN),
 };
+pads::Dispatcher padDispatcher;   // turns presses into actions, with settings.padMap
+bool lightsSwitchedOff = false;   // by the "lights off or on" action; not saved (PM9)
+uint8_t padChanges = 0;           // settings changed with a pad since the start (PS5)
+uint8_t padChangesShown = 0;      // those the readable SETTINGS value already holds; this is what the app is told (PMA1)
 
 bool muted = false;
 int volumeBeforeMute = VOL_MAX / 2;
@@ -135,6 +169,23 @@ int volumeBeforeMute = VOL_MAX / 2;
 portMUX_TYPE audioPeakMux = portMUX_INITIALIZER_UNLOCKED;
 uint16_t audioPeak = 0;      // guarded by audioPeakMux
 uint16_t audioBassPeak = 0;  // guarded by audioPeakMux, low-passed peak
+uint32_t audioCbMaxUs = 0;     // guarded by audioPeakMux, callback cost since the last debug line (Y17)
+uint32_t audioCbSumUs = 0;     // guarded by audioPeakMux
+uint32_t audioCbMaxBytes = 0;  // guarded by audioPeakMux
+uint32_t audioCbCount = 0;     // guarded by audioPeakMux
+std::atomic<bool> bandsWanted(false);  // written by loop(): a band mode is showing music (I20)
+// Goes up whenever the audio before and after must not mix: analysis switched on (loop()), or the stream or
+// connection changed state (Bluetooth callbacks). The analyser then starts afresh (Y11).
+std::atomic<uint32_t> bandsGeneration(0);
+bands::BlockQueue bandQueue;   // audio from the Bluetooth task to loop(), without a lock (Y14)
+
+// The band analysis. Only loop() touches these.
+bands::Analyzer bandAnalyzer;
+uint8_t bandLevels[bands::NUM_BANDS] = {};  // levels not shown yet (SPEC F8)
+bool bandsFresh = false;
+uint32_t bandsTag = 0;                      // the bandsGeneration they belong to
+uint32_t bandsMaxUs = 0, bandsSumUs = 0, bandsBlocks = 0;  // cost since the last debug line (Y17)
+int bandsMostWaiting = 0;
 std::atomic<int> avrcPlayStatus(-1);  // esp_avrc_playback_stat_t, -1 = phone hasn't said
 // Until the phone or a pad sets a volume, the library reports 0 but plays at
 // full volume (its volume control is off), so track whether a volume is set.
@@ -173,9 +224,8 @@ bool bleAuthSuccess = false;          // guarded by bleMux
 esp_bd_addr_t bleAuthAddr = {};       // guarded by bleMux
 bool bleSettingsPending = false;      // guarded by bleMux
 uint8_t bleSettingsBuf[badge::SETTINGS_LEN] = {};  // guarded by bleMux
-size_t bleSettingsLen = 0;            // 16 (v1) or 20 (v2) bytes (SPEC-IDLE E12); guarded by bleMux
-bool bleCommandPending = false;       // guarded by bleMux
-uint8_t bleCommand = 0;               // guarded by bleMux
+size_t bleSettingsLen = 0;            // 16 (v1), 20 (v2), 36 (v3) or 48 (v4) bytes; guarded by bleMux
+bool bleSettingsTouched = false;      // a write replaced the readable value (SPEC-V3 VA1); guarded by bleMux
 
 // BLE GATT objects, created once in startBle()
 BLEServer *bleServer = nullptr;
@@ -205,6 +255,7 @@ uint8_t cassetteIndex = 2;  // first step lights CASSPIN_C
 void audioLevelReader(const uint8_t *data, uint32_t len) {
 	// Low-pass filter state, kept across calls to give a cheap bass band
 	static float lp = 0.0f;
+	const uint32_t startedAt = micros();
 
 	const int16_t *samples = (const int16_t *)data;
 	uint32_t count = len / sizeof(int16_t);
@@ -227,7 +278,18 @@ void audioLevelReader(const uint8_t *data, uint32_t len) {
 	if (peak > 32767) peak = 32767;
 	if (bassPeak > 32767) bassPeak = 32767;
 
+	// For the spectrum, only while a mode shows it (I20). loop() does the analysis: this task must stay short (Y14).
+	if (bandsWanted) {
+		const uint32_t generation = bandsGeneration;  // read after bandsWanted: loop() raises it first
+		bandQueue.push(samples, count / 2, generation, a2dp_sink.sample_rate());
+	}
+	const uint32_t tookUs = micros() - startedAt;
+
 	portENTER_CRITICAL(&audioPeakMux);
+	if (tookUs > audioCbMaxUs) audioCbMaxUs = tookUs;
+	audioCbSumUs += tookUs;
+	if (len > audioCbMaxBytes) audioCbMaxBytes = len;
+	audioCbCount++;
 	if (peak > audioPeak) audioPeak = peak;
 	if (bassPeak > audioBassPeak) audioBassPeak = bassPeak;
 	portEXIT_CRITICAL(&audioPeakMux);
@@ -245,7 +307,18 @@ void connectionStateChanged(esp_a2d_connection_state_t state, void *) {
 	// Forget the last phone's play status; the next one may never report it
 	if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
 		avrcPlayStatus = -1;
+		playersvc::sourceDisconnected();  // SPEC-PLAYER N12
+	} else if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+		playersvc::sourceConnected();
 	}
+	bandsGeneration++;
+	pairsvc::audioState(state, *a2dp_sink.get_current_peer_address());
+}
+
+// The stream started, stopped or was suspended. The phone may keep reporting "playing" throughout, and it can all
+// happen between two LED frames, so loop() cannot be the one to notice (Y11).
+void audioStateChanged(esp_a2d_audio_state_t, void *) {
+	bandsGeneration++;
 }
 
 
@@ -255,10 +328,10 @@ void connectionStateChanged(esp_a2d_connection_state_t state, void *) {
 
 class BadgeServerCallbacks : public BLEServerCallbacks {
 	void onConnect(BLEServer *, esp_ble_gatts_cb_param_t *param) {
+		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda);
 		portENTER_CRITICAL(&bleMux);
 		bleConnectPending = true;
 		bleConnectConnId = param->connect.conn_id;
-		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda);
 		memcpy(bleConnectAddr, param->connect.remote_bda, ESP_BD_ADDR_LEN);
 		portEXIT_CRITICAL(&bleMux);
 	}
@@ -267,34 +340,33 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 		portENTER_CRITICAL(&bleMux);
 		bleDisconnectPending = true;
 		bleDisconnectConnId = param->disconnect.conn_id;
+		portEXIT_CRITICAL(&bleMux);
+		// Never inside the lock: both can wait for another task, and that crashed the badge (SPEC-PAIR K23)
 		otasvc::linkDown(param->disconnect.conn_id);
 		Serial.printf("[ble] link %u down, reason 0x%02x\n", param->disconnect.conn_id, (unsigned)param->disconnect.reason);
-		portEXIT_CRITICAL(&bleMux);
 	}
 };
 
 class BadgeSettingsCallbacks : public BLECharacteristicCallbacks {
 	void onWrite(BLECharacteristic *chr) {
 		std::string value = chr->getValue();
-		// Only v1 (16) and v2 (20) byte writes are queued; the real length goes to the decoder (SPEC-IDLE E12)
+		// Only v1..v4 lengths are queued; the real length goes to the decoder (SPEC-V3 B31)
 		size_t n = value.size();
-		if (n != (size_t)badge::SETTINGS_LEN && n != (size_t)badge::SETTINGS_LEN_V1) return;
 		portENTER_CRITICAL(&bleMux);
-		memcpy(bleSettingsBuf, value.data(), n);
-		bleSettingsLen = n;
-		bleSettingsPending = true;
+		bleSettingsTouched = true;
+		if (badge::settingsLength(n)) {
+			memcpy(bleSettingsBuf, value.data(), n);
+			bleSettingsLen = n;
+			bleSettingsPending = true;
+		}
 		portEXIT_CRITICAL(&bleMux);
 	}
 };
 
 class BadgeCommandCallbacks : public BLECharacteristicCallbacks {
-	void onWrite(BLECharacteristic *chr) {
+	void onWrite(BLECharacteristic *chr, esp_ble_gatts_cb_param_t *param) {
 		std::string value = chr->getValue();
-		if (value.empty()) return;
-		portENTER_CRITICAL(&bleMux);
-		bleCommand = (uint8_t)value[0];
-		bleCommandPending = true;
-		portEXIT_CRITICAL(&bleMux);
+		playersvc::queueCommand(param->write.conn_id, (const uint8_t *)value.data(), value.size());  // SPEC-PLAYER N4, N8
 	}
 };
 
@@ -306,9 +378,10 @@ class BadgeSecurityCallbacks : public BLESecurityCallbacks {
 	void onPassKeyNotify(uint32_t) {}
 
 	// Pairing requests are answered only while the gate is open (I11).
-	// pairingOpen is written by loop() only (I14).
+	// pairingOpen is written by loop() only (I14). The answer is the gate's;
+	// what is offered along with it is SPEC-PAIR K2.
 	bool onSecurityRequest() {
-		return pairingOpen.load();
+		return pairsvc::grantPairing(pairingOpen.load());
 	}
 
 	bool onConfirmPIN(uint32_t) {
@@ -321,6 +394,7 @@ class BadgeSecurityCallbacks : public BLESecurityCallbacks {
 		bleAuthSuccess = info.success;
 		memcpy(bleAuthAddr, info.bd_addr, ESP_BD_ADDR_LEN);
 		portEXIT_CRITICAL(&bleMux);
+		pairsvc::pairingEnded(info);
 	}
 };
 
@@ -352,30 +426,35 @@ int volStep = VOL_STEP;
 void applySettings() {
 	if (renderer.mode() != (ledfx::Mode)settings.mode) renderer.setMode(settings.mode);
 	renderer.setConfig(badge::toRendererConfig(settings));
-	for (int i = 0; i < BTN_COUNT; i++) {
+	for (int i = 0; i < pads::COUNT; i++) {
 		buttons[i].threshold = settings.touchThreshold[i];
 	}
 	touchHysteresis = settings.touchHysteresis;
 	volStep = settings.volStep;
 }
 
+// A stored settings value, 0 bytes when there is none of a known length
+size_t loadBlob(const char *key, uint8_t out[badge::SETTINGS_LEN]) {
+	if (!prefs.isKey(key)) return 0;
+	size_t n = prefs.getBytesLength(key);
+	return badge::settingsLength(n) && prefs.getBytes(key, out, n) == n ? n : 0;
+}
+
 // Boot: load the blob, or start from defaults (with the old "mode" key as the
 // migration fallback for badges that never saw a settings write)
 void loadSettings() {
-	// A stored v1 (16-byte) value still loads, with the idle defaults; it is saved as v2 next time (SPEC-IDLE E12)
-	uint8_t buf[badge::SETTINGS_LEN];
-	badge::Settings loaded;
-	size_t n = prefs.getBytesLength("settings");
-	if ((n == (size_t)badge::SETTINGS_LEN || n == (size_t)badge::SETTINGS_LEN_V1) &&
-			prefs.getBytes("settings", buf, n) == n &&
-			badge::decodeSettings(buf, n, &loaded) == badge::DECODE_OK) {
-		settings = loaded;
-		return;
-	}
+	// "settings" and "settings3" hold what older firmware knows too, "settings4" everything (SPEC-V3 B32, SPEC-PADS PS3)
+	uint8_t common[badge::SETTINGS_LEN];
+	uint8_t v3[badge::SETTINGS_LEN];
+	uint8_t v4[badge::SETTINGS_LEN];
+	size_t commonLen = loadBlob("settings", common);
+	size_t v3Len = loadBlob("settings3", v3);
+	size_t v4Len = loadBlob("settings4", v4);
+	if (badge::loadStored(common, commonLen, v3, v3Len, v4, v4Len, &settings)) return;
 	settings = badge::defaults();
 	if (prefs.isKey("mode")) {
 		uint8_t oldMode = prefs.getUChar("mode", (uint8_t)ledfx::MODE_GRADIENT);
-		settings.mode = oldMode > 3 ? 0 : oldMode;
+		settings.mode = oldMode > 3 ? 0 : oldMode;  // those badges had four modes (I23)
 	}
 }
 
@@ -385,10 +464,23 @@ void saveSettings() {
 		settingsDirty = true;
 		return;
 	}
+	// The oldest form first: it wins on load, and firmware the badge may roll back to can read it (SPEC-V3 B32, VA8, PS3)
+	uint8_t common[badge::SETTINGS_LEN_V2];
+	badge::encodeSettingsV2(settings, common);
+	prefs.putBytes("settings", common, sizeof(common));
+	uint8_t v3[badge::SETTINGS_LEN_V3];
+	badge::encodeSettingsV3(settings, v3);
+	prefs.putBytes("settings3", v3, sizeof(v3));
 	uint8_t buf[badge::SETTINGS_LEN];
 	badge::encodeSettings(settings, buf);
-	prefs.putBytes("settings", buf, badge::SETTINGS_LEN);
+	prefs.putBytes("settings4", buf, sizeof(buf));
 	settingsDirty = false;
+}
+
+// Somebody is here: ends a fading or asleep sleep timer (SPEC-PLAYER N15) and the idle dimming (SPEC-V3 Z5)
+void wakeLights() {
+	playersvc::sleepTimer().wake();
+	renderer.wake();
 }
 
 // Saves SETTINGS_SAVE_MS after the last change
@@ -440,69 +532,117 @@ void toggleMute() {
 	}
 }
 
-void onButtonPress(ButtonId id, uint32_t now) {
-	switch (id) {
-		case BTN_VDN:
-			changeVolume(-volStep);
-			renderer.notify(ledfx::EVENT_VOLUME, now);
-			return;
-		case BTN_VUP:
-			changeVolume(volStep);
-			renderer.notify(ledfx::EVENT_VOLUME, now);
-			return;
-		case BTN_MUTE:
-			toggleMute();
-			renderer.notify(ledfx::EVENT_MUTE, now);
-			return;
-		default: break;
-	}
-
-	// Play and Fwd/Rwd act on release, so a hold can do something else instead
+// An absolute volume from the app (SPEC-PLAYER N10)
+void setVolumeFromApp(int volume) {
+	muted = false;
+	setVolume(volume);
 }
 
-// A Play tap toggles play/pause; Fwd/Rwd skip (I13)
-void onButtonRelease(ButtonId id) {
+// Play or pause, from a pad or the app
+void playPause() {
 	if (!a2dp_sink.is_connected()) return;
-	switch (id) {
-		case BTN_PLAY:
-			if (otasvc::active() && !isPlaying()) break;  // no music during an update (SPEC-OTA G6)
-			if (isPlaying()) a2dp_sink.pause();
-			else a2dp_sink.play();
-			break;
-		case BTN_RWD: a2dp_sink.previous(); break;
-		case BTN_FWD: a2dp_sink.next();     break;
-		default: break;
-	}
+	if (otasvc::active() && !isPlaying()) return;  // no music during an update (SPEC-OTA G6)
+	if (isPlaying()) a2dp_sink.pause();
+	else a2dp_sink.play();
 }
 
-// Holding Play opens the pairing window; holding Fwd/Rwd changes the LED mode,
-// or the idle animation while no music plays (SPEC-IDLE J1/E12). Both run once per hold.
-void onButtonHold(ButtonId id, uint32_t now) {
-	if (id == BTN_PLAY) {
-		pairingGate.open(now);
-		pairingOpen = true;
-		renderer.setPairing(true);
-		return;
-	}
-	if ((id == BTN_FWD || id == BTN_RWD) && (!a2dp_sink.is_connected() || !isPlaying())) {
-		// 0..7 one animation, 8 = cycle all; no EVENT_MODE overlay, the new animation is the feedback
-		const int count = ledfx::IDLE_CYCLE + 1;
-		int step = id == BTN_FWD ? 1 : count - 1;
-		settings.idleAnim = (uint8_t)((settings.idleAnim + step) % count);
-		applySettings();
-		markSettingsChanged(now);
-		return;
-	}
-	if (id == BTN_FWD) renderer.nextMode(now);
-	else if (id == BTN_RWD) renderer.prevMode(now);
-	else return;
-	// A mode change is a settings change and is saved like one (I16)
-	settings.mode = (uint8_t)renderer.mode();
+void skipTrack(bool forward) {
+	if (!a2dp_sink.is_connected()) return;
+	if (forward) a2dp_sink.next();
+	else a2dp_sink.previous();
+}
+
+void muteOnOff(uint32_t now) {
+	toggleMute();
+	renderer.notify(ledfx::EVENT_MUTE, now);
+}
+
+void stepVolume(bool up, uint32_t now) {
+	changeVolume(up ? volStep : -volStep);
+	renderer.notify(ledfx::EVENT_VOLUME, now);
+}
+
+// A setting changed with a pad is saved like any other (I16), and the app is told (SPEC-PADS PS5)
+void padChangedSettings(uint32_t now) {
+	padChanges++;
 	markSettingsChanged(now);
 }
 
+void stepMode(bool forward, uint32_t now) {
+	if (forward) renderer.nextMode(now);
+	else renderer.prevMode(now);
+	settings.mode = (uint8_t)renderer.mode();
+	padChangedSettings(now);
+}
+
+// 0..7 one animation, 8 = cycle all; no EVENT_MODE overlay, the new animation is the feedback
+void stepIdle(bool forward, uint32_t now) {
+	const int count = ledfx::IDLE_CYCLE + 1;
+	settings.idleAnim = (uint8_t)((settings.idleAnim + (forward ? 1 : count - 1)) % count);
+	applySettings();
+	padChangedSettings(now);
+}
+
+// The LED mode while music plays, else the idle animation (SPEC-IDLE J1/E12)
+void stepLook(bool forward, uint32_t now) {
+	if (a2dp_sink.is_connected() && isPlaying()) stepMode(forward, now);
+	else stepIdle(forward, now);
+}
+
+void stepBrightness(bool up, uint32_t now) {
+	const uint8_t next = pads::stepBrightness(settings.brightness, up);
+	if (next == settings.brightness) return;  // at the limit: holding on must not put off the save (SPEC-PADS PMA7)
+	settings.brightness = next;
+	applySettings();
+	padChangedSettings(now);
+}
+
+void openPairing(uint32_t now) {
+	pairsvc::windowOpened();
+	pairingGate.open(now);
+	pairingOpen = true;
+	renderer.setPairing(true);
+	lightsSwitchedOff = false;  // its blue pulse must be seen (SPEC-PADS PM9)
+}
+
+// Runs one action of the pad map (SPEC-PADS PM1)
+void runPadAction(uint8_t action, const TouchButton &b, uint32_t now) {
+	switch (action) {
+		case pads::ACT_PLAY_PAUSE:  playPause(); break;
+		case pads::ACT_NEXT_TRACK:  skipTrack(true); break;
+		case pads::ACT_PREV_TRACK:  skipTrack(false); break;
+		case pads::ACT_VOLUME_UP:   stepVolume(true, now); break;
+		case pads::ACT_VOLUME_DOWN: stepVolume(false, now); break;
+		case pads::ACT_MUTE:        muteOnOff(now); break;
+		case pads::ACT_NEXT_MODE:   stepMode(true, now); break;
+		case pads::ACT_PREV_MODE:   stepMode(false, now); break;
+		case pads::ACT_NEXT_IDLE:   stepIdle(true, now); break;
+		case pads::ACT_PREV_IDLE:   stepIdle(false, now); break;
+		case pads::ACT_NEXT_LOOK:   stepLook(true, now); break;
+		case pads::ACT_PREV_LOOK:   stepLook(false, now); break;
+		case pads::ACT_BRIGHTER:    stepBrightness(true, now); break;
+		case pads::ACT_DARKER:      stepBrightness(false, now); break;
+		case pads::ACT_LIGHTS:      lightsSwitchedOff = !b.wasDark; break;
+		case pads::ACT_SLEEP:
+			if (b.wasTimed) playersvc::sleepTimer().cancel();
+			else playersvc::sleepTimer().start(pads::SLEEP_MINUTES, now);
+			renderer.notify(b.wasTimed ? ledfx::EVENT_SLEEP_OFF : ledfx::EVENT_SLEEP_ON, now);
+			break;
+		case pads::ACT_PAIR:        openPairing(now); break;
+		default: break;
+	}
+}
+
+// Remembers what a press found and wakes the lights
+void padPressed(TouchButton &b) {
+	const player::SleepState sleep = playersvc::sleepTimer().state();
+	b.wasTimed = sleep != player::SLEEP_OFF;
+	b.wasDark = lightsSwitchedOff || sleep == player::SLEEP_FADING || sleep == player::SLEEP_ASLEEP || renderer.dimmedOff();
+	wakeLights();
+}
+
 void scanTouchButtons(uint32_t now) {
-	for (int id = 0; id < BTN_COUNT; id++) {
+	for (int id = 0; id < pads::COUNT; id++) {
 		TouchButton &b = buttons[id];
 		b.raw = touchRead(b.pin);
 
@@ -513,25 +653,19 @@ void scanTouchButtons(uint32_t now) {
 			b.changedAt = now;
 		}
 
+		uint8_t action = pads::ACT_NONE;
 		if (b.touching != b.pressed && now - b.changedAt >= TOUCH_DEBOUNCE_MS) {
 			b.pressed = b.touching;
 			if (b.pressed) {
-				b.nextRepeatAt = now + VOL_REPEAT_DELAY_MS;
-				b.pressedAt = now;
-				b.holdDone = false;
-				onButtonPress((ButtonId)id, now);
+				padPressed(b);
+				action = padDispatcher.press(id, settings.padMap, now);
 			} else {
-				// A hold already acted on the press, so its release does nothing
-				if (!b.holdDone) onButtonRelease((ButtonId)id);
+				action = padDispatcher.release(id);
 			}
-		} else if (b.pressed && b.touching && b.repeats && (int32_t)(now - b.nextRepeatAt) >= 0) {
-			b.nextRepeatAt = now + VOL_REPEAT_MS;
-			onButtonPress((ButtonId)id, now);
-		} else if (b.pressed && b.touching && !b.repeats && !b.holdDone &&
-				now - b.pressedAt >= (id == BTN_PLAY ? PAIR_HOLD_MS : LED_HOLD_MS)) {
-			b.holdDone = true;
-			onButtonHold((ButtonId)id, now);
+		} else if (b.pressed && b.touching) {
+			action = padDispatcher.held(id, now);
 		}
+		runPadAction(action, b, now);
 	}
 }
 
@@ -547,8 +681,15 @@ const char *BLE_PADS_UUID     = "3be38363-8c57-4f88-8836-1d8f82cade6e";
 const char *BLE_COMMAND_UUID  = "3be38364-8c57-4f88-8836-1d8f82cade6e";
 const uint32_t BLE_ADV_INTERVAL = 800;  // 0.625 ms units, 500 ms
 
-// GAP events (Bluetooth task): only the advertising-start result is used
+// GATT server events (Bluetooth task), after the BLE library has handled them
+void bleGattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gattsIf, esp_ble_gatts_cb_param_t *param) {
+	playersvc::gattsEvent(event, gattsIf, param);
+	pairsvc::gattsEvent(event, gattsIf, param);
+}
+
+// GAP events (Bluetooth task)
 void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
+	pairsvc::gapEvent(event, param);
 	if (event == ESP_GAP_BLE_ADV_START_COMPLETE_EVT) {
 		otasvc::advertisingStarted(param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS, millis());
 		Serial.printf("[ble] advertising start: status %d\n", (int)param->adv_start_cmpl.status);
@@ -556,6 +697,8 @@ void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
 		Serial.printf("[ble] conn params: status %d interval %u latency %u timeout %u\n",
 			(int)param->update_conn_params.status, param->update_conn_params.conn_int,
 			param->update_conn_params.latency, param->update_conn_params.timeout);
+	} else if (event == ESP_GAP_BLE_READ_RSSI_COMPLETE_EVT) {
+		otasvc::rssiRead(param->read_rssi_cmpl.status == ESP_BT_STATUS_SUCCESS ? param->read_rssi_cmpl.rssi : 127);
 	} else if (event == ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT) {
 		Serial.printf("[ble] advertising stop: status %d\n", (int)param->adv_stop_cmpl.status);
 	} else if (event == ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT) {
@@ -565,10 +708,36 @@ void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
 	}
 }
 
-// Advertising is configured once in startBle(); this only starts it again
-// (I10)
+// Starts advertising, or starts it again (I10). Not with BLEAdvertising::start(): that one always says "BR/EDR not
+// supported", and a phone that believes it has no reason to look for the audio side (SPEC-PAIR K13). Everything else is
+// what the library sends.
 void advertiseBle() {
-	BLEDevice::getAdvertising()->start();
+	if (pairsvc::forgetting()) return;  // forgetLoop() starts it again (SPEC-PAIR K6)
+	BLEUUID uuid(BLE_SERVICE_UUID);
+	esp_ble_adv_data_t data = {};
+	data.include_txpower = false;
+	data.min_interval = 0x20;  // the connection interval the badge would like
+	data.max_interval = 0x40;
+	data.service_uuid_len = ESP_UUID_LEN_128;
+	data.p_service_uuid = uuid.getNative()->uuid.uuid128;
+	data.flag = ESP_BLE_ADV_FLAG_GEN_DISC;
+	esp_err_t err = esp_ble_gap_config_adv_data(&data);
+
+	data.set_scan_rsp = true;
+	data.include_name = true;
+	data.include_txpower = true;
+	data.flag = 0;
+	if (err == ESP_OK) err = esp_ble_gap_config_adv_data(&data);
+
+	esp_ble_adv_params_t params = {};
+	params.adv_int_min = BLE_ADV_INTERVAL;
+	params.adv_int_max = BLE_ADV_INTERVAL;
+	params.adv_type = ADV_TYPE_IND;
+	params.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+	params.channel_map = ADV_CHNL_ALL;
+	params.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
+	if (err == ESP_OK) err = esp_ble_gap_start_advertising(&params);
+	if (err != ESP_OK) Serial.printf("[ble] advertising not started: %d\n", (int)err);
 }
 
 // The 13 PADS bytes for the current touch state (P5)
@@ -592,7 +761,7 @@ void startBle() {
 	bleServer = BLEDevice::createServer();
 	bleServer->setCallbacks(new BadgeServerCallbacks());
 
-	BLEService *service = bleServer->createService(BLEUUID(BLE_SERVICE_UUID), 32);
+	BLEService *service = bleServer->createService(BLEUUID(BLE_SERVICE_UUID), 40);  // 30 used (SPEC-PLAYER N18, SPEC-PAIR K8)
 
 	// STATUS: plain read and notify (P3)
 	bleStatusChar = service->createCharacteristic(BLE_STATUS_UUID,
@@ -625,6 +794,13 @@ void startBle() {
 	// INFO, OTA_CONTROL and OTA_DATA, and the OTA task (SPEC-OTA T1)
 	otasvc::begin(service);
 
+	// PLAYER, NOW_PLAYING and LED_FRAME (SPEC-PLAYER N1)
+	playersvc::begin(service, pairsvc::usable() ? player::CAPABILITIES : player::CAPABILITIES & ~player::CAP_PAIRING);
+
+	// AUDIO_LINK (SPEC-PAIR K8)
+	const uint8_t keys = pairsvc::begin(service);
+	BLEDevice::setCustomGattsHandler(bleGattsEvent);
+
 	service->start();
 
 	// Prime the readable values so the first read is already valid
@@ -636,18 +812,14 @@ void startBle() {
 	buildPads(padsBuf);
 	blePadsChar->setValue(padsBuf, badge::PADS_LEN);
 
-	// Just Works bonding, keys for both sides (I11)
+	// Just Works bonding, keys for both sides (I11). Whether a pairing gets the audio key too is decided for each
+	// one (SPEC-PAIR K2, K4).
 	BLESecurity *security = new BLESecurity();
 	security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
 	security->setCapability(ESP_IO_CAP_NONE);
-	security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
-	security->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+	security->setInitEncryptionKey(keys);
+	security->setRespEncryptionKey(keys);
 
-	// Advertising is configured once here, then only restarted (I10)
-	BLEAdvertising *adv = BLEDevice::getAdvertising();
-	adv->setMinInterval(BLE_ADV_INTERVAL);
-	adv->setMaxInterval(BLE_ADV_INTERVAL);
-	adv->addServiceUUID(BLEUUID(BLE_SERVICE_UUID));
 	advertiseBle();
 }
 
@@ -669,20 +841,115 @@ int freeBleLink() {
 	return -1;
 }
 
-void forgetBleBonds() {
-	int count = esp_ble_get_bond_device_num();
-	if (count <= 0) return;
-	if (count > 16) count = 16;
-	esp_ble_bond_dev_t list[16];
-	int num = count;
-	if (esp_ble_get_bond_device_list(&num, list) != ESP_OK) return;
-	for (int i = 0; i < num; i++) esp_ble_remove_bond_device(list[i].bd_addr);
-}
-
 void dropBleLink(int index) {
 	uint16_t connId = bleLinks[index].connId;
 	bleLinks[index].used = false;
 	if (bleServer != nullptr) bleServer->disconnect(connId);
+}
+
+// Runs one COMMAND from the app (P6, I18, SPEC-PLAYER N4)
+void runCommand(const player::Command &command, uint32_t now) {
+	wakeLights();  // before the command, so it can start a new timer (NA9)
+	switch (command.op) {
+		case player::OP_RESET_SETTINGS: {
+			settings = badge::defaults();
+			lightsSwitchedOff = false;  // SPEC-PADS PM9
+			applySettings();
+			uint8_t out[badge::SETTINGS_LEN];
+			badge::encodeSettings(settings, out);
+			bleSettingsChar->setValue(out, badge::SETTINGS_LEN);
+			markSettingsChanged(now);
+			saveSettings();
+			break;
+		}
+		case player::OP_FORGET_BONDS:
+			if (otasvc::active()) break;  // refused during an update (G6)
+			if (pairsvc::forgetting()) break;
+			prefs.putUChar("forget", FORGET_BOOTS);  // first, so that a power cut does not leave a phone behind (K24)
+			prefs.remove("lastphone");
+			pairsvc::startForget(now);
+			break;
+		case player::OP_PLAY_PAUSE: playPause(); break;
+		case player::OP_NEXT:
+		case player::OP_PREVIOUS:
+			if (otasvc::active()) break;  // a skip can start the music (NA11)
+			skipTrack(command.op == player::OP_NEXT);
+			break;
+		case player::OP_MUTE_TOGGLE: muteOnOff(now); break;
+		case player::OP_SET_VOLUME:
+			setVolumeFromApp(command.arg);
+			renderer.notify(ledfx::EVENT_VOLUME, now);
+			break;
+		case player::OP_SLEEP_START: playersvc::sleepTimer().start(command.arg, now); break;
+		case player::OP_SLEEP_CANCEL: playersvc::sleepTimer().cancel(); break;
+		case player::OP_AUDIO_PAGE: {  // SPEC-PAIR K10
+			esp_bd_addr_t phone;
+			otasvc::Gate gate;  // no update begins between the look and the call (K32)
+			if (pairsvc::pageRequested(now, command.connId, gate.updating() || otasvc::restarting(), phone)) a2dp_sink.connect_to(phone);
+			gate.setCalling(pairsvc::calling());
+			break;
+		}
+		default: break;
+	}
+}
+
+// Commands, the sleep timer and the player characteristics (SPEC-PLAYER)
+void playerLoop(uint32_t now) {
+	player::Command command;
+	if (playersvc::nextCommand(now, &command)) runCommand(command, now);
+
+	if (playersvc::sleepTimer().tick(now, isPlaying()) && a2dp_sink.is_connected()) a2dp_sink.pause();  // N14
+	const playersvc::Lights lights = { renderer.dimmedOff(), lightsSwitchedOff, padChangesShown };
+	playersvc::loop(now, a2dp_sink.is_connected(), lights);
+}
+
+// "Forget all phones" (SPEC-PAIR K6): no link, then no bond, and only then may anybody connect again
+void forgetLoop(uint32_t now) {
+	switch (pairsvc::forgetLoop(now)) {
+		case pairing::FORGET_CLOSE:
+			esp_ble_gap_stop_advertising();
+			a2dp_sink.set_connectable(false);
+			a2dp_sink.disconnect();  // the last phone; also ends reconnecting
+			if (a2dp_sink.is_connected()) esp_a2d_sink_disconnect(*a2dp_sink.get_current_peer_address());
+			a2dp_sink.clean_last_connection();
+			for (int i = 0; i < MAX_BLE_LINKS; i++) bleLinks[i].used = false;
+			break;
+		case pairing::FORGET_DONE:
+			prefs.remove("forget");
+			a2dp_sink.set_connectable(true);
+			advertiseBle();
+			break;
+		case pairing::FORGET_GAVE_UP:  // the note stays, so the next start tries again
+			a2dp_sink.set_connectable(true);
+			advertiseBle();
+			break;
+		default: break;
+	}
+}
+
+// A forget that a restart cut short goes on, but not for ever (SPEC-PAIR K24)
+void resumeForget() {
+	const uint8_t left = prefs.isKey("forget") ? prefs.getUChar("forget") : 0;
+	if (left == 0) return;
+	if (left == 1) prefs.remove("forget");
+	else prefs.putUChar("forget", left - 1);
+	pairsvc::startForget(millis());
+}
+
+// After a start the badge calls the phone that had audio last, as a speaker does (SPEC-PAIR K25)
+void startReconnect() {
+	esp_bd_addr_t phone;
+	const bool known = prefs.isKey("lastphone") && prefs.getBytes("lastphone", phone, sizeof(phone)) == sizeof(phone);
+	pairsvc::startReconnect(millis(), known ? phone : nullptr);
+}
+
+void reconnectLoop(uint32_t now) {
+	esp_bd_addr_t phone;
+	otasvc::Gate gate;  // no update begins between the look and the call or the flash write (K32)
+	if (pairsvc::reconnectLoop(now, gate.updating(), phone)) a2dp_sink.connect_to(phone);
+	gate.setCalling(pairsvc::calling());
+	if (!gate.updating() && pairsvc::newAudioPhone(phone)) prefs.putBytes("lastphone", phone, sizeof(phone));  // K26
+	pairsvc::bondLoop(now, gate.updating());  // K36, K40
 }
 
 void bleLoop(uint32_t now) {
@@ -736,15 +1003,18 @@ void bleLoop(uint32_t now) {
 	portEXIT_CRITICAL(&bleMux);
 
 	if (authPending) {
+		const badge::AuthActions todo = badge::authActions(authSuccess, pairingGate.isOpen(now));
 		for (int i = 0; i < MAX_BLE_LINKS; i++) {
 			if (bleLinks[i].used &&
 					memcmp(bleLinks[i].addr, authAddr, ESP_BD_ADDR_LEN) == 0) {
-				bleLinks[i].encrypted = authSuccess;
+				bleLinks[i].encrypted = todo.encrypted;
 			}
 		}
+		// Only the dimming: a phone that reconnects by itself does not end the sleep timer (SPEC-V3 VA11)
+		if (todo.wakeLights) renderer.wake();
 		// A pairing completed while the gate was open: close the gate and
 		// show the bonded overlay
-		if (authSuccess && pairingGate.isOpen(now)) {
+		if (todo.bonded) {
 			pairingGate.close();
 			pairingOpen = false;
 			renderer.notify(ledfx::EVENT_BONDED, now);
@@ -764,40 +1034,17 @@ void bleLoop(uint32_t now) {
 
 	if (settingsPending) {
 		badge::Settings decoded;
-		if (badge::decodeSettings(settingsBuf, settingsLen, &decoded) == badge::DECODE_OK) {
+		// Fields an older app does not know keep their values (SPEC-V3 V3)
+		if (badge::mergeSettings(settingsBuf, settingsLen, settings, &decoded) == badge::DECODE_OK) {
 			settings = decoded;
+			wakeLights();
+			lightsSwitchedOff = false;  // SPEC-PADS PM9
 			applySettings();
 			markSettingsChanged(now);
 			// Echo the clamped values back so the app sees what was accepted
 			uint8_t out[badge::SETTINGS_LEN];
 			badge::encodeSettings(settings, out);
 			bleSettingsChar->setValue(out, badge::SETTINGS_LEN);
-		}
-	}
-
-	// COMMAND write from the app (P6, I18)
-	bool commandPending;
-	uint8_t command;
-	portENTER_CRITICAL(&bleMux);
-	commandPending = bleCommandPending;
-	bleCommandPending = false;
-	command = bleCommand;
-	portEXIT_CRITICAL(&bleMux);
-
-	if (commandPending) {
-		if (command == badge::CMD_RESET_SETTINGS) {
-			settings = badge::defaults();
-			applySettings();
-			uint8_t out[badge::SETTINGS_LEN];
-			badge::encodeSettings(settings, out);
-			bleSettingsChar->setValue(out, badge::SETTINGS_LEN);
-			markSettingsChanged(now);
-			saveSettings();
-		} else if (command == badge::CMD_FORGET_BONDS && !otasvc::active()) {  // refused during an update (G6)
-			forgetBleBonds();
-			for (int i = 0; i < MAX_BLE_LINKS; i++) {
-				if (bleLinks[i].used) dropBleLink(i);
-			}
 		}
 	}
 
@@ -837,10 +1084,20 @@ void bleLoop(uint32_t now) {
 	st.idleAnim = (uint8_t)renderer.idleAnim();   // SPEC-IDLE Q2
 	uint8_t statusBuf[badge::STATUS_LEN];
 	badge::encodeStatus(st, statusBuf);
-	// The SETTINGS value can also change from a pad (mode), so refresh it here
+	// The SETTINGS value can also change from a pad, and any write replaces it. Otherwise it is left alone: setting it
+	// between the end of a write and onWrite() would lose that write (SPEC-V3 VA1).
+	static uint8_t lastSettings[badge::SETTINGS_LEN] = {};
 	uint8_t settingsOut[badge::SETTINGS_LEN];
 	badge::encodeSettings(settings, settingsOut);
-	bleSettingsChar->setValue(settingsOut, badge::SETTINGS_LEN);
+	portENTER_CRITICAL(&bleMux);
+	bool settingsTouched = bleSettingsTouched && !bleSettingsPending;
+	if (settingsTouched) bleSettingsTouched = false;
+	portEXIT_CRITICAL(&bleMux);
+	if (settingsTouched || memcmp(settingsOut, lastSettings, badge::SETTINGS_LEN) != 0) {
+		memcpy(lastSettings, settingsOut, badge::SETTINGS_LEN);
+		bleSettingsChar->setValue(settingsOut, badge::SETTINGS_LEN);
+	}
+	padChangesShown = padChanges;
 
 	bool statusChanged = memcmp(statusBuf, lastStatus, badge::STATUS_LEN) != 0;
 	memcpy(lastStatus, statusBuf, badge::STATUS_LEN);
@@ -860,6 +1117,37 @@ void bleLoop(uint32_t now) {
 // LEDs
 // ---------------------------------------------------------------------------
 
+// Analyses at most one block of audio per call, so loop() stays responsive (Y14)
+void analyseBands() {
+	const int waiting = bandQueue.waiting();
+	if (waiting > bandsMostWaiting) bandsMostWaiting = waiting;
+	const bands::Block *block;
+	while ((block = bandQueue.front()) != nullptr) {
+		if (!bandsWanted || block->generation != bandsGeneration) {
+			bandQueue.pop();  // audio from before a restart
+			continue;
+		}
+		const uint32_t generation = block->generation;
+		uint8_t levels[bands::NUM_BANDS];
+		bandAnalyzer.sync(generation, block->rate);
+		const uint32_t startedAt = micros();
+		const bool tick = bandAnalyzer.analyse(block->mono, levels);
+		const uint32_t tookUs = micros() - startedAt;
+		bandQueue.pop();
+		if (tookUs > bandsMaxUs) bandsMaxUs = tookUs;
+		bandsSumUs += tookUs;
+		bandsBlocks++;
+		if (!tick) return;
+		const bool merge = bandsFresh && bandsTag == generation;
+		for (int i = 0; i < bands::NUM_BANDS; i++) {
+			if (!merge || levels[i] > bandLevels[i]) bandLevels[i] = levels[i];
+		}
+		bandsFresh = true;
+		bandsTag = generation;
+		return;
+	}
+}
+
 void updateLeds(uint32_t now) {
 	portENTER_CRITICAL(&audioPeakMux);
 	uint16_t peak = audioPeak;
@@ -877,6 +1165,16 @@ void updateLeds(uint32_t now) {
 	in.muted = muted;
 	in.volume = (uint8_t)currentVolume();
 
+	// Switch the band analysis on and off with what is shown (I20, Y11)
+	static bands::Hold bandHold;
+	const bool wantBands = ledfx::modeUsesBands(renderer.mode()) && in.connected && in.playing && !in.muted;
+	if (wantBands != bandsWanted) {
+		if (wantBands) bandsGeneration++;  // before bandsWanted, so the callback sees both
+		bandsWanted = wantBands;
+	}
+	bandHold.update(bandsFresh && wantBands, bandsTag, bandsGeneration, bandLevels, now, in.bands);
+	bandsFresh = false;
+
 	ledfx::Rgb frame[ledfx::NUM_LEDS];
 	renderer.render(in, frame);
 	// An update's progress picture replaces everything (SPEC-OTA U3); C2 brightness still applies
@@ -886,7 +1184,16 @@ void updateLeds(uint32_t now) {
 			frame[i].g = (uint8_t)((uint32_t)frame[i].g * settings.brightness / 255);
 			frame[i].b = (uint8_t)((uint32_t)frame[i].b * settings.brightness / 255);
 		}
+	} else {
+		// The sleep timer's fade (SPEC-PLAYER N16), and lights switched off with a pad (SPEC-PADS PM9)
+		uint32_t scale = lightsSwitchedOff ? 0 : playersvc::sleepTimer().scale(now);
+		for (int i = 0; scale < 255 && i < ledfx::NUM_LEDS; i++) {
+			frame[i].r = (uint8_t)(frame[i].r * scale / 255);
+			frame[i].g = (uint8_t)(frame[i].g * scale / 255);
+			frame[i].b = (uint8_t)(frame[i].b * scale / 255);
+		}
 	}
+	playersvc::frameShown(now, frame, otasvc::active());  // the app's live meter (SPEC-PLAYER N13)
 
 	// The sticks are wired in parallel, so pixel i goes to the far end first
 	bool changed = false;
@@ -936,9 +1243,16 @@ void cassetteSAORewind(uint32_t now) {
 
 void debug(uint32_t now) {
 #if DEBUG_SERIAL
-	static uint32_t lastPrint = 0;
+	static uint32_t lastPrint = 0, droppedBefore = 0;
 	if (now - lastPrint < DEBUG_INTERVAL_MS) return;
 	lastPrint = now;
+
+	// Audio callback and band analysis cost since the last line (Y17)
+	portENTER_CRITICAL(&audioPeakMux);
+	const uint32_t dropped = bandQueue.dropped();
+	uint32_t cbUs = audioCbMaxUs, cbSum = audioCbSumUs, cbBytes = audioCbMaxBytes, cbCount = audioCbCount;
+	audioCbMaxUs = audioCbSumUs = audioCbMaxBytes = audioCbCount = 0;
+	portEXIT_CRITICAL(&audioPeakMux);
 
 	esp_power_level_t txMin = ESP_PWR_LVL_N12, txMax = ESP_PWR_LVL_N12;
 	bool txKnown = esp_bredr_tx_power_get(&txMin, &txMax) == ESP_OK;
@@ -948,14 +1262,21 @@ void debug(uint32_t now) {
 		(int)a2dp_sink.get_audio_state(), avrcPlayStatus.load(),
 		currentVolume(), muted ? " (muted)" : (volumeSet ? "" : " (unset)"),
 		(int)txMin, (int)txMax, txKnown ? "" : "?");
-	for (int id = 0; id < BTN_COUNT; id++) {
+	for (int id = 0; id < pads::COUNT; id++) {
 		Serial.printf("%s:%u%s ", buttons[id].name, buttons[id].raw,
 			buttons[id].pressed ? "*" : "");
 	}
-	Serial.printf("| led:%d ble:%d pair:%d bonds:%d ota:%d img:%d fw:%s\n", (int)renderer.mode(),
+	Serial.printf("| led:%d ble:%d pair:%d bonds:%d ota:%d img:%d fw:%s cb:%u/%uus/%uB x%u bands:%d an:%u/%uus x%u q:%d drop:%u\n", (int)renderer.mode(),
 		bleServer != nullptr ? bleServer->getConnectedCount() : 0,
 		(int)pairingGate.secondsLeft(now),
-		(int)esp_ble_get_bond_device_num(), (int)otasvc::otaState(), (int)otasvc::imageState(), FW_VERSION);
+		(int)esp_ble_get_bond_device_num(), (int)otasvc::otaState(), (int)otasvc::imageState(), FW_VERSION,
+		(unsigned)cbUs, (unsigned)(cbCount ? cbSum / cbCount : 0), (unsigned)cbBytes, (unsigned)cbCount,
+		bandsWanted.load() ? 1 : 0,
+		(unsigned)bandsMaxUs, (unsigned)(bandsBlocks ? bandsSumUs / bandsBlocks : 0), (unsigned)bandsBlocks,
+		bandsMostWaiting, (unsigned)(dropped - droppedBefore));
+	bandsMaxUs = bandsSumUs = bandsBlocks = 0;
+	bandsMostWaiting = 0;
+	droppedBefore = dropped;
 #endif
 }
 
@@ -966,6 +1287,8 @@ void debug(uint32_t now) {
 
 void setup() {
 	Serial.begin(921600);
+	// 1 power on, 3 restart by the firmware, 4 crash, 5..7 watchdogs, 9 brownout (esp_reset_reason_t)
+	Serial.printf("\n[boot] %s, reset reason %d\n", FW_VERSION, (int)esp_reset_reason());
 	randomSeed(esp_random());
 
 	pixels.begin();
@@ -999,11 +1322,19 @@ void setup() {
 	a2dp_sink.set_stream_reader(audioLevelReader, true);
 	a2dp_sink.set_avrc_rn_playstatus_callback(playStatusChanged);
 	a2dp_sink.set_on_connection_state_changed(connectionStateChanged);
+	a2dp_sink.set_on_audio_state_changed(audioStateChanged);
 	a2dp_sink.set_on_volumechange(remoteVolumeChanged);
+	a2dp_sink.set_avrc_metadata_attribute_mask(player::ATTR_ALL);  // SPEC-PLAYER N11
+	a2dp_sink.set_avrc_metadata_callback(playersvc::metadata);
 	a2dp_sink.start(BT_DEVICE_NAME);
+	pairsvc::takeOverClassicEvents(ccall_app_gap_callback);
+
+	resumeForget();
+	pairsvc::bondLoop(millis(), false);  // SPEC-PAIR K36
 
 	// The BLE control channel comes up after the A2DP sink (I10)
 	startBle();
+	startReconnect();
 }
 
 void loop() {
@@ -1016,14 +1347,21 @@ void loop() {
 		scanTouchButtons(now);
 	}
 
+	analyseBands();
 	if (now - lastLedFrame >= LED_FRAME_MS) {
 		lastLedFrame = now;
 		updateLeds(now);
 	}
 
 	bleLoop(now);
+	playerLoop(now);
+	forgetLoop(now);
+	reconnectLoop(now);
+	if (otasvc::restarting()) pairsvc::closeForRestart();  // SPEC-PAIR K33
+	if (pairsvc::loop(now)) a2dp_sink.set_connectable(true);  // SPEC-PAIR K5, K12
 	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
 	otasvc::healthLoop(now);
+	otasvc::watchLoop(millis());  // SPEC-OTA G19
 
 	cassetteSAOPlay(now);
 	debug(now);

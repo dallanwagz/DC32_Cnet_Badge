@@ -9,8 +9,11 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_gap_ble_api.h"
+#include "esp_gatt_common_api.h"
+#include "bt_task.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "badge_ota.h"
@@ -20,6 +23,10 @@
 // SPEC-OTA F3/G7: Arduino must not mark a new image valid by itself; otasvc::healthLoop() decides.
 // (Overrides the weak definition in the core's esp32-hal-misc.c.)
 extern "C" bool verifyRollbackLater() { return true; }
+
+// The security flags of a phone (stack/btm_api.h); transport 2 is LE, and bit 0x04 then means encrypted. Only for
+// Bluedroid's own task.
+extern "C" uint8_t BTM_GetSecurityFlagsByTransport(uint8_t bda[6], uint8_t *flags, uint8_t transport);
 
 namespace otasvc {
 
@@ -90,6 +97,9 @@ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t generations[MAX_CONN] = {};         // guarded by mux
 uint8_t addrs[MAX_CONN][6] = {};             // guarded by mux
 std::atomic<bool> playing(false);
+std::atomic<bool> calling(false);            // G16
+std::atomic<bool> updating(false);           // false -> true only with `gate` held (SPEC-PAIR K32)
+SemaphoreHandle_t gate = NULL;               // a mutex, so that loop() inherits the OTA task's priority
 std::atomic<bool> overflowPending(false);
 std::atomic<uint16_t> overflowConn(0);
 std::atomic<uint32_t> overflowGen(0);
@@ -98,6 +108,26 @@ std::atomic<uint32_t> receivedNow(0);
 std::atomic<uint32_t> sizeNow(0);
 std::atomic<uint32_t> stateSince(0);
 uint8_t statusBytes[ota::STATUS_LEN] = {};   // guarded by mux (OTA task writes, read callback reads)
+
+// What the link does during a transfer (G19): written where it happens, printed by watchLoop()
+const int8_t NO_RSSI = 127;
+const uint32_t RSSI_EVERY_MS = 5000;
+const uint32_t STACK_EVERY_MS = 500;
+std::atomic<uint32_t> dataAt(0);        // the last chunk arrived (Bluetooth task)
+std::atomic<uint32_t> readCount(0);     // the phone read OTA_CONTROL
+std::atomic<uint32_t> flashWorstMs(0);  // the longest chunk write, erase included
+std::atomic<uint32_t> queueMost(0);
+std::atomic<uint32_t> probes(0);
+std::atomic<bool> probeWanted(false);
+std::atomic<int> rssiNow(NO_RSSI);
+std::atomic<uint32_t> rssiAt(0);
+std::atomic<uint32_t> stackAt(0);       // the stack's own task answered: the two values below
+std::atomic<uint32_t> stackUnsent(0);
+std::atomic<int> stackEncrypted(-1);    // -1: not known
+std::atomic<bool> stackAsked(false);
+std::atomic<uint32_t> ownerConn(0);
+std::atomic<uint32_t> droppedAt(0);     // the owner's link went down in a transfer (Bluetooth task)
+std::atomic<bool> droppedInTransfer(false);
 
 // Health check (loop() only)
 std::atomic<bool> advOk(false);
@@ -119,7 +149,7 @@ void refreshInfo() {
   const esp_partition_t *run = esp_ota_get_running_partition();
   uint8_t slot = (run != NULL && run->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) ? 1 : 0;
   uint8_t info[ota::INFO_LEN];
-  ota::encodeInfo(badge::PROTO_VERSION, FW_BUILD, slot, imgState, otaStateNow.load(), FW_VERSION, info);
+  ota::encodeInfo(badge::STATUS_VERSION, FW_BUILD, slot, imgState, otaStateNow.load(), FW_VERSION, info);
   infoChar->setValue(info, ota::INFO_LEN);
 }
 
@@ -157,11 +187,16 @@ void otaTask(void *) {
         Serial.printf("[ota] control cmd 0x%02x len %u conn %u gen %u playing %d\n", req.len ? req.buf[0] : 0,
           req.len, req.connId, req.generation, (int)playing.load());
         bool wasActive = updater.active();
+        xSemaphoreTake(gate, portMAX_DELAY);
         updater.control(link, req.buf, req.len, playing.load(), now);
+        if (updater.active()) updating = true;
+        xSemaphoreGive(gate);
+        if (!wasActive && updater.active() && calling) Serial.println("[ota] waits for the end of a call");
         if (!wasActive && updater.active()) {
           // G15: a long supervision timeout and a steady interval for the transfer, so short stalls while
           // flash is written do not drop the link (Apple's limits: interval >= 15 ms, timeout <= 6 s).
           esp_ble_conn_update_params_t p;
+          ownerConn = req.connId;
           portENTER_CRITICAL(&mux);
           memcpy(p.bda, addrs[req.connId % MAX_CONN], 6);
           portEXIT_CRITICAL(&mux);
@@ -173,7 +208,11 @@ void otaTask(void *) {
           Serial.printf("[ota] asked for 15-30 ms interval, 6 s timeout: %d\n", (int)r);
         }
       }
-      else if (req.kind == REQ_DATA) updater.data(link, req.buf, req.len, now);
+      else if (req.kind == REQ_DATA) {
+        updater.data(link, req.buf, req.len, now);
+        const uint32_t took = millis() - now;
+        if (took > flashWorstMs.load()) flashWorstMs = took;
+      }
       else {
         Serial.printf("[ota] link %u gen %u dropped\n", req.connId, req.generation);
         updater.linkDropped(link);
@@ -183,14 +222,19 @@ void otaTask(void *) {
       ota::Link link = { overflowConn.load(), overflowGen.load(), true };
       updater.overflow(link);
     }
-    updater.tick(playing.load(), millis());
+    updater.tick(playing.load(), millis(), calling.load());
+    if (!updater.active()) updating = false;
     ota::Link who;
     ota::Error err;
     while (updater.takeRejection(who, err)) {
       // A refused request from a second phone: it reads the owner's active state (G4).
       Serial.printf("[ota] refused conn %u gen %u: error %d\n", who.connId, who.generation, (int)err);
     }
-    if (updater.takeNotify()) {
+    // G19: a status the phone has already seen, sent in a silence. Whether its radio takes it tells a dead link from an
+    // app that stopped sending, and an app that missed a status goes on.
+    const bool probe = probeWanted.exchange(false) && updater.status().state == ota::RECEIVING;
+    if (probe) probes++;
+    if (updater.takeNotify() || probe) {
       publishStatus(true);
     } else {
       // Reads always return the current status, even between notifications (G12)
@@ -226,6 +270,8 @@ void enqueue(uint8_t kind, uint16_t connId, const uint8_t *data, size_t len) {
     overflowGen = req.generation;
     overflowPending = true;
   }
+  const uint32_t waiting = uxQueueMessagesWaiting(queue);
+  if (waiting > queueMost.load()) queueMost = waiting;
 }
 
 class ControlCallbacks : public BLECharacteristicCallbacks {
@@ -239,6 +285,7 @@ class ControlCallbacks : public BLECharacteristicCallbacks {
     chr->setValue(buf, ota::STATUS_LEN);  // reads return status, never the command (G12)
   }
   void onRead(BLECharacteristic *chr, esp_ble_gatts_cb_param_t *) override {
+    readCount++;
     uint8_t buf[ota::STATUS_LEN];
     portENTER_CRITICAL(&mux);
     memcpy(buf, statusBytes, ota::STATUS_LEN);
@@ -249,6 +296,7 @@ class ControlCallbacks : public BLECharacteristicCallbacks {
 
 class DataCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr, esp_ble_gatts_cb_param_t *param) override {
+    dataAt = millis();
     std::string v = chr->getValue();
     enqueue(REQ_DATA, param->write.conn_id, (const uint8_t *)v.data(), v.size());
   }
@@ -291,6 +339,7 @@ void begin(BLEService *service) {
   dataChar->setCallbacks(new DataCallbacks());
 
   queue = xQueueCreate(QUEUE_DEPTH, sizeof(Req));
+  gate = xSemaphoreCreateMutex();
   publishStatus(false);
   xTaskCreatePinnedToCore(otaTask, "ota", 6144, NULL, 2, NULL, 1);
 }
@@ -303,6 +352,10 @@ void linkUp(uint16_t connId, const uint8_t bda[6]) {
 }
 
 void linkDown(uint16_t connId) {
+  if (updating && ownerConn == connId) {
+    droppedAt = millis();
+    droppedInTransfer = true;
+  }
   Req req;
   req.kind = REQ_DROPPED;
   req.connId = connId;
@@ -316,12 +369,90 @@ void linkDown(uint16_t connId) {
   }
 }
 
+void rssiRead(int8_t rssi) {
+  rssiNow = rssi;
+  rssiAt = millis();
+}
+
+// G19, in Bluedroid's task, which owns both values
+static void lookAtStack(void *) {
+  static uint16_t mostFree = 0;         // the controller's LE send buffers when nothing waits in them
+  const uint16_t free = esp_ble_get_sendable_packets_num();
+  if (free > mostFree) mostFree = free;
+  stackUnsent = mostFree - free;
+  esp_bd_addr_t phone;
+  portENTER_CRITICAL(&mux);
+  memcpy(phone, addrs[ownerConn % MAX_CONN], 6);
+  portEXIT_CRITICAL(&mux);
+  uint8_t flags = 0;
+  stackEncrypted = BTM_GetSecurityFlagsByTransport(phone, &flags, 2) ? (flags & 0x04) != 0 : -1;
+  stackAt = millis();
+  stackAsked = false;
+}
+
+void watchLoop(uint32_t nowMs) {
+  static ota::QuietWatch watch;
+  static bool watching = false;
+  static bool over = false;           // this transfer was reported, but the OTA task has not left RECEIVING yet
+  static uint32_t readsBefore = 0;
+  static uint32_t askedAt = 0;
+  static uint32_t lookedAt = 0;
+  const uint8_t state = otaStateNow.load();
+  if (!watching) {
+    if (state != ota::RECEIVING) over = droppedInTransfer = false;
+    if (state != ota::RECEIVING || over) return;
+    watching = true;
+    dataAt = nowMs;
+    watch.begin(nowMs);
+    stackAt = nowMs;
+    stackEncrypted = -1;
+    readsBefore = readCount;
+    askedAt = nowMs - RSSI_EVERY_MS;
+    rssiNow = NO_RSSI;
+    flashWorstMs = queueMost = probes = 0;
+  }
+  const bool dropped = droppedInTransfer.load();
+  const bool ended = state != ota::RECEIVING;
+  if (!dropped && !ended) {
+    if ((uint32_t)(nowMs - lookedAt) >= STACK_EVERY_MS) {
+      lookedAt = nowMs;
+      if (!stackAsked.exchange(true) && !runInBluetooth(lookAtStack)) stackAsked = false;
+    }
+    const bool quiet = watch.look(dataAt, nowMs);
+    if (quiet) {
+      Serial.printf("[ota] quiet for %u ms at %u/%u: %u probes, %u status reads, queue %u, "
+        "encrypted %d, %u packets unsent, stack answered %u ms ago, rssi %d %u ms ago\n", (unsigned)(nowMs - watch.lastMs()), (unsigned)receivedNow.load(), (unsigned)sizeNow.load(),
+        (unsigned)probes.load(), (unsigned)(readCount - readsBefore), (unsigned)uxQueueMessagesWaiting(queue),
+        stackEncrypted.load(), (unsigned)stackUnsent.load(), (unsigned)(millis() - stackAt.load()), rssiNow.load(), (unsigned)(millis() - rssiAt.load()));
+      probeWanted = true;
+    }
+    if (quiet || (uint32_t)(nowMs - askedAt) >= RSSI_EVERY_MS) {
+      askedAt = nowMs;
+      esp_bd_addr_t phone;
+      portENTER_CRITICAL(&mux);
+      memcpy(phone, addrs[ownerConn % MAX_CONN], 6);
+      portEXIT_CRITICAL(&mux);
+      esp_ble_gap_read_rssi(phone);
+    }
+    return;
+  }
+  watching = false;
+  over = true;
+  Serial.printf("[ota] transfer %s: ", dropped ? "lost its link" : "ended");
+  if (dropped) Serial.printf("last chunk %u ms before, ", (unsigned)(droppedAt - watch.lastMs()));
+  Serial.printf("longest quiet %u ms, %u probes, %u status reads, encrypted %d, %u packets unsent, longest flash write %u ms, "
+    "queue at most %u, rssi %d\n", (unsigned)watch.longestMs(), (unsigned)probes.load(),
+    (unsigned)(readCount - readsBefore), stackEncrypted.load(), (unsigned)stackUnsent.load(), (unsigned)flashWorstMs.load(), (unsigned)queueMost.load(), rssiNow.load());
+}
+
 void setPlaying(bool p) { playing = p; }
 
-bool active() {
-  uint8_t s = otaStateNow.load();
-  return s == ota::PREPARING || s == ota::RECEIVING || s == ota::VERIFYING;
-}
+bool active() { return updating; }
+bool restarting() { return otaStateNow.load() == ota::DONE; }
+
+Gate::Gate() { xSemaphoreTake(gate, portMAX_DELAY); }
+Gate::~Gate() { xSemaphoreGive(gate); }
+void Gate::setCalling(bool c) { calling = c; }
 
 uint8_t otaState() { return otaStateNow.load(); }
 uint8_t imageState() { return imgState; }
