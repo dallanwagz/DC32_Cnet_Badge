@@ -7,7 +7,7 @@ Offer offerAudioKey(const OfferInputs &in) {
   if (!in.usable) return OFFER_OFF;
   if (!in.windowOpen) return OFFER_CLOSED;
   if (in.failed) return OFFER_FAILED;
-  if (in.classicBonds != 0) return OFFER_HAS_BOND;
+  if (in.classicBonds != 0 && !(in.classicBonds == 1 && in.bondIsTheirs)) return OFFER_HAS_BOND;
   if (in.classicLinks != 0 || !in.audioIdle) return OFFER_AUDIO_BUSY;
   return OFFER_YES;
 }
@@ -165,8 +165,60 @@ ReconnectStep Reconnector::tick(uint32_t nowMs, const ReconnectInputs &in) {
   return end;
 }
 
-bool endsOffer(const uint8_t event[6], const uint8_t offeredTo[6], bool eventIsAnotherLink) {
-  return !eventIsAnotherLink || memcmp(event, offeredTo, 6) == 0;
+bool resolves(const uint8_t addr[6], const uint8_t irk[16], Aes128 aes) {
+  if ((addr[0] & 0xC0) != 0x40) return false;  // not a resolvable address
+  uint8_t key[16], in[16] = {}, out[16];
+  for (int i = 0; i < 16; ++i) key[i] = irk[15 - i];
+  memcpy(in + 13, addr, 3);
+  aes(key, in, out);
+  return memcmp(out + 13, addr + 3, 3) == 0;
+}
+
+bool superseded(const Bond *bonds, int count, int i) {
+  for (int j = 0; j < count; ++j) {
+    if (bonds[j].order < bonds[i].order && memcmp(bonds[j].identity, bonds[i].identity, 6) == 0) return true;
+  }
+  return false;
+}
+
+void Admission::ask(uint32_t nowMs, bool windowOpen, bool offer) {
+  if (granted_) return;  // the one that runs keeps its protection (K5)
+  granted_ = windowOpen;
+  offered_ = windowOpen && offer;
+  addressed_ = keys_ = false;
+  at_ = nowMs;
+}
+
+void Admission::from(const uint8_t addr[6]) {
+  if (!granted_ || addressed_) return;
+  addressed_ = true;
+  memcpy(addr_, addr, 6);
+}
+
+void Admission::offerFailed() {
+  if (++failures_ >= 2 || keys_) withdrawn_ = true;
+}
+
+Admission::End Admission::ended(const uint8_t addr[6], bool success) {
+  End end = { false, false };
+  if (!addressed_ || memcmp(addr, addr_, 6) != 0) return end;
+  addressed_ = false;
+  end.paired = success;
+  end.wasOffered = offered_;
+  if (offered_ && !success) offerFailed();
+  else if (granted_ || success) failures_ = 0;  // it worked, or it failed without the audio key as well
+  granted_ = offered_ = false;
+  return end;
+}
+
+bool Admission::poll(uint32_t nowMs, bool anyLink, uint32_t limitMs) {
+  if (!anyLink) addressed_ = false;  // no result can follow; after the limit alone one still can
+  if (!granted_ || (anyLink && (uint32_t)(nowMs - at_) < limitMs)) return false;
+  const bool silent = offered_;
+  if (silent) offerFailed();
+  else failures_ = 0;
+  granted_ = offered_ = false;
+  return silent;
 }
 
 ClassicLinks::ClassicLinks() { memset(slots_, 0, sizeof(slots_)); }
