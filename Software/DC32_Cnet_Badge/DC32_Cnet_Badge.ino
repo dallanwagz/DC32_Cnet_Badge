@@ -1360,6 +1360,11 @@ void loop() {
 	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
 	otasvc::healthLoop(now);
 	otasvc::watchLoop(millis());  // SPEC-OTA G19
+	switch (otasvc::trialLoop()) {  // trial builds only (SPEC-OTA G21)
+	case otasvc::ADV_STOP: esp_ble_gap_stop_advertising(); break;
+	case otasvc::ADV_START: advertiseBle(); break;
+	case otasvc::ADV_LEAVE: break;
+	}
 
 	cassetteSAOPlay(now);
 	debug(now);

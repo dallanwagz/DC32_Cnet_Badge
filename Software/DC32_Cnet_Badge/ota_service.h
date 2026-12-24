@@ -35,6 +35,10 @@ private:
 };
 // From loop(): what the link does during a transfer, for the serial log (G19).
 void watchLoop(uint32_t nowMs);
+// From loop(), trial builds only (G21): switches the variant of a transfer on and off and prints its result. Returns
+// what the sketch has to do with the LE advertising.
+enum Advertising { ADV_LEAVE, ADV_STOP, ADV_START };
+Advertising trialLoop();
 // GAP event hook (Bluetooth task): the answer to watchLoop()'s question; 127 when there is none.
 void rssiRead(int8_t rssi);
 // The progress picture (U3/G12): true when it replaces everything else this frame.

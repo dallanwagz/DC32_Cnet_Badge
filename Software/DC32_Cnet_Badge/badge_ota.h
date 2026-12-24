@@ -25,6 +25,13 @@ enum Error {
 };
 enum Command { CMD_BEGIN = 0x10, CMD_END = 0x11, CMD_ABORT = 0x12, CMD_CONFIRM = 0x13 };
 
+// What a trial build changes during one transfer (G21); the bit of variant v in the mask is 1 << v.
+enum Trial { PLAIN = 0, STILL_LIGHTS = 1, NO_SLEEP = 2, NO_ADVERTISING = 3, SLOW = 4, NUM_TRIALS = 5 };
+const uint32_t SLOW_CHUNK_MS = 75;
+const char *trialName(Trial t);
+// The variant of the n-th transfer since the start. With PLAIN in the mask every other transfer is plain.
+Trial trialFor(uint32_t mask, uint32_t n);
+
 // FIPS 180-4 SHA-256.
 class Sha256 {
 public:

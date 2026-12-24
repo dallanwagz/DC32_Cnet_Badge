@@ -415,6 +415,25 @@ void Updater::tick(bool playing, uint32_t nowMs, bool calling) {
   notify_ = true;
 }
 
+const char *trialName(Trial t) {
+  static const char *const NAMES[NUM_TRIALS] = { "plain", "still lights", "no modem sleep", "no advertising", "slow" };
+  return t >= PLAIN && t < NUM_TRIALS ? NAMES[t] : "?";
+}
+
+Trial trialFor(uint32_t mask, uint32_t n) {
+  Trial changed[NUM_TRIALS];
+  uint32_t count = 0;
+  for (int t = PLAIN + 1; t < NUM_TRIALS; ++t) {
+    if (mask & (1u << t)) changed[count++] = (Trial)t;
+  }
+  if (count == 0) return PLAIN;
+  if (mask & (1u << PLAIN)) {
+    if (n % 2 == 0) return PLAIN;
+    n /= 2;
+  }
+  return changed[n % count];
+}
+
 void QuietWatch::begin(uint32_t nowMs) {
   lastMs_ = nowMs;
   steps_ = 0;

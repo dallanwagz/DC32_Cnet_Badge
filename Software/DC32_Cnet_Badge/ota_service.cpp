@@ -6,6 +6,7 @@
 #include <BLE2902.h>
 #include <atomic>
 #include <string.h>
+#include "esp_bt.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_gap_ble_api.h"
@@ -19,6 +20,11 @@
 #include "badge_ota.h"
 #include "badge_settings.h"
 #include "fw_version.h"
+
+// G21: a build for experiments, never for a release. The mask of variants, for example 0x1F for all of them.
+#ifndef OTA_TRIALS
+#define OTA_TRIALS 0
+#endif
 
 // SPEC-OTA F3/G7: Arduino must not mark a new image valid by itself; otasvc::healthLoop() decides.
 // (Overrides the weak definition in the core's esp32-hal-misc.c.)
@@ -69,6 +75,7 @@ public:
     return esp_partition_read(target_, offset, buf, len) == ESP_OK ? 0 : 1;
   }
   int setBootPartition() override {
+    if (OTA_TRIALS) return 1;  // G21: a trial build never installs, so that the next transfer can follow
     return esp_ota_set_boot_partition(target_) == ESP_OK ? 0 : 1;
   }
   void abort() override { esp_ota_abort(handle_); }
@@ -128,6 +135,10 @@ std::atomic<bool> stackAsked(false);
 std::atomic<uint32_t> ownerConn(0);
 std::atomic<uint32_t> droppedAt(0);     // the owner's link went down in a transfer (Bluetooth task)
 std::atomic<bool> droppedInTransfer(false);
+
+// The running transfer's variant and its number (G21): set by the OTA task before `updating`
+std::atomic<int> trialNow(ota::PLAIN);
+std::atomic<uint32_t> trialCount(0);
 
 // Health check (loop() only)
 std::atomic<bool> advOk(false);
@@ -189,7 +200,10 @@ void otaTask(void *) {
         bool wasActive = updater.active();
         xSemaphoreTake(gate, portMAX_DELAY);
         updater.control(link, req.buf, req.len, playing.load(), now);
-        if (updater.active()) updating = true;
+        if (updater.active()) {
+          if (OTA_TRIALS && !wasActive) trialNow = ota::trialFor(OTA_TRIALS, trialCount++);
+          updating = true;
+        }
         xSemaphoreGive(gate);
         if (!wasActive && updater.active() && calling) Serial.println("[ota] waits for the end of a call");
         if (!wasActive && updater.active()) {
@@ -212,6 +226,7 @@ void otaTask(void *) {
         updater.data(link, req.buf, req.len, now);
         const uint32_t took = millis() - now;
         if (took > flashWorstMs.load()) flashWorstMs = took;
+        if (OTA_TRIALS && trialNow == ota::SLOW) vTaskDelay(pdMS_TO_TICKS(ota::SLOW_CHUNK_MS));
       }
       else {
         Serial.printf("[ota] link %u gen %u dropped\n", req.connId, req.generation);
@@ -445,6 +460,37 @@ void watchLoop(uint32_t nowMs) {
     (unsigned)(readCount - readsBefore), stackEncrypted.load(), (unsigned)stackUnsent.load(), (unsigned)flashWorstMs.load(), (unsigned)queueMost.load(), rssiNow.load());
 }
 
+Advertising trialLoop() {
+  if (!OTA_TRIALS) return ADV_LEAVE;
+  static uint32_t running = 0;   // the number of the transfer whose variant is on, from 1; 0: none
+  static int variant = ota::PLAIN;
+  static uint32_t got = 0;
+  static uint32_t size = 0;
+  if (running == 0) {
+    if (!updating) return ADV_LEAVE;
+    running = trialCount;
+    variant = trialNow;
+    got = size = 0;
+    const int slept = variant == ota::NO_SLEEP ? (int)esp_bt_sleep_disable() : 0;
+    Serial.printf("[ota] trial %u begins: %s (%d)\n", (unsigned)running, ota::trialName((ota::Trial)variant), slept);
+    return variant == ota::NO_ADVERTISING ? ADV_STOP : ADV_LEAVE;
+  }
+  if (updating && trialCount == running) {
+    const uint32_t now = receivedNow.load();
+    if (now > got) {
+      got = now;
+      size = sizeNow;
+    }
+    return ADV_LEAVE;
+  }
+  // Over, or the next one has already begun: that one gets its variant in the next round
+  const int slept = variant == ota::NO_SLEEP ? (int)esp_bt_sleep_enable() : 0;
+  Serial.printf("[ota] trial %u ended: %s, %s after %u/%u (%d)\n", (unsigned)running, ota::trialName((ota::Trial)variant),
+    size != 0 && got == size ? "complete" : "stopped", (unsigned)got, (unsigned)size, slept);
+  running = 0;
+  return variant == ota::NO_ADVERTISING ? ADV_START : ADV_LEAVE;
+}
+
 void setPlaying(bool p) { playing = p; }
 
 bool active() { return updating; }
@@ -474,6 +520,11 @@ bool picture(uint32_t nowMs, ledfx::Rgb out[ledfx::NUM_LEDS]) {
   if (s != ota::PREPARING && s != ota::RECEIVING && s != ota::VERIFYING) return false;
   uint32_t size = sizeNow.load();
   uint32_t got = receivedNow.load();
+  if (OTA_TRIALS && trialNow == ota::STILL_LIGHTS) {  // one picture from BEGIN to the end: no show() in between
+    for (int i = 0; i < ledfx::NUM_LEDS; ++i) out[i] = off;
+    out[0] = { 0, 60, 120 };
+    return true;
+  }
   int n = size ? (int)((uint64_t)got * ledfx::NUM_LEDS / size) : 0;
   if (n > ledfx::NUM_LEDS) n = ledfx::NUM_LEDS;
   ledfx::Rgb c = { 0, 60, 120 };
