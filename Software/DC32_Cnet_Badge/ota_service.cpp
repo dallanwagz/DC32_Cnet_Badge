@@ -25,6 +25,10 @@
 #ifndef OTA_TRIALS
 #define OTA_TRIALS 0
 #endif
+// With OTA_TRIALS: the badge ends a transfer after this many seconds by closing the link; 0: transfers run to the end.
+#ifndef OTA_TRIAL_SECONDS
+#define OTA_TRIAL_SECONDS 0
+#endif
 
 // SPEC-OTA F3/G7: Arduino must not mark a new image valid by itself; otasvc::healthLoop() decides.
 // (Overrides the weak definition in the core's esp32-hal-misc.c.)
@@ -139,6 +143,24 @@ std::atomic<bool> droppedInTransfer(false);
 // The running transfer's variant and its number (G21): set by the OTA task before `updating`
 std::atomic<int> trialNow(ota::PLAIN);
 std::atomic<uint32_t> trialCount(0);
+enum Parameters { ASKED_NOW, ALREADY_SET, ASKED_EARLY };
+std::atomic<int> trialParameters(ASKED_NOW);
+std::atomic<uint32_t> longestQuiet(0);       // of the running transfer (loop() only)
+std::atomic<uint16_t> handles[MAX_CONN];     // the HCI handle of each link
+std::atomic<bool> linkReady[MAX_CONN];       // the link has the parameters a transfer wants, and since when
+std::atomic<uint32_t> linkReadyAt[MAX_CONN];
+std::atomic<bool> askedEarly[MAX_CONN];
+bool linkIsUp[MAX_CONN] = {};                 // guarded by mux
+
+esp_err_t askForParameters(const uint8_t bda[6]) {
+  esp_ble_conn_update_params_t p;
+  memcpy(p.bda, bda, 6);
+  p.min_int = ota::LINK_MIN_INTERVAL;
+  p.max_int = ota::LINK_MAX_INTERVAL;
+  p.latency = 0;
+  p.timeout = ota::LINK_TIMEOUT;
+  return esp_ble_gap_update_conn_params(&p);
+}
 
 // Health check (loop() only)
 std::atomic<bool> advOk(false);
@@ -190,6 +212,7 @@ void publishStatus(bool notify) {
 // G2: every flash call happens here, in order.
 void otaTask(void *) {
   Req req;
+  uint32_t begunAt = 0;  // G21
   for (;;) {
     if (xQueueReceive(queue, &req, pdMS_TO_TICKS(50)) == pdTRUE) {
       ota::Link link = { req.connId, req.generation, true };  // OTA attributes need an encrypted link (T1)
@@ -201,7 +224,15 @@ void otaTask(void *) {
         xSemaphoreTake(gate, portMAX_DELAY);
         updater.control(link, req.buf, req.len, playing.load(), now);
         if (updater.active()) {
-          if (OTA_TRIALS && !wasActive) trialNow = ota::trialFor(OTA_TRIALS, trialCount++);
+          if (!wasActive) ownerConn = req.connId;
+          if (OTA_TRIALS && !wasActive) {
+            const int link = req.connId % MAX_CONN;
+            trialNow = ota::trialFor(OTA_TRIALS, trialCount);
+            trialParameters = trialNow == ota::EARLY_PARAMETERS && askedEarly[link] ? ASKED_EARLY :
+              linkReady[link] ? ALREADY_SET : ASKED_NOW;
+            begunAt = now;
+            trialCount++;
+          }
           updating = true;
         }
         xSemaphoreGive(gate);
@@ -209,17 +240,17 @@ void otaTask(void *) {
         if (!wasActive && updater.active()) {
           // G15: a long supervision timeout and a steady interval for the transfer, so short stalls while
           // flash is written do not drop the link (Apple's limits: interval >= 15 ms, timeout <= 6 s).
-          esp_ble_conn_update_params_t p;
-          ownerConn = req.connId;
+          uint8_t phone[6];
           portENTER_CRITICAL(&mux);
-          memcpy(p.bda, addrs[req.connId % MAX_CONN], 6);
+          memcpy(phone, addrs[req.connId % MAX_CONN], 6);
           portEXIT_CRITICAL(&mux);
-          p.min_int = 12;    // 15 ms
-          p.max_int = 24;    // 30 ms
-          p.latency = 0;
-          p.timeout = 600;   // 6 s
-          esp_err_t r = esp_ble_gap_update_conn_params(&p);
-          Serial.printf("[ota] asked for 15-30 ms interval, 6 s timeout: %d\n", (int)r);
+          if (OTA_TRIALS && trialNow == ota::EARLY_PARAMETERS &&
+              (linkReady[req.connId % MAX_CONN] || askedEarly[req.connId % MAX_CONN])) {
+            Serial.println("[ota] no request for connection parameters");  // G21; tick() waits until they are in place
+          } else {
+            esp_err_t r = askForParameters(phone);
+            Serial.printf("[ota] asked for 15-30 ms interval, 6 s timeout: %d\n", (int)r);
+          }
         }
       }
       else if (req.kind == REQ_DATA) {
@@ -237,7 +268,12 @@ void otaTask(void *) {
       ota::Link link = { overflowConn.load(), overflowGen.load(), true };
       updater.overflow(link);
     }
-    updater.tick(playing.load(), millis(), calling.load());
+    bool holds = calling.load();
+    if (OTA_TRIALS && trialNow == ota::EARLY_PARAMETERS && updater.active()) {  // tick() looks at it in PREPARING only
+      const int link = ownerConn % MAX_CONN;
+      holds = holds || ota::waitsForLink(linkReady[link], linkReadyAt[link], begunAt, millis());
+    }
+    updater.tick(playing.load(), millis(), holds);
     if (!updater.active()) updating = false;
     ota::Link who;
     ota::Error err;
@@ -359,14 +395,21 @@ void begin(BLEService *service) {
   xTaskCreatePinnedToCore(otaTask, "ota", 6144, NULL, 2, NULL, 1);
 }
 
-void linkUp(uint16_t connId, const uint8_t bda[6]) {
+void linkUp(uint16_t connId, const uint8_t bda[6], uint16_t handle) {
+  handles[connId % MAX_CONN] = handle;
+  linkReady[connId % MAX_CONN] = false;
+  askedEarly[connId % MAX_CONN] = false;
   portENTER_CRITICAL(&mux);
   generations[connId % MAX_CONN]++;
   memcpy(addrs[connId % MAX_CONN], bda, 6);
+  linkIsUp[connId % MAX_CONN] = true;
   portEXIT_CRITICAL(&mux);
 }
 
 void linkDown(uint16_t connId) {
+  portENTER_CRITICAL(&mux);
+  linkIsUp[connId % MAX_CONN] = false;
+  portEXIT_CRITICAL(&mux);
   if (updating && ownerConn == connId) {
     droppedAt = millis();
     droppedInTransfer = true;
@@ -382,6 +425,42 @@ void linkDown(uint16_t connId) {
     overflowGen = req.generation;
     overflowPending = true;
   }
+}
+
+// The link of an address, or -1. A phone can change its address; the only link there is needs no match.
+static int linkOf(const uint8_t bda[6]) {
+  int found = -1;
+  int only = -1;
+  int up = 0;
+  portENTER_CRITICAL(&mux);
+  for (int i = 0; i < MAX_CONN; ++i) {
+    if (!linkIsUp[i]) continue;
+    up++;
+    only = i;
+    if (memcmp(addrs[i], bda, 6) == 0) found = i;
+  }
+  portEXIT_CRITICAL(&mux);
+  return found >= 0 ? found : up == 1 ? only : -1;
+}
+
+void linkSecure(const uint8_t bda[6]) {
+  if (!OTA_TRIALS || updating) return;
+  if (ota::trialFor(OTA_TRIALS, trialCount) != ota::EARLY_PARAMETERS) return;
+  const int link = linkOf(bda);
+  if (link < 0 || linkReady[link] || askedEarly[link].exchange(true)) return;
+  uint8_t phone[6];
+  portENTER_CRITICAL(&mux);
+  memcpy(phone, addrs[link], 6);
+  portEXIT_CRITICAL(&mux);
+  if (askForParameters(phone) != ESP_OK) askedEarly[link] = false;  // then BEGIN asks
+}
+
+void linkParameters(const uint8_t bda[6], uint16_t interval, uint16_t latency, uint16_t timeout) {
+  const int link = linkOf(bda);
+  if (link < 0) return;
+  const bool ready = ota::linkIsReady(interval, latency, timeout);
+  if (ready && !linkReady[link]) linkReadyAt[link] = millis();
+  linkReady[link] = ready;
 }
 
 void rssiRead(int8_t rssi) {
@@ -434,6 +513,7 @@ void watchLoop(uint32_t nowMs) {
       if (!stackAsked.exchange(true) && !runInBluetooth(lookAtStack)) stackAsked = false;
     }
     const bool quiet = watch.look(dataAt, nowMs);
+    longestQuiet = watch.longestMs();
     if (quiet) {
       Serial.printf("[ota] quiet for %u ms at %u/%u: %u probes, %u status reads, queue %u, "
         "encrypted %d, %u packets unsent, stack answered %u ms ago, rssi %d %u ms ago\n", (unsigned)(nowMs - watch.lastMs()), (unsigned)receivedNow.load(), (unsigned)sizeNow.load(),
@@ -460,33 +540,90 @@ void watchLoop(uint32_t nowMs) {
     (unsigned)(readCount - readsBefore), stackEncrypted.load(), (unsigned)stackUnsent.load(), (unsigned)flashWorstMs.load(), (unsigned)queueMost.load(), rssiNow.load());
 }
 
+// The LE power of one link; -1 when it cannot be read
+static int linkPower(uint16_t handle) {
+  if (handle > ESP_BLE_PWR_TYPE_CONN_HDL8) return -1;
+  return (int)esp_ble_tx_power_get((esp_ble_power_type_t)(ESP_BLE_PWR_TYPE_CONN_HDL0 + handle));
+}
+
+static void setLinkPower(uint16_t handle, int level) {
+  if (handle > ESP_BLE_PWR_TYPE_CONN_HDL8 || level < 0 || linkPower(handle) == level) return;
+  esp_ble_tx_power_set((esp_ble_power_type_t)(ESP_BLE_PWR_TYPE_CONN_HDL0 + handle), (esp_power_level_t)level);
+}
+
 Advertising trialLoop() {
   if (!OTA_TRIALS) return ADV_LEAVE;
   static uint32_t running = 0;   // the number of the transfer whose variant is on, from 1; 0: none
   static int variant = ota::PLAIN;
   static uint32_t got = 0;
   static uint32_t size = 0;
+  static uint32_t receivingSince = 0;  // 0: not yet
+  static bool cut = false;             // the badge asked for the end of the link, and the stack took the request
+  static uint32_t cutTriedAt = 0;      // 0: not yet
+  static uint16_t handle = 0;
+  static int normalPower = -1;         // the level nobody has set
+  static uint16_t clean[ota::NUM_TRIALS] = {};
+  static uint16_t total[ota::NUM_TRIALS] = {};
+  const uint32_t now = millis();
   if (running == 0) {
     if (!updating) return ADV_LEAVE;
     running = trialCount;
     variant = trialNow;
-    got = size = 0;
+    got = size = receivingSince = cutTriedAt = 0;
+    cut = false;
+    longestQuiet = 0;
+    handle = handles[ownerConn % MAX_CONN];
     const int slept = variant == ota::NO_SLEEP ? (int)esp_bt_sleep_disable() : 0;
-    Serial.printf("[ota] trial %u begins: %s (%d)\n", (unsigned)running, ota::trialName((ota::Trial)variant), slept);
+    const int before = linkPower(handle);
+    if (normalPower < 0) normalPower = before;
+    // Every transfer, not only a strong one: the level belongs to the handle and outlives a link
+    setLinkPower(handle, variant == ota::STRONG ? (int)ESP_PWR_LVL_P9 : normalPower);
+    static const char *const HOW[] = { "asked for now", "already set", "asked for early" };
+    Serial.printf("[ota] trial %u begins: %s (%d), parameters %s, LE power level %d to %d on link %u\n", (unsigned)running,
+      ota::trialName((ota::Trial)variant), slept, HOW[trialParameters.load()], before, linkPower(handle), (unsigned)handle);
     return variant == ota::NO_ADVERTISING ? ADV_STOP : ADV_LEAVE;
   }
   if (updating && trialCount == running) {
-    const uint32_t now = receivedNow.load();
-    if (now > got) {
-      got = now;
+    const uint32_t bytes = receivedNow.load();
+    if (bytes > got) {
+      got = bytes;
       size = sizeNow;
+    }
+    if (otaStateNow.load() != ota::RECEIVING) return ADV_LEAVE;
+    if (receivingSince == 0) {
+      receivingSince = now ? now : 1;
+      return ADV_LEAVE;
+    }
+    // A short trial ends with its link, so that the next one begins on a new one. The client starts over by itself (G18).
+    if (got > 0 && (cutTriedAt == 0 || (uint32_t)(now - cutTriedAt) >= 3000) &&
+        ota::cutsTrial(OTA_TRIAL_SECONDS * 1000u, receivingSince, dataAt, now)) {
+      cutTriedAt = now ? now : 1;
+      esp_bd_addr_t phone;
+      portENTER_CRITICAL(&mux);
+      memcpy(phone, addrs[ownerConn % MAX_CONN], 6);
+      portEXIT_CRITICAL(&mux);
+      const esp_err_t r = esp_ble_gap_disconnect(phone);
+      if (r == ESP_OK) cut = true;
+      Serial.printf("[ota] trial %u: %u s are over, the badge ends the link (%d)\n", (unsigned)running,
+        (unsigned)OTA_TRIAL_SECONDS, (int)r);
     }
     return ADV_LEAVE;
   }
   // Over, or the next one has already begun: that one gets its variant in the next round
   const int slept = variant == ota::NO_SLEEP ? (int)esp_bt_sleep_enable() : 0;
-  Serial.printf("[ota] trial %u ended: %s, %s after %u/%u (%d)\n", (unsigned)running, ota::trialName((ota::Trial)variant),
-    size != 0 && got == size ? "complete" : "stopped", (unsigned)got, (unsigned)size, slept);
+  setLinkPower(handle, normalPower);
+  const bool whole = size != 0 && got == size;
+  const bool good = (whole || cut) && longestQuiet < 1000;
+  total[variant]++;
+  if (good) clean[variant]++;
+  Serial.printf("[ota] trial %u ended: %s, %s after %u/%u (%d), longest quiet %u ms\n", (unsigned)running,
+    ota::trialName((ota::Trial)variant), whole ? "complete" : cut ? "time over" : "stopped", (unsigned)got,
+    (unsigned)size, slept, (unsigned)longestQuiet.load());
+  Serial.print("[ota] trials without a silence of 1 s or a lost link:");
+  for (int t = 0; t < ota::NUM_TRIALS; ++t) {
+    if (total[t]) Serial.printf(" %s %u of %u;", ota::trialName((ota::Trial)t), clean[t], total[t]);
+  }
+  Serial.println();
   running = 0;
   return variant == ota::NO_ADVERTISING ? ADV_START : ADV_LEAVE;
 }

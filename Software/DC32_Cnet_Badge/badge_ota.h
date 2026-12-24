@@ -26,8 +26,22 @@ enum Error {
 enum Command { CMD_BEGIN = 0x10, CMD_END = 0x11, CMD_ABORT = 0x12, CMD_CONFIRM = 0x13 };
 
 // What a trial build changes during one transfer (G21); the bit of variant v in the mask is 1 << v.
-enum Trial { PLAIN = 0, STILL_LIGHTS = 1, NO_SLEEP = 2, NO_ADVERTISING = 3, SLOW = 4, NUM_TRIALS = 5 };
+enum Trial { PLAIN = 0, STILL_LIGHTS = 1, NO_SLEEP = 2, NO_ADVERTISING = 3, SLOW = 4, EARLY_PARAMETERS = 5,
+  STRONG = 6, NUM_TRIALS = 7 };
 const uint32_t SLOW_CHUNK_MS = 75;
+// The connection parameters a transfer wants (G15): 15 to 30 ms (units of 1.25 ms), no latency, 6 s (units of 10 ms)
+const uint16_t LINK_MIN_INTERVAL = 12;
+const uint16_t LINK_MAX_INTERVAL = 24;
+const uint16_t LINK_TIMEOUT = 600;
+bool linkIsReady(uint16_t interval, uint16_t latency, uint16_t timeout);
+// EARLY_PARAMETERS: the badge keeps the client waiting after BEGIN until this long after the parameters took effect,
+// but never longer than the limit.
+const uint32_t SETTLE_MS = 500;
+const uint32_t SETTLE_LIMIT_MS = 5000;
+bool waitsForLink(bool ready, uint32_t readyAtMs, uint32_t begunAtMs, uint32_t nowMs);
+// A short trial is over: it had its time and chunks still arrive. A silence goes on until it ends by itself.
+const uint32_t FLOWING_MS = 1000;
+bool cutsTrial(uint32_t limitMs, uint32_t receivingSinceMs, uint32_t lastChunkMs, uint32_t nowMs);
 const char *trialName(Trial t);
 // The variant of the n-th transfer since the start. With PLAIN in the mask every other transfer is plain.
 Trial trialFor(uint32_t mask, uint32_t n);

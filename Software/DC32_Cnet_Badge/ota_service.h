@@ -11,7 +11,7 @@ namespace otasvc {
 // Creates the three characteristics on `service` (before service->start()) and the OTA task.
 void begin(BLEService *service);
 // From BLEServerCallbacks (Bluetooth task): a link came or went.
-void linkUp(uint16_t connId, const uint8_t bda[6]);
+void linkUp(uint16_t connId, const uint8_t bda[6], uint16_t handle);
 void linkDown(uint16_t connId);
 // From loop(): A2DP started or AVRCP playing (G6).
 void setPlaying(bool playing);
@@ -43,6 +43,9 @@ Advertising trialLoop();
 void rssiRead(int8_t rssi);
 // The progress picture (U3/G12): true when it replaces everything else this frame.
 bool picture(uint32_t nowMs, ledfx::Rgb out[ledfx::NUM_LEDS]);
+// GAP event hooks (Bluetooth task), used by trial builds (G21): the link is encrypted; its parameters are known.
+void linkSecure(const uint8_t bda[6]);
+void linkParameters(const uint8_t bda[6], uint16_t interval, uint16_t latency, uint16_t timeout);
 // GAP event hook: advertising start completed (G8 local readiness).
 void advertisingStarted(bool success, uint32_t nowMs);
 // Called every loop(): marks the image valid or rolls it back (G7/G8).

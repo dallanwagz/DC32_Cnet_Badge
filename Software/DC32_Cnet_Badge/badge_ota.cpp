@@ -416,8 +416,24 @@ void Updater::tick(bool playing, uint32_t nowMs, bool calling) {
 }
 
 const char *trialName(Trial t) {
-  static const char *const NAMES[NUM_TRIALS] = { "plain", "still lights", "no modem sleep", "no advertising", "slow" };
+  static const char *const NAMES[NUM_TRIALS] = { "plain", "still lights", "no modem sleep", "no advertising", "slow",
+    "early parameters", "+9 dBm" };
   return t >= PLAIN && t < NUM_TRIALS ? NAMES[t] : "?";
+}
+
+bool linkIsReady(uint16_t interval, uint16_t latency, uint16_t timeout) {
+  return interval >= LINK_MIN_INTERVAL && interval <= LINK_MAX_INTERVAL && latency == 0 && timeout == LINK_TIMEOUT;
+}
+
+bool waitsForLink(bool ready, uint32_t readyAtMs, uint32_t begunAtMs, uint32_t nowMs) {
+  if ((uint32_t)(nowMs - begunAtMs) >= SETTLE_LIMIT_MS) return false;
+  return !ready || (uint32_t)(nowMs - readyAtMs) < SETTLE_MS;
+}
+
+bool cutsTrial(uint32_t limitMs, uint32_t receivingSinceMs, uint32_t lastChunkMs, uint32_t nowMs) {
+  if (limitMs == 0 || (uint32_t)(nowMs - receivingSinceMs) < limitMs) return false;
+  const int32_t quiet = (int32_t)(nowMs - lastChunkMs);   // below 0: it came after the caller read the clock
+  return quiet < (int32_t)FLOWING_MS;
 }
 
 Trial trialFor(uint32_t mask, uint32_t n) {

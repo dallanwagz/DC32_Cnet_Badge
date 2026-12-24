@@ -1198,6 +1198,31 @@ void test_trials() {
     CHECK(ota::trialFor(0x10, n) == ota::SLOW);
     CHECK(ota::trialFor(0x05, n) == (n % 2 ? ota::NO_SLEEP : ota::PLAIN));
     CHECK(ota::trialFor(0x06, n) == (n % 2 ? ota::NO_SLEEP : ota::STILL_LIGHTS));
+    const int pair[4] = { ota::PLAIN, ota::EARLY_PARAMETERS, ota::PLAIN, ota::STRONG };
+    CHECK(ota::trialFor(0x61, n) == pair[n]);
+  }
+  endTest();
+
+  beginTest("G21_OV12_parameters_in_place");
+  CHECK(ota::linkIsReady(24, 0, 600) && ota::linkIsReady(12, 0, 600));
+  CHECK(!ota::linkIsReady(25, 0, 600) && !ota::linkIsReady(11, 0, 600) && !ota::linkIsReady(24, 1, 600) && !ota::linkIsReady(24, 0, 500));
+  const uint32_t starts[2] = { 7000u, 0xFFFFFF00u };
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t t = starts[i];
+    CHECK(ota::waitsForLink(false, 0, t, t) && ota::waitsForLink(false, 0, t, t + 4999u) && !ota::waitsForLink(false, 0, t, t + 5000u));
+    CHECK(ota::waitsForLink(true, t + 100u, t, t + 599u) && !ota::waitsForLink(true, t + 100u, t, t + 600u));
+    CHECK(!ota::waitsForLink(true, t - 500u, t, t));                    // in place before BEGIN: no wait
+    CHECK(ota::waitsForLink(true, t + 4800u, t, t + 4999u) && !ota::waitsForLink(true, t + 4800u, t, t + 5000u));
+  }
+  endTest();
+
+  beginTest("G21_OV13_a_short_trial_ends_only_while_chunks_arrive");
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t t = starts[i];
+    CHECK(!ota::cutsTrial(10000, t, t + 9990u, t + 9999u) && ota::cutsTrial(10000, t, t + 9990u, t + 10000u));
+    CHECK(ota::cutsTrial(10000, t, t + 9001u, t + 10000u) && !ota::cutsTrial(10000, t, t + 9000u, t + 10000u));
+    CHECK(ota::cutsTrial(10000, t, t + 14505u, t + 14500u));            // the chunk came after the clock was read
+    CHECK(!ota::cutsTrial(0, t, t + 90000u, t + 90000u));
   }
   endTest();
 }

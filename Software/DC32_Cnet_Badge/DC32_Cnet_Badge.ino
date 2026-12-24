@@ -328,7 +328,7 @@ void audioStateChanged(esp_a2d_audio_state_t, void *) {
 
 class BadgeServerCallbacks : public BLEServerCallbacks {
 	void onConnect(BLEServer *, esp_ble_gatts_cb_param_t *param) {
-		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda);
+		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda, param->connect.conn_handle);
 		portENTER_CRITICAL(&bleMux);
 		bleConnectPending = true;
 		bleConnectConnId = param->connect.conn_id;
@@ -697,6 +697,10 @@ void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
 		Serial.printf("[ble] conn params: status %d interval %u latency %u timeout %u\n",
 			(int)param->update_conn_params.status, param->update_conn_params.conn_int,
 			param->update_conn_params.latency, param->update_conn_params.timeout);
+		otasvc::linkParameters(param->update_conn_params.bda, param->update_conn_params.conn_int,
+			param->update_conn_params.latency, param->update_conn_params.timeout);
+	} else if (event == ESP_GAP_BLE_AUTH_CMPL_EVT) {
+		if (param->ble_security.auth_cmpl.success) otasvc::linkSecure(param->ble_security.auth_cmpl.bd_addr);
 	} else if (event == ESP_GAP_BLE_READ_RSSI_COMPLETE_EVT) {
 		otasvc::rssiRead(param->read_rssi_cmpl.status == ESP_BT_STATUS_SUCCESS ? param->read_rssi_cmpl.rssi : 127);
 	} else if (event == ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT) {
