@@ -34,7 +34,7 @@ bool withdrawsOffer(bool keysExchanged, int failures);
 // K42: esp_ble_auth_cmpl_t's fail_reason in words (F15)
 const char *failText(uint8_t reason);
 
-// K36..K38: which phone is behind an address
+// K36, K38: which phone is behind an address
 struct Bond {
   uint8_t addr[6];              // what the stack files it under
   bool hasIdentity;
@@ -47,21 +47,51 @@ int bondOf(const Bond *bonds, int count, const uint8_t addr[6], Aes128 aes);  //
 // K36: bond i is an older one of a phone with another bond here. Newest first; `fresh`: just paired, or NULL.
 bool superseded(const Bond *bonds, int count, int i, const uint8_t *fresh);
 
-// K37: phones that asked to pair from scratch. The caller locks.
-class StalePhones {
+// K5, K39: the pairing the window let in, and the offer that goes with it. Bluetooth tasks and loop() use it, each under
+// the lock that also guards the table of links: what poll() sees of the links and of the pairing belongs together.
+class Admission {
 public:
-  static const int MAX = 4;
-  StalePhones() : count_(0) {}
-  bool add(const uint8_t addr[6]);              // false: it was noted already
-  bool remove(const uint8_t addr[6]);
-  int count() const { return count_; }
-  const uint8_t *at(int i) const { return addrs_[i]; }
-  const uint8_t *data() const { return addrs_[0]; }
-  size_t size() const { return (size_t)count_ * 6; }
-  void load(const uint8_t *data, size_t len);
+  Admission() : granted_(false), offered_(false), keys_(false), withdrawn_(false), failures_(0), at_(0) {}
+  bool granted() const { return granted_; }
+  bool offered() const { return offered_; }
+  bool keysCame() const { return keys_; }
+  bool withdrawn() const { return withdrawn_; }
+  uint32_t askedAt() const { return at_; }
+  void windowOpened() { withdrawn_ = failures_ >= 2; }       // two in a row count in the next window too
+  void ask(uint32_t nowMs, bool windowOpen, bool offer);     // a request, and its answer. Its link is in the table.
+  void gotKeys() { keys_ = true; }
+  struct End {
+    bool paired;                                             // a new phone, let in by the window
+    bool wasOffered;
+  };
+  End ended(bool success);                                   // the stack reported the end of the running pairing
+  bool poll(uint32_t nowMs, bool anyLink, uint32_t limitMs); // true: an offered pairing went silent, and is over now
 private:
-  int count_;
-  uint8_t addrs_[MAX][6];
+  void offerFailed();
+  bool granted_, offered_, keys_, withdrawn_;
+  int failures_;
+  uint32_t at_;
+};
+
+// K36, K37, K40: what is to be done about stored bonds, and when. loop() only; the caller keeps the bonds themselves.
+struct CareInputs {
+  bool held;         // an update or "Forget all phones" runs: flash belongs to that
+  bool putBack;      // an LE bond that a failed pairing cost
+  bool paired;       // a phone has just paired
+  bool oldClassic;   // ...and its Classic key is from before
+  bool reload;       // the stack has dropped keys from memory
+  bool pairing;
+  bool anyLeLink;
+  bool classicBusy;  // a Classic link, audio, or a call of the badge
+};
+enum CareStep { CARE_NOTHING, CARE_PUT_BACK, CARE_REPLACE_LE, CARE_REPLACE_CLASSIC, CARE_RELOAD };
+const uint32_t CARE_QUIET_MS = 300;                          // the stack cleans up just after a link has gone
+class BondCare {
+public:
+  BondCare() : busyAt_(0) {}
+  CareStep next(uint32_t nowMs, const CareInputs &in);       // the caller clears an input when that step is done
+private:
+  uint32_t busyAt_;
 };
 
 // K4: what the pinned SDK's bte_appl_cfg holds before the first security call

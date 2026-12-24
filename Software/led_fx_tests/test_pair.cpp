@@ -499,28 +499,59 @@ static void oneBondEach() {
   CHECK(!superseded(none, 2, 0, NULL) && !superseded(none, 2, 1, NULL), "without an identity");
 }
 
-static void stalePhones() {
-  gTest = "KV24 phones that lost their keys";
-  StalePhones s;
-  uint8_t a[6][6];
-  for (int i = 0; i < 6; ++i) memset(a[i], i + 1, 6);
-  CHECK(s.count() == 0 && s.size() == 0, "empty");
-  CHECK(s.add(a[0]) && !s.add(a[0]) && s.count() == 1, "once");
-  s.add(a[1]); s.add(a[2]); s.add(a[3]);
-  CHECK(s.add(a[4]) && s.count() == 4 && memcmp(s.at(0), a[1], 6) == 0 && memcmp(s.at(3), a[4], 6) == 0, "the oldest goes");
-  StalePhones t;
-  t.load(s.data(), s.size());
-  CHECK(t.size() == s.size() && memcmp(t.data(), s.data(), s.size()) == 0, "saved and loaded");
-  CHECK(t.remove(a[2]) && !t.remove(a[2]) && t.count() == 3 && memcmp(t.at(1), a[3], 6) == 0, "removed");
-  t.load(s.data(), 7);
-  CHECK(t.count() == 0, "a wrong length");
-  uint8_t big[30] = {};
-  t.load(big, sizeof(big));
-  CHECK(t.count() == 0, "too long");
+static void admission() {
+  gTest = "KV24 one pairing at a time";
+  Admission a;
+  a.ask(1000, true, true);
+  CHECK(a.granted() && a.offered() && !a.poll(1100, true, 35000), "runs");
+  a.ask(2000, true, false);
+  CHECK(a.offered() && a.askedAt() == 1000, "a second request changes nothing");
+  CHECK(a.poll(36000, true, 35000) && !a.granted() && !a.offered() && !a.withdrawn(), "silent for 35 s");
+  Admission::End e = a.ended(false);
+  CHECK(!e.wasOffered && !e.paired, "its late end is nobody's");
+  a.ask(40000, true, true);
+  e = a.ended(false);
+  CHECK(e.wasOffered && a.withdrawn(), "the second in a row withdraws the offer; the late end did not count");
+  a.windowOpened();
+  CHECK(a.withdrawn(), "in the next window too");
+  a.ask(50000, true, false);
+  a.ended(false);
+  a.windowOpened();
+  CHECK(!a.withdrawn(), "until one without the audio key has failed as well");
+  a.ask(60000, true, true);
+  a.gotKeys();
+  a.ended(false);
+  CHECK(a.withdrawn(), "after the keys: at once");
+  Admission b;
+  b.ask(0xFFFFFF00u, true, true);
+  CHECK(!b.poll(0x100, true, 35000) && b.poll(0x100, false, 35000), "over the clock's end; no link, no pairing");
+  b.ask(1, false, true);
+  CHECK(!b.granted() && !b.offered() && !b.ended(true).paired, "a closed window lets nobody in");
+}
+
+static void bondCare() {
+  gTest = "KV25 when bonds are looked after";
+  for (int m = 0; m < 256; ++m) {
+    const CareInputs in = { (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0, (m & 16) != 0, (m & 32) != 0, (m & 64) != 0, (m & 128) != 0 };
+    BondCare c;
+    const CareStep s = c.next(CARE_QUIET_MS, in);
+    if (in.held) CHECK(s == CARE_NOTHING, "never during an update or a forget");
+    if (in.pairing) CHECK(s == CARE_NOTHING || s == CARE_PUT_BACK, "nothing is deleted while somebody pairs");
+    if (in.classicBusy) CHECK(s != CARE_REPLACE_CLASSIC && s != CARE_RELOAD, "Classic is in use");
+    if (in.anyLeLink) CHECK(s != CARE_RELOAD, "LE is in use");
+    if (!in.held && in.putBack) CHECK(s == CARE_PUT_BACK, "first of all");
+    if (!in.putBack && !in.paired && !in.oldClassic && !in.reload) CHECK(s == CARE_NOTHING, "nothing to do");
+  }
+  BondCare c;
+  CareInputs in = {};
+  in.reload = in.anyLeLink = true;
+  CHECK(c.next(5000, in) == CARE_NOTHING, "a link");
+  in.anyLeLink = false;
+  CHECK(c.next(5000 + CARE_QUIET_MS - 1, in) == CARE_NOTHING && c.next(5000 + CARE_QUIET_MS, in) == CARE_RELOAD, "300 ms after it");
 }
 
 static void failedPairings() {
-  gTest = "KV25 what a failed pairing means";
+  gTest = "KV24 what a failed pairing means";
   CHECK(!withdrawsOffer(false, 1), "nobody answered the question");
   CHECK(withdrawsOffer(false, 2), "twice");
   CHECK(withdrawsOffer(true, 1), "after the keys");
@@ -535,7 +566,8 @@ int main() {
   offer();
   whoAsks();
   oneBondEach();
-  stalePhones();
+  admission();
+  bondCare();
   failedPairings();
   offerEnds();
   value();

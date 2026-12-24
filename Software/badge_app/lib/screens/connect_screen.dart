@@ -281,7 +281,8 @@ class ConnectScreen extends StatelessWidget {
     ('Lights don’t pulse blue?', 'Keep your finger flat on Play for a full three seconds, then let go.'),
     (
       'Pairing keeps failing?',
-      'Open your phone’s Bluetooth settings, choose FONY BITMAN and forget it. Then hold Play and pair again here.',
+      'Open your phone’s Bluetooth settings, choose FONY BITMAN and forget it. Then hold Play and pair again here. '
+          'If it still fails, turn your phone’s Bluetooth off and on, then pair again.',
     ),
     ('Playing music is separate', 'To play music, also pick FONY BITMAN in your phone’s Bluetooth settings.'),
   ];

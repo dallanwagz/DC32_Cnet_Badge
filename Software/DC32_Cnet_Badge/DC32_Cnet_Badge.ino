@@ -949,12 +949,7 @@ void reconnectLoop(uint32_t now) {
 	if (pairsvc::reconnectLoop(now, gate.updating(), phone)) a2dp_sink.connect_to(phone);
 	gate.setCalling(pairsvc::calling());
 	if (!gate.updating() && pairsvc::newAudioPhone(phone)) prefs.putBytes("lastphone", phone, sizeof(phone));  // K26
-	uint8_t stale[pairsvc::STALE_LEN];
-	size_t len;
-	if (!gate.updating() && pairsvc::newStalePhones(stale, &len)) {  // K37
-		if (len == 0) prefs.remove("stale");
-		else prefs.putBytes("stale", stale, len);
-	}
+	pairsvc::bondLoop(now, gate.updating());  // K36, K37, K40
 }
 
 void bleLoop(uint32_t now) {
@@ -1335,8 +1330,7 @@ void setup() {
 	pairsvc::takeOverClassicEvents(ccall_app_gap_callback);
 
 	resumeForget();
-	uint8_t stale[pairsvc::STALE_LEN];
-	pairsvc::startBonds(stale, prefs.isKey("stale") ? prefs.getBytes("stale", stale, sizeof(stale)) : 0);  // SPEC-PAIR K36, K37
+	pairsvc::startBonds();  // SPEC-PAIR K36
 
 	// The BLE control channel comes up after the A2DP sink (I10)
 	startBle();
@@ -1364,7 +1358,7 @@ void loop() {
 	forgetLoop(now);
 	reconnectLoop(now);
 	if (otasvc::restarting()) pairsvc::closeForRestart();  // SPEC-PAIR K33
-	if (pairsvc::loop(now, pairingGate.isOpen(now))) a2dp_sink.set_connectable(true);  // SPEC-PAIR K5, K12
+	if (pairsvc::loop(now)) a2dp_sink.set_connectable(true);  // SPEC-PAIR K5, K12
 	otasvc::setPlaying(isPlaying() || a2dp_sink.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
 	otasvc::healthLoop(now);
 	otasvc::watchLoop(millis());  // SPEC-OTA G19

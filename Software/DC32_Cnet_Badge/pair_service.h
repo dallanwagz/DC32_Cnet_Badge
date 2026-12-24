@@ -44,13 +44,12 @@ bool pageRequested(uint32_t nowMs, uint16_t connId, bool updating, uint8_t out[6
 // After a start: call the last phone (K25). `last`: the recorded one, or NULL. After begin().
 void startReconnect(uint32_t nowMs, const uint8_t last[6]);
 bool reconnectLoop(uint32_t nowMs, bool updating, uint8_t out[6]);  // true: call `out` now
-// K36, K37, in setup() before anybody can connect. `stale`: what newStalePhones() gave last.
-void startBonds(const uint8_t *stale, size_t len);
-const size_t STALE_LEN = pairing::StalePhones::MAX * 6;
-bool newStalePhones(uint8_t out[STALE_LEN], size_t *len);         // true once per change: record them (K37)
+void startBonds();                                                // K36: in setup(), before anybody can connect
+// K36, K37, K40: writes flash, so only with the OTA Gate held; nothing is done while an update runs.
+void bondLoop(uint32_t nowMs, bool updating);
 bool newAudioPhone(uint8_t out[6]);                               // true once per change: record `out` (K26)
 void closeForRestart();                                           // K33: in every turn from DONE to the restart
 // True: make the badge connectable on Classic again (K5, K12)
-bool loop(uint32_t nowMs, bool windowOpen);
+bool loop(uint32_t nowMs);
 
 }  // namespace pairsvc

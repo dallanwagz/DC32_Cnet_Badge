@@ -72,29 +72,43 @@ bool superseded(const Bond *bonds, int count, int i, const uint8_t *fresh) {
   return false;
 }
 
-bool StalePhones::add(const uint8_t addr[6]) {
-  for (int i = 0; i < count_; ++i) {
-    if (memcmp(addrs_[i], addr, 6) == 0) return false;
-  }
-  if (count_ == MAX) memmove(addrs_[0], addrs_[1], (size_t)(--count_) * 6);
-  memcpy(addrs_[count_++], addr, 6);
-  return true;
+void Admission::offerFailed() {
+  if (withdrawsOffer(keys_, ++failures_)) withdrawn_ = true;
 }
 
-bool StalePhones::remove(const uint8_t addr[6]) {
-  for (int i = 0; i < count_; ++i) {
-    if (memcmp(addrs_[i], addr, 6) != 0) continue;
-    for (int j = i + 1; j < count_; ++j) memcpy(addrs_[j - 1], addrs_[j], 6);
-    --count_;
-    return true;
-  }
-  return false;
+void Admission::ask(uint32_t nowMs, bool windowOpen, bool offer) {
+  if (offered_) return;  // a second request during an offered pairing: that one keeps its clock and its protection (K5)
+  if (granted_ && !windowOpen) return;  // somebody else's, refused
+  granted_ = windowOpen;
+  offered_ = windowOpen && offer;
+  keys_ = false;
+  at_ = nowMs;
 }
 
-void StalePhones::load(const uint8_t *data, size_t len) {
-  count_ = 0;
-  if (len % 6 != 0 || len > sizeof(addrs_)) return;
-  for (size_t i = 0; i < len; i += 6) add(data + i);
+Admission::End Admission::ended(bool success) {
+  const End end = { success && granted_, offered_ };
+  if (end.wasOffered && !success) offerFailed();
+  if (granted_ && (success || !end.wasOffered)) failures_ = 0;  // it worked, or it failed without the audio key as well
+  granted_ = offered_ = false;
+  return end;
+}
+
+bool Admission::poll(uint32_t nowMs, bool anyLink, uint32_t limitMs) {
+  const bool silent = offered_ && (!anyLink || (uint32_t)(nowMs - at_) >= limitMs);
+  if (silent) offerFailed();
+  if (silent || !anyLink) granted_ = offered_ = false;
+  return silent;
+}
+
+CareStep BondCare::next(uint32_t nowMs, const CareInputs &in) {
+  if (in.anyLeLink || in.classicBusy || in.pairing) busyAt_ = nowMs;
+  if (in.held) return CARE_NOTHING;
+  if (in.putBack) return CARE_PUT_BACK;
+  if (in.pairing) return CARE_NOTHING;
+  if (in.paired) return CARE_REPLACE_LE;
+  if (in.oldClassic && !in.classicBusy) return CARE_REPLACE_CLASSIC;
+  if (in.reload && (uint32_t)(nowMs - busyAt_) >= CARE_QUIET_MS) return CARE_RELOAD;
+  return CARE_NOTHING;
 }
 
 bool knownSdkConfig(const uint8_t config[SDK_CONFIG_LEN]) {
