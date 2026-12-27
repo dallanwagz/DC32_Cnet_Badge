@@ -331,7 +331,8 @@ void audioStateChanged(esp_a2d_audio_state_t, void *) {
 
 class BadgeServerCallbacks : public BLEServerCallbacks {
 	void onConnect(BLEServer *, esp_ble_gatts_cb_param_t *param) {
-		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda, param->connect.conn_handle);
+		otasvc::linkUp(param->connect.conn_id, param->connect.remote_bda, param->connect.conn_handle,
+			param->connect.conn_params.interval, param->connect.conn_params.latency, param->connect.conn_params.timeout);
 		portENTER_CRITICAL(&bleMux);
 		bleConnectPending = true;
 		bleConnectConnId = param->connect.conn_id;
@@ -345,7 +346,7 @@ class BadgeServerCallbacks : public BLEServerCallbacks {
 		bleDisconnectConnId = param->disconnect.conn_id;
 		portEXIT_CRITICAL(&bleMux);
 		// Never inside the lock: both can wait for another task, and that crashed the badge (SPEC-PAIR K23)
-		otasvc::linkDown(param->disconnect.conn_id);
+		otasvc::linkDown(param->disconnect.conn_id, param->disconnect.reason);
 		Serial.printf("[ble] link %u down, reason 0x%02x\n", param->disconnect.conn_id, (unsigned)param->disconnect.reason);
 	}
 };
@@ -770,7 +771,7 @@ void bleGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
 		Serial.printf("[ble] conn params: status %d interval %u latency %u timeout %u\n",
 			(int)param->update_conn_params.status, param->update_conn_params.conn_int,
 			param->update_conn_params.latency, param->update_conn_params.timeout);
-		otasvc::linkParameters(param->update_conn_params.bda, param->update_conn_params.conn_int,
+		otasvc::linkParameters(param->update_conn_params.bda, param->update_conn_params.status, param->update_conn_params.conn_int,
 			param->update_conn_params.latency, param->update_conn_params.timeout);
 	} else if (event == ESP_GAP_BLE_AUTH_CMPL_EVT) {
 		if (param->ble_security.auth_cmpl.success) otasvc::linkSecure(param->ble_security.auth_cmpl.bd_addr);

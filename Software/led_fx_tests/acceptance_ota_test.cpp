@@ -1191,16 +1191,22 @@ void test_quiet_watch() {
 
 void test_trials() {
   beginTest("G21_OV11_trial_order");
-  const int all[8] = { ota::PLAIN, ota::STILL_LIGHTS, ota::PLAIN, ota::NO_SLEEP, ota::PLAIN, ota::NO_ADVERTISING, ota::PLAIN, ota::SLOW };
-  for (uint32_t n = 0; n < 24; ++n) CHECK(ota::trialFor(0x1F, n) == all[n % 8]);
+  const int turns[4] = { ota::PLAIN, ota::EARLY_PARAMETERS, ota::NO_REQUEST, ota::SETTLED };
+  for (uint32_t n = 0; n < 48; ++n) CHECK(ota::trialFor(0x1A1, n) == turns[(n % 4 + n / 4) % 4]);
+  CHECK(ota::trialFor(0x1A1, 4) == ota::EARLY_PARAMETERS && ota::trialFor(0x1A1, 7) == ota::PLAIN);
+  for (int t = 0; t < ota::NUM_TRIALS; ++t) CHECK(strcmp(ota::trialName((ota::Trial)t), "?") != 0);
+  CHECK(ota::asksEarly(ota::SETTLED) && ota::asksEarly(ota::EARLY_PARAMETERS) && !ota::asksEarly(ota::NO_REQUEST) && !ota::asksEarly(ota::PLAIN));
   for (uint32_t n = 0; n < 4; ++n) {
     CHECK(ota::trialFor(0x01, n) == ota::PLAIN && ota::trialFor(0, n) == ota::PLAIN);
     CHECK(ota::trialFor(0x10, n) == ota::SLOW);
-    CHECK(ota::trialFor(0x05, n) == (n % 2 ? ota::NO_SLEEP : ota::PLAIN));
-    CHECK(ota::trialFor(0x06, n) == (n % 2 ? ota::NO_SLEEP : ota::STILL_LIGHTS));
-    const int pair[4] = { ota::PLAIN, ota::EARLY_PARAMETERS, ota::PLAIN, ota::STRONG };
-    CHECK(ota::trialFor(0x61, n) == pair[n]);
   }
+  endTest();
+
+  beginTest("G21_OV14_age_of_a_link");
+  for (uint32_t t : { 5000u, 0xFFFFF000u }) {
+    CHECK(ota::isYoung(t, t) && ota::isYoung(t, t + 9999u) && !ota::isYoung(t, t + 10000u));
+  }
+  CHECK(ota::SETTLED_MS < ota::HOLD_LIMIT_MS);   // or the hold ends first
   endTest();
 
   beginTest("G21_OV12_parameters_in_place");
