@@ -127,6 +127,7 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 | Fwd/Rwd held 0.8 s, no music | Next/previous idle animation | yes (one action with the row above, "next/previous look") |
 | VUp/VDn | Volume (repeats while held) | yes |
 | Mute | Mute toggle | yes; a hold can be added |
+| **Rwd and Mute held together 10 s** | Forget all phones, without app or computer (below) | **no, fixed in the firmware** |
 
 - **Other actions:** next/previous music mode or idle animation whatever plays, brighter, darker, lights off/on (not saved),
   30 min sleep timer/cancel, nothing.
@@ -134,6 +135,10 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
   With a hold action a tap acts on release, without one at the press. The hold time is 0.8 s, for Play 3 s.
   The 10 ms scan, 30 ms debounce and thresholds are not part of the map.
 - The badge corrects a map that breaks these rules (PM6), and its dispatcher ignores the map for Play's hold.
+- **Way out when no phone can pair or connect (`SPEC-PADS.md` PF, firmware 18):** hold Rwd and Mute together for 10 s, pressed within a second of each other,
+  no other pad touched. A red bar runs out; all white means the badge is forgetting; three white flashes mean done. Letting go early shows amber and changes nothing. Red blinking
+  means refused (an update runs) or not finished (the next start tries again). Then forget FONY BITMAN on the phone, hold Play for 3 s and pair again.
+  It runs the same code as command `02` and goes on after a power cut.
 
 ## 4. Firmware architecture
 
@@ -162,9 +167,9 @@ cd ../tools && ./badgectl.py selftest                     # protocol vectors
 - **Renderer:** deterministic and wrap-safe on time (rules R3, R4), driven only by `render(Inputs)`. The display
   order is D5 in `SPEC-IDLE.md`, first match wins:
 
-  > bonded flash > pairing pulse > link flash > volume/mute/mode overlay > muted > idle animation > music mode
+  > two-pad hold > bonded flash > pairing pulse > link flash > volume/mute/mode overlay > muted > idle animation > music mode
 
-  The OTA progress picture overrides all of these.
+  The OTA progress picture overrides all of these but the two-pad hold.
 - **Settings:** three blobs in Preferences (namespace `ledfx`), saved 2 s after the last change: `settings` (20-byte v2) and
   `settings3` (36-byte v3), which older firmware can still read after a rollback, and `settings4` (48-byte v4, with the pad
   map). On load the older form wins for the fields it has (`SPEC-V3.md` B32, `SPEC-PADS.md` PS3). A stored 16-byte v1 blob still loads.

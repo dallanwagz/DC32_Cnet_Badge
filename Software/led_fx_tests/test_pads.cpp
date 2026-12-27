@@ -318,12 +318,127 @@ static void testOverlays() {
   }
 }
 
+// SPEC-PADS PF
+static pads::HoldStep hold2(pads::ForgetHold &h, uint32_t now, unsigned mask) {
+  bool p[pads::COUNT];
+  for (int i = 0; i < pads::COUNT; ++i) p[i] = (mask >> i) & 1;
+  return h.scan(p, now);
+}
+
+static void testForgetHold() {
+  using namespace pads;
+  const unsigned A = 1u << RWD, B = 1u << MUTE;
+  gTest = "PV7 the hold";
+  for (int order = 0; order < 2; ++order) for (int wrap = 0; wrap < 2; ++wrap) {
+    const uint32_t t0 = wrap ? 0xFFFFF000u : 5000u;
+    const unsigned first = order ? B : A;
+    ForgetHold h;
+    CHECK(hold2(h, t0, first) == HOLD_NONE && !h.takes(RWD) && !h.takes(MUTE), "one pad is nothing");
+    CHECK(hold2(h, t0 + 1000, A | B) == HOLD_STARTED && h.takes(RWD) && h.takes(MUTE) && !h.takes(PLAY), "begins");
+    CHECK(hold2(h, t0 + 10999, A | B) == HOLD_NONE, "9999 ms");
+    CHECK(hold2(h, t0 + 11000, A | B) == HOLD_DONE, "10000 ms");
+    CHECK(hold2(h, t0 + 11010, A | B) == HOLD_NONE && hold2(h, t0 + 40000, A | B) == HOLD_NONE, "once");
+    CHECK(hold2(h, t0 + 40010, A) == HOLD_NONE && h.takes(MUTE) && h.takes(RWD), "the release is taken too");
+    CHECK(hold2(h, t0 + 40020, A) == HOLD_NONE && !h.takes(MUTE) && h.takes(RWD), "and then the pad is free");
+    CHECK(hold2(h, t0 + 40100, A | B) == HOLD_NONE && !h.takes(MUTE), "a pad left over does not count");
+    hold2(h, t0 + 40200, 0);
+    hold2(h, t0 + 40210, 0);
+    CHECK(hold2(h, t0 + 40300, A | B) == HOLD_STARTED, "both anew do");
+    h.stop();
+    CHECK(hold2(h, t0 + 60300, A | B) == HOLD_NONE && h.takes(RWD), "refused: never done, still taken");
+  }
+  ForgetHold late;
+  hold2(late, 100, B);
+  CHECK(hold2(late, 1101, A | B) == HOLD_NONE && !late.takes(RWD), "1001 ms apart");
+  CHECK(hold2(late, 20000, A | B) == HOLD_NONE, "and never after");
+
+  gTest = "PV7 cancelled";
+  for (int i = 0; i < COUNT; ++i) {
+    const bool own = i == RWD || i == MUTE;
+    ForgetHold h;
+    CHECK(hold2(h, 0, A | B) == HOLD_STARTED, "both in one scan");
+    CHECK(hold2(h, 9990, own ? (A | B) & ~(1u << i) : A | B | (1u << i)) == HOLD_CANCELLED, "either released, or another pad");
+    CHECK(h.takes(RWD) && h.takes(MUTE) && (own || !h.takes(i)), "only the two are taken");
+    CHECK(hold2(h, 10000, A | B) == HOLD_NONE && hold2(h, 30000, A | B) == HOLD_NONE, "nothing more");
+    ForgetHold o;
+    if (!own) CHECK((hold2(o, 0, 1u << i), hold2(o, 10, A | B | (1u << i))) == HOLD_NONE, "not with a third pad down");
+  }
+
+  ForgetHold again;
+  hold2(again, 0, A | B);
+  CHECK(hold2(again, 100, A | B | 1u) == HOLD_CANCELLED && hold2(again, 200, A | B) == HOLD_NONE, "the third pad gone: still over");
+  hold2(again, 300, A);
+  hold2(again, 310, A);
+  CHECK(hold2(again, 400, A | B) == HOLD_NONE && hold2(again, 10500, A | B) == HOLD_NONE, "one pad pressed anew is not enough");
+
+  gTest = "PF2 no other pads";
+  bool never = true;
+  for (unsigned mask = 0; mask < 64; ++mask) {
+    if (mask == (A | B)) continue;
+    ForgetHold h;
+    for (uint32_t t = 0; t < 30000; t += 10) if (hold2(h, t, mask) != HOLD_NONE) never = false;
+  }
+  CHECK(never, "only Rwd and Mute alone");
+
+  gTest = "PF6 what the first press ran";
+  Dispatcher d;
+  d.press(MUTE, defaultMap(), 0);
+  d.press(RWD, defaultMap(), 0);
+  CHECK(d.atPress(MUTE) == ACT_MUTE && d.atPress(RWD) == ACT_NONE, "mute at once, Rwd waits");
+}
+
+static void testForgetPictures() {
+  using namespace ledfx;
+  gTest = "PV8 pictures";
+  CHECK(pads::FORGET_HOLD_MS == ledfx::FORGET_HOLD_MS, "one length");
+  const uint32_t t0 = 0xFFFFFF00u;
+  const int at[7] = { 0, 1249, 1250, 8749, 8750, 9999, 20000 }, lit[7] = { 8, 8, 7, 2, 1, 1, 1 };
+  Renderer r(1);
+  Inputs in = {};
+  Rgb o[NUM_LEDS];
+  in.nowMs = t0;
+  r.render(in, o);
+  r.setPairing(true);
+  in.connected = true;  // the link flash
+  r.notify(EVENT_BONDED, t0);
+  r.showForget(FORGET_HOLDING, t0);
+  for (int k = 0; k < 7; ++k) {
+    in.nowMs = t0 + at[k];
+    r.render(in, o);
+    bool good = r.forgetShown();
+    for (int i = 0; i < NUM_LEDS; ++i) good = good && o[i].r == (i < lit[k] ? 160 : 0) && o[i].g == 0 && o[i].b == 0;
+    CHECK(good, "the bar");
+  }
+  const ForgetPicture p[4] = { FORGET_RUNNING, FORGET_DONE, FORGET_CANCELLED, FORGET_REFUSED };
+  const Rgb c[4] = { { 40, 40, 40 }, { 85, 85, 85 }, { 120, 60, 0 }, { 160, 0, 0 } };
+  for (int k = 0; k < 4; ++k) {
+    r.showForget(p[k], t0);
+    bool good = true;
+    for (uint32_t e = 0; e < 1200; e += 10) {
+      in.nowMs = t0 + e;
+      r.render(in, o);
+      const bool on = !(p[k] == FORGET_DONE || p[k] == FORGET_REFUSED) || e % 400 < 200;
+      for (int i = 0; i < NUM_LEDS; ++i) {
+        good = good && o[i].r == (on ? c[k].r : 0) && o[i].g == (on ? c[k].g : 0) && o[i].b == (on ? c[k].b : 0);
+        good = good && o[i].r + o[i].g + o[i].b <= MAX_PIXEL_SUM;
+      }
+    }
+    CHECK(good, "its colour and rhythm");
+    in.nowMs = t0 + 1200;
+    r.render(in, o);
+    CHECK(r.forgetShown() == (p[k] == FORGET_RUNNING), "gone at 1200 ms, except while it runs");
+    CHECK(p[k] == FORGET_RUNNING || (o[0].r == 0 && o[0].g == 0 && o[0].b > 0), "back to the pairing pulse");
+  }
+}
+
 int main() {
   testProtocol();
   testCorrect();
   testReplay();
   testDispatcher();
   testOverlays();
+  testForgetHold();
+  testForgetPictures();
   printf("%d passed, %d failed\n", gPass, gFail);
   return gFail != 0;
 }

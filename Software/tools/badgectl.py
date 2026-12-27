@@ -44,6 +44,7 @@ Pad actions: none, play-pause, next, prev, vol-up, vol-down, mute, next-mode, pr
 next-look, prev-look (the mode while music plays, else the idle animation), brighter, darker, lights (off / on),
 sleep (30 min timer / cancel). vol-up, vol-down, brighter and darker as a tap repeat while the pad is held, so that pad
 has no hold action. Holding Play for 3 s always opens pairing; its tap can be anything that does not repeat.
+Holding Rwd and Mute together for 10 s makes the badge forget all phones, like `forget`, whatever the pads do (firmware 18).
 
 The first time, pair: hold Play on the badge for 3 s (the lights pulse blue), then run any command
 that reads settings; macOS pairs on its own. The protocol is SPEC-BLE.md part P, amended to v2 by

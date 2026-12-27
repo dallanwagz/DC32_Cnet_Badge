@@ -107,6 +107,8 @@ A phone that forgot the badge must be able to pair again, with the audio key, wh
   thread could wait for itself.
 - K44 Whether a pairing runs, whether it was offered the key, and the table of links change under one lock, and loop() decides from one look at all of them. A result counts for the running pairing only if it comes from the address that
   asked, whether or not other addresses have a link: the stack uses one address for the request and for its result (`pairing_bda`).
+- K45 (2026-12-26) "Forget all phones" can also be started on the badge itself: Rwd and Mute held together for 10 s (SPEC-PADS PF). It is K6 and K24 unchanged: the note in flash first, then the links, then the bonds. Both ways check for an
+  update and start under the OTA Gate (K32). It is meant for a phone that cannot get an encrypted link, which 0x02 needs.
 
 ## Protocol
 
@@ -212,6 +214,13 @@ A phone that forgot the badge must be able to pair again, with the audio key, wh
 - K20 (replaced by K29) The separate button "Let the badge call this phone" is gone; 27 is still only sent after a tap.
 - K21 Without bit 8 everything is as before.
 - K22 Losing the link, leaving the app or skipping ends a try. A late answer of an ended try changes nothing.
+
+- K46 (2026-12-26) **Two failed pairings in a row** make the Connect screen say that turning Bluetooth off and on on the phone helps (KH13). It replaces the words of N6, not the buttons; the help sentence stays.
+  - A pairing failed when the app asked for SETTINGS while STATUS showed at least 3 s of pairing window left, and that ended in an error of any kind (a phone reports a failed pairing as an encryption error, a lost link or not at all).
+    Not when Bluetooth was switched off or the app itself ended the attempt.
+  - A refusal with the window closed, or with less than 3 s left, is not one. It neither counts nor starts the count again, and shows its own words ("Hold Play, then try again").
+  - The count starts again when a pairing works, when Bluetooth goes off on the phone (that was the advice) and when another badge is picked. It is not stored.
+  - On an iPhone it says "in Settings": the button in Control Center does not switch Bluetooth off.
 
 ## Vectors
 

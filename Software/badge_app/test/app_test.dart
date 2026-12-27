@@ -102,6 +102,126 @@ void main() {
       expect(find.byType(HomeShell), findsOneWidget);
     });
 
+    group('two failed pairings in a row (SPEC-PAIR K46)', () {
+      const advice = 'Turn\nBluetooth\noff and on.', window = 'Hold Play,\nthen try\nagain.';
+
+      /// Connect with the badge's window open and pairings that fail.
+      Future<FakeBadgeLink> failing(WidgetTester tester, {int pairing = 50, FakePhone? phone}) async {
+        final link = FakeBadgeLink(badges: const <FoundBadge>[badgeA, badgeB], status: status(pairing: pairing))
+          ..refusePairing = true;
+        await pumpApp(tester, link, store: MemoryStore(), phone: phone);
+        await settle(tester, 1000);
+        return link;
+      }
+
+      testWidgets('suggest turning Bluetooth off and on, and a pairing that works ends it', (tester) async {
+        final link = await failing(tester);
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsNothing);
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsOneWidget);
+        expect(find.text('Try again'), findsOneWidget);
+        expect(find.textContaining('off and on, hold Play'), findsOneWidget);
+
+        link.pushStatus(status()); // the window closes: the advice stays, it says to hold Play again
+        await settle(tester);
+        expect(find.text(advice), findsOneWidget);
+        link
+          ..refusePairing = false
+          ..pushStatus(status(pairing: 50));
+        await tapKey(tester, 'pair-button');
+        expect(find.byType(HomeShell), findsOneWidget);
+
+        link
+          ..refusePairing = true
+          ..dropLink();
+        await settle(tester, 3000);
+        expect(find.byType(ConnectScreen), findsOneWidget);
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsNothing, reason: 'the first failure since');
+      });
+
+      testWidgets('an iPhone is sent to Settings', (tester) async {
+        await failing(tester, phone: FakePhone(isAndroid: false));
+        await tapKey(tester, 'pair-button');
+        await tapKey(tester, 'pair-button');
+        expect(find.textContaining('off and on in Settings'), findsOneWidget);
+      });
+
+      for (final pairing in const <int>[0, 2]) {
+        testWidgets('refusals never do, $pairing s of the window left', (tester) async {
+          final link = await failing(tester, pairing: pairing);
+          for (var i = 0; i < 3; i++) {
+            link.pushStatus(status(pairing: pairing));
+            await tapKey(tester, 'pair-button');
+          }
+          await settle(tester, 3000);
+          expect(find.text(advice), findsNothing);
+          expect(find.text(window), pairing == 0 ? findsOneWidget : anything);
+        });
+      }
+
+      testWidgets('a refusal in between shows its own words and does not start the count again', (tester) async {
+        final link = await failing(tester);
+        await tapKey(tester, 'pair-button');
+        await tapKey(tester, 'pair-button');
+        link.pushStatus(status());
+        await tapKey(tester, 'pair-button');
+        expect(find.text(window), findsOneWidget);
+        expect(find.text(advice), findsNothing);
+        link.pushStatus(status(pairing: 50));
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsOneWidget);
+      });
+
+      testWidgets('a link lost while pairing counts', (tester) async {
+        final link = _PairingHangs();
+        await pumpApp(tester, link, store: MemoryStore());
+        await settle(tester, 1000);
+        for (var i = 0; i < 2; i++) {
+          await tapKey(tester, 'pair-button');
+          expect(find.text('Pairing…'), findsOneWidget);
+          link.dropLink();
+          await settle(tester, 3000);
+        }
+        expect(find.text(advice), findsOneWidget);
+        link.finish();
+      });
+
+      testWidgets('switching Bluetooth off starts the count again', (tester) async {
+        final link = await failing(tester);
+        await tapKey(tester, 'pair-button');
+        await tapKey(tester, 'pair-button');
+        link.bluetooth = PhoneBluetooth.off;
+        await settle(tester);
+        expect(find.text('Bluetooth\nis off.'), findsOneWidget);
+        link.bluetooth = PhoneBluetooth.ready;
+        await settle(tester, 3000);
+        expect(find.text(advice), findsNothing);
+        link.pushStatus(status(pairing: 50));
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsNothing);
+      });
+
+      testWidgets('so does picking another badge', (tester) async {
+        await failing(tester);
+        await tapKey(tester, 'pair-button');
+        await tapKey(tester, 'badge-B');
+        await settle(tester);
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsNothing);
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsOneWidget);
+      });
+
+      testWidgets('help keeps its sentence and tells the way out on the badge', (tester) async {
+        await failing(tester);
+        await tapKey(tester, 'help-button');
+        expect(find.textContaining('turn your phone’s Bluetooth off and on'), findsOneWidget);
+        expect(find.textContaining('hold Rewind and Mute together for ten seconds'), findsOneWidget);
+      });
+    });
+
     testWidgets('an unpaired link that drops is opened again, without leaving Connect (M8)', (tester) async {
       final link = _badge(now: status(pairing: 40));
       await pumpApp(tester, link, store: MemoryStore());
@@ -965,4 +1085,21 @@ class _DeafLink extends FakeBadgeLink {
 
   @override
   Future<void> writeCommand(List<int> bytes) async => commandWrites.add(bytes);
+}
+
+/// A phone that never finishes pairing.
+class _PairingHangs extends FakeBadgeLink {
+  _PairingHangs() : super(badges: const <FoundBadge>[badgeA], status: status(pairing: 50));
+
+  @override
+  Future<BadgeSettings> readSettings() => (_reads..add(Completer<BadgeSettings>())).last.future;
+
+  final List<Completer<BadgeSettings>> _reads = <Completer<BadgeSettings>>[];
+
+  /// Answers, far too late, so that no time limit is left running.
+  void finish() {
+    for (final read in _reads) {
+      read.complete(storedSettings);
+    }
+  }
 }

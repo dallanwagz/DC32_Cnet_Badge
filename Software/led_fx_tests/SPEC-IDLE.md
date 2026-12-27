@@ -22,7 +22,7 @@ the idle fields (E12).
   raises them itself when `in.connected` changes between two renders (never on the first render). They use a
   separate slot from R11's overlay, last LINK_FLASH_MS = 1000 ms (expiry observed on every render, like A12), and
   a newer one replaces an older one.
-- D5 Precedence (replaces R8 and C4; first match wins):
+- D5 Precedence (replaces R8 and C4; first match wins; 2026-12-26: the pictures of SPEC-PADS PF8 come before all of these):
   1. EVENT_BONDED overlay active -> every pixel (0, 120, 0).
   2. Pairing open -> PAIRING (C4 0b).
   3. Link flash active -> LINK_UP: every pixel (0, 90, 90); LINK_DOWN: every pixel (0, 0, 120).
