@@ -1202,6 +1202,60 @@ void test_trials() {
   }
   endTest();
 
+  beginTest("G21_OV17_erase_variants");
+  const int kinds[4] = { ota::PLAIN, ota::ERASE_WAITS, ota::ERASED_AHEAD, ota::COLLIDE };
+  for (uint32_t n = 0; n < 48; ++n) CHECK(ota::trialFor(0xE01, n) == kinds[(n % 4 + n / 4) % 4]);
+  const uint32_t pauses[4] = { 0, 5, 10, 20 };
+  for (uint32_t n = 0; n < 12; ++n) CHECK(ota::collidePauseMs(n) == pauses[n % 4]);
+  CHECK(!ota::asksEarly(ota::ERASE_WAITS) && !ota::asksEarly(ota::ERASED_AHEAD) && !ota::asksEarly(ota::COLLIDE));
+  endTest();
+
+  beginTest("G21_OV15_which_chunk_erases");
+  CHECK(ota::sectorErasedBy(0, 505) == 0 && ota::sectorErasedBy(505, 505) == -1 && ota::sectorErasedBy(3535, 505) == -1);
+  CHECK(ota::sectorErasedBy(4040, 505) == 1 && ota::sectorErasedBy(8080, 505) == 2 && ota::sectorErasedBy(40905, 505) == 10);
+  CHECK(ota::sectorErasedBy(3591, 505) == 1 && ota::sectorErasedBy(4096, 505) == 1);
+  {
+    int last = -1;
+    for (uint32_t chunk = 0; chunk < 330; ++chunk) {   // each sector once, in order
+      const int32_t s = ota::sectorErasedBy(chunk * 505, 505);
+      if (s < 0) continue;
+      CHECK(s == last + 1);
+      last = s;
+      if ((s >= 1 && s <= 9) || s == 37) CHECK(chunk % 4 == 0);
+      if (s >= 10 && s <= 18) CHECK(chunk % 4 == 1);
+    }
+    CHECK(last == 40);
+  }
+  endTest();
+
+  beginTest("G22_OV16_wait_for_unsent_packets");
+  {
+    typedef ota::SendWait W;
+    for (int host = 0; host < 2; ++host) {
+      W w;
+      w.look(10, 9);
+      CHECK(w.answer(0) == W::GO && w.unsent() == 0);
+      w.look(host ? 10 : 9, host ? 8 : 9);
+      CHECK(w.unsent() == 1 && w.answer(0) == W::WAIT && w.answer(299) == W::WAIT && w.answer(300) == W::GIVE_UP);
+      CHECK(w.answer(0) == W::GO);                       // lost: it does not hold back the next erase
+      w.look(host ? 10 : 8, host ? 7 : 9);
+      CHECK(w.unsent() == 2 && w.answer(0) == W::WAIT);
+      w.look(10, 9);
+      CHECK(w.answer(0) == W::GO);
+      w.look(9, 9);
+      CHECK(w.answer(0) == W::WAIT && w.answer(300) == W::GIVE_UP && w.answer(0) == W::GO);
+      w.begin();
+      CHECK(w.answer(0) == W::WAIT);
+    }
+    W w;
+    w.look(9, 9);
+    CHECK(w.answer(0) == W::GO);                         // the first look finds one under way and cannot know it
+    w.look(10, 9);
+    w.look(9, 9);
+    CHECK(w.answer(0) == W::WAIT);
+  }
+  endTest();
+
   beginTest("G21_OV14_age_of_a_link");
   for (uint32_t t : { 5000u, 0xFFFFF000u }) {
     CHECK(ota::isYoung(t, t) && ota::isYoung(t, t + 9999u) && !ota::isYoung(t, t + 10000u));

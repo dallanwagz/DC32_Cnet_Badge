@@ -216,7 +216,7 @@ What the serial log of 9 transfers shows (builds 8 to 14, one badge, one iPhone 
   nothing and only reports success (`L2CA_UpdateBleConnParams`). So the update can be the reason for four of the five at most.
 - H15 After a transfer that did not install, the app reads STATUS and SETTINGS on the same link and shows "Reconnecting" until it has them. If a read gets no answer for 8 s it hangs up (reason 0x13) and connects
   again: seen once, 9 s after trial 6, on the link with the lost packets of H13.
-- H16 (2026-12-26, build 17, 81 short trials with audio connected) 9 links died: chunks stopped, nearly always in the middle of a window, nothing more came in, the badge's packets stayed unsent, and 5980 to 6055 ms after the last
+- H16 (2026-12-26, build 17, 81 short trials with audio connected) 9 links died: chunks stopped after the 3rd or 4th of a group of 4 (after the 4th the app's window is full, so it was waiting for a status; see H21), nothing more came in, the badge's packets stayed unsent, and 5980 to 6055 ms after the last
   chunk the link was down with 0x08. So the last packet of any kind came within some 50 ms of the last chunk. All 9 fell silent within 4.0 s of BEGIN and 38 KB; none of the other links did in the rest of its 10 s (evenly spread
   losses would do that 3 times in 10000). Plain 2 of 41, early parameters 4 of 20, +9 dBm 3 of 20: no clear difference.
 - H17 The parameter update is not needed for it: 11 links of build 17 without a transfer and without any logged update were lost with 0x08, 6 of them without a Classic link, 5 of them within 8 s of encryption. (Their timeout was
@@ -225,6 +225,13 @@ What the serial log of 9 transfers shows (builds 8 to 14, one badge, one iPhone 
 - H19 The RSSI is noise unless it is strong: in dead links, where nothing is received, it reads -81 to -100, and -107 in a transfer at 12 KB/s, which no receiver could decode. Only values above about -76 come from a packet of the phone.
 - H20 Trials 43 to 45 are something else: the link was fine (0 unsent, RSSI -63 to -76, status reads answered). In 44 and 45 the app sent exactly one window (8 chunks, 4040 bytes), then waited 3 s for an acknowledgement and got it by
   reading. So no status notification reached the app; in 43 that began in the middle. Trial 46, 69 s later, was normal. Whether the badge had notifications switched off (it sends none then) or the phone lost them is not in the log.
+- H21 (2026-12-26, build 18, 160 trials of 6 s) 68 silences, 67 of them in the group of chunks whose first one began a new flash sector: 67 of 1176 such erases, against 1 of 1495 for an erase on the 2nd to 4th chunk. The run of
+  H16: 9 of 693 against 0 of 1148. The first chunk of a group comes just after a status notification (G2). 4 chunks are 2020 bytes, two groups 4040, a sector 4096: the erase falls on a first chunk in sectors 1 to 9 and again
+  every 36 sectors, 147.7 KB. That is the period of H9, and all 14 drops of builds 11 to 15 with a "received" line fit. So H10 was wrong about flash, and "within 4 s of BEGIN" (H16) was the position of the erase.
+- H22 In every silence of H21 and H16 whose first line came in time, one packet was unsent if the last chunk was the 3rd of its group and two if it was the 4th: the status from just before the erase never left the controller.
+  In one trial the phone was heard again after 5 s; the packets stayed lost (H13).
+- H23 Not proven: that the erase is the cause (no run without it yet), and how. Either the status is on its way through the controller when the flash cache goes off, or the rest of the group arrives during the erase and finds no
+  room. Not explained: sector 2 (0 of 148), and why the same erase killed 1.3 % of the time in one run and 5.7 % in the other.
 
 Rules:
 
@@ -241,6 +248,15 @@ Rules:
   The app starts over 3 times, so one tap is 4 trials; built with --dart-define=OTA_RESTARTS=80 it is 81. After each trial one line counts, for each variant, the clean trials (no silence of 1 s, no lost link) and the links lost with 0x08.
   A "no request" trial whose "begins" line says "already set" ran on a link that had the parameters from before; leave it out.
   A trial build verifies as always but never installs: the commit fails with error 6, the badge keeps its firmware and the next transfer can follow. So it is left over USB only.
+  Bits for H23, all with the parameters asked for at BEGIN:
+  512 erase waits: G22 below. 1024 erased ahead: the first 48 sectors (192 KB) are erased one by one in PREPARING, 10 ms apart, each after the wait of G22, once the parameters have been in place for 500 ms (5 s at most). No erase
+  runs while they are written; later sectors are erased as in plain. 2048 always collide: before every erase the badge sends one more status, waits until the controller has it (20 ms at most), then 0, 5, 10 or 20 ms in turn, and erases.
+  Around the erases the log has, in every trial build: at the first line of a silence, or at the loss if there was none, the last 40 events as "<name> <ms before the last chunk>/<unsent packets>": chunk (its callback ran; with the cache off that is
+  later than its arrival), status (handed to the stack), erase <sector> and done (erase and write finished). At the end of a trial: the erases while data flowed, how many began with unsent packets, and what the waits cost.
+- G22 (PROPOSED, not a rule yet: only trial builds with bit 512 do this; amends G14) Before a chunk that makes the badge erase a sector is written, the OTA task waits until none of the badge's LE packets is under way: none in the
+  host's queues and none in the controller that the phone has not acknowledged. The wait ends after 300 ms at most; then the erase goes ahead, and the packets that were still under way count as lost (H13) until fewer are, so that one
+  lost packet costs one wait and not one per sector. BEGIN forgets them. A lost link ends the wait. Chunks keep arriving into the queue (16 places, the window is 8). Nothing else changes: verify, commit and rollback as before.
+  It becomes a rule if a run shows no losses with it and full transfers confirm that.
 - G18 (amends V3, G4, G9) A link lost before the commit does not end the update. The client closes the link, waits 1 s and connects again, at most 5 times with 15 s each, reads
   SETTINGS (encrypts) and INFO, and then:
   1. END was sent, in this transfer or an earlier one. While INFO says that a transfer still runs, ask again every 0.5 s, 30 s at most: VERIFYING, or RECEIVING with END still in the badge's queue. OTA state DONE: the badge is about to restart; go on with G8.
@@ -285,6 +301,11 @@ Vectors:
   from before the update does not end it. If the link drops again while the error is read, the client connects again, 5 times at most.
 - OV9 Cancel right after END: BEGIN, END, CONFIRM and no ABORT, and the update succeeds; with a bad image it ends with error 7. A drop at END before the commit, then Cancel in the second transfer: ABORT; and Cancel after that one lost its link too, with the badge out of reach: it ends at once.
 - OV11 Mask 0x1A1: plain, early, no request, settled; early, no request, settled, plain; no request, settled, plain, early; settled, plain, early, no request; and again. Mask 1 or 0: always plain. Mask 16: always slow.
+- OV15 Which sector a chunk of 505 bytes makes the badge erase: at 0: 0; at 505 to 3535: none; at 4040: 1; at 8080: 2; at 40905: 10. One that ends exactly at 4096: 1, and the one at 4096: 1 again (as esp_ota_write does). In sectors 1 to 9 it is
+  the 1st chunk of a group of 4, in 10 to 18 the 2nd, in 37 the 1st again.
+- OV16 G22 with 10 places in the controller and 9 in the host. All free: go. One packet in either: wait at 0 and 299 ms, give up at 300 ms. After that the same one packet: go at once; two: wait; none, then one: wait. After BEGIN one: wait. The most
+  places ever seen free count as all.
+- OV17 Mask 0xE01: plain, erase waits, erased ahead, always collide; the next round begins with erase waits. The pauses of "always collide" are 0, 5, 10 and 20 ms in turn.
 - OV14 A link that came up at t is too young at t+9999 and old enough at t+10000, also across the wrap of millis().
 - OV12 Interval 12 to 24, latency 0 and timeout 600 count as in place. In place since t+100: the wait ends at t+600. Never in place: at t+5000. In place 500 ms before BEGIN: no wait.
 - OV13 10 s: no cut at 9999 ms, a cut at 10000 ms if the last chunk is 999 ms old, none if it is 1000 ms old. 0 s: never. All across the wrap of millis().

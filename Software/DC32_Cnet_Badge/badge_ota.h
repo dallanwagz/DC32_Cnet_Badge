@@ -27,7 +27,7 @@ enum Command { CMD_BEGIN = 0x10, CMD_END = 0x11, CMD_ABORT = 0x12, CMD_CONFIRM =
 
 // What a trial build changes during one transfer (G21); the bit of variant v in the mask is 1 << v.
 enum Trial { PLAIN = 0, STILL_LIGHTS = 1, NO_SLEEP = 2, NO_ADVERTISING = 3, SLOW = 4, EARLY_PARAMETERS = 5,
-  STRONG = 6, NO_REQUEST = 7, SETTLED = 8, NUM_TRIALS = 9 };
+  STRONG = 6, NO_REQUEST = 7, SETTLED = 8, ERASE_WAITS = 9, ERASED_AHEAD = 10, COLLIDE = 11, NUM_TRIALS = 12 };
 inline bool asksEarly(Trial t) { return t == EARLY_PARAMETERS || t == SETTLED; }
 const uint32_t SLOW_CHUNK_MS = 75;
 // The connection parameters a transfer wants (G15): 15 to 30 ms (units of 1.25 ms), no latency, 6 s (units of 10 ms)
@@ -43,12 +43,38 @@ bool waitsForLink(bool ready, uint32_t readyAtMs, uint32_t begunAtMs, uint32_t n
 // SETTLED: the data starts when the link is this old (H16: every early loss began before)
 const uint32_t SETTLED_MS = 10000;
 inline bool isYoung(uint32_t upAtMs, uint32_t nowMs) { return (uint32_t)(nowMs - upAtMs) < SETTLED_MS; }
+// ERASED_AHEAD: what is erased before the data starts, and the pause between two sectors
+const uint32_t FLASH_SECTOR = 4096;
+const uint32_t AHEAD_BYTES = 48 * FLASH_SECTOR;
+const uint32_t AHEAD_PAUSE_MS = 10;
+// COLLIDE: the pause between the extra status and the n-th erase
+uint32_t collidePauseMs(uint32_t n);
 // A short trial is over: it had its time and chunks still arrive. A silence goes on until it ends by itself.
 const uint32_t FLOWING_MS = 1000;
 bool cutsTrial(uint32_t limitMs, uint32_t receivingSinceMs, uint32_t lastChunkMs, uint32_t nowMs);
 const char *trialName(Trial t);
 // The variant of the n-th transfer since the start. The variants of the mask take turns; every round begins one later, so that none always follows the same other one.
 Trial trialFor(uint32_t mask, uint32_t n);
+
+// The sector that esp_ota_write (OTA_WITH_SEQUENTIAL_WRITES) erases for this chunk, or -1. A chunk is shorter than a sector.
+int32_t sectorErasedBy(uint32_t offset, size_t len);
+
+// Before an erase: are packets of the badge still under way? (G22, proposed)
+const uint32_t SEND_WAIT_MS = 300;
+class SendWait {
+public:
+  enum Answer { WAIT, GO, GIVE_UP };
+  SendWait() : mostController_(0), mostHost_(0), unsent_(0), lost_(0) {}
+  void begin() { lost_ = 0; }                                    // a new transfer
+  void look(uint16_t freeInController, uint16_t freeInHost);     // the most ever seen free is all there is
+  Answer answer(uint32_t waitedMs);
+  uint32_t unsent() const { return unsent_; }
+private:
+  uint16_t mostController_;
+  uint16_t mostHost_;
+  uint32_t unsent_;
+  uint32_t lost_;      // given up: they do not hold back an erase again
+};
 
 // FIPS 180-4 SHA-256.
 class Sha256 {

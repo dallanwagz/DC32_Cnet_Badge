@@ -8,6 +8,7 @@
 #include <string.h>
 #include "esp_bt.h"
 #include "esp_ota_ops.h"
+#include "esp_timer.h"
 #include "esp_partition.h"
 #include "esp_gap_ble_api.h"
 #include "esp_gatt_common_api.h"
@@ -52,6 +53,11 @@ const uint32_t CONFIRM_DEADLINE_MS = 600000; // G8: no CONFIRM by then -> roll b
 const int QUEUE_DEPTH = 16;                  // G2
 const int MAX_CONN = 8;                      // conn_id slots for the generation table
 
+// What a trial build does before and after an erase (G21, G22); defined below
+void beforeErase(uint32_t sector, bool ahead);
+void afterErase();
+bool erasesAhead();
+
 // ESP-IDF flash calls behind badge_ota's interface. Only the OTA task uses it.
 class EspOtaFlash : public ota::OtaFlash {
 public:
@@ -63,12 +69,27 @@ public:
   int begin(uint32_t size) override {
     target_ = esp_ota_get_next_update_partition(NULL);
     if (target_ == NULL || target_ == esp_ota_get_running_partition() || size > target_->size) return 1;
+    written_ = ahead_ = 0;
+    if (erasesAhead()) return beginErased(size);
     // Erase each sector just before it is written instead of the whole image up front: a multi-second erase
     // starves Bluetooth and the phone drops the link (G14, found on the badge).
     return esp_ota_begin(target_, OTA_WITH_SEQUENTIAL_WRITES, &handle_) == ESP_OK ? 0 : 1;
   }
   int write(const uint8_t *data, size_t len) override {
-    return esp_ota_write(handle_, data, len) == ESP_OK ? 0 : 1;
+    if (!OTA_TRIALS) return esp_ota_write(handle_, data, len) == ESP_OK ? 0 : 1;
+    const int32_t sector = ota::sectorErasedBy(written_, len);
+    const uint32_t at = (uint32_t)sector * ota::FLASH_SECTOR;
+    const bool erases = sector >= 0 && at >= ahead_;
+    if (erases) {
+      beforeErase((uint32_t)sector, false);
+      // After beginErased() esp_ota_write erases nothing by itself
+      if (ahead_ && at < target_->size && esp_partition_erase_range(target_, at, ota::FLASH_SECTOR) != ESP_OK) return 1;
+    }
+    const esp_err_t r = esp_ota_write(handle_, data, len);
+    if (erases) afterErase();
+    if (r != ESP_OK) return 1;
+    written_ += len;
+    return 0;
   }
   int end() override {
     esp_err_t r = esp_ota_end(handle_);
@@ -84,6 +105,26 @@ public:
   }
   void abort() override { esp_ota_abort(handle_); }
 private:
+  // ERASED_AHEAD (G21): with a size, esp_ota_begin erases it at once and esp_ota_write never does. So one sector here,
+  // and the others one by one, or Bluetooth starves (G14).
+  int beginErased(uint32_t size) {
+    const uint32_t end = size < ota::AHEAD_BYTES ? size : ota::AHEAD_BYTES;
+    for (uint32_t at = 0; at < end; at += ota::FLASH_SECTOR) {
+      beforeErase(at / ota::FLASH_SECTOR, true);
+      const esp_err_t r = at == 0 ? esp_ota_begin(target_, ota::FLASH_SECTOR, &handle_) :
+        esp_partition_erase_range(target_, at, ota::FLASH_SECTOR);
+      afterErase();
+      if (r != ESP_OK) {
+        if (at) esp_ota_abort(handle_);
+        return 1;
+      }
+      ahead_ = at + ota::FLASH_SECTOR;
+      vTaskDelay(pdMS_TO_TICKS(ota::AHEAD_PAUSE_MS));
+    }
+    return 0;
+  }
+  uint32_t written_ = 0;
+  uint32_t ahead_ = 0;       // bytes erased before the data started
   const esp_partition_t *target_ = NULL;
   esp_ota_handle_t handle_ = 0;
 };
@@ -201,6 +242,129 @@ void printMoments() {
   }
 }
 
+// The last events around the erases (G21), printed by loop() in a silence
+enum BeatKind : uint8_t { CHUNK, STATUS, ERASE, ERASE_DONE };
+struct Beat { uint32_t us; BeatKind kind; uint8_t unsent; uint16_t sector; };
+const uint32_t MAX_BEATS = 40;
+Beat beats[MAX_BEATS];                         // guarded by mux, like the counter
+uint32_t beatsIn = 0;
+std::atomic<uint16_t> mostFree(0);
+
+// The badge's LE packets that the phone has not acknowledged. One aligned 16-bit read, so any task may ask; packets that the
+// host still holds are not in it.
+uint32_t unsentNow() {
+  const uint16_t free = esp_ble_get_sendable_packets_num();
+  uint16_t most = mostFree.load();
+  while (free > most && !mostFree.compare_exchange_weak(most, free)) {}  // two tasks ask
+  return free < most ? most - free : 0;
+}
+
+void beat(BeatKind kind, uint32_t sector = 0) {
+  if (!OTA_TRIALS) return;
+  const Beat b = { (uint32_t)esp_timer_get_time(), kind, (uint8_t)unsentNow(), (uint16_t)sector };
+  portENTER_CRITICAL(&mux);
+  beats[beatsIn++ % MAX_BEATS] = b;
+  portEXIT_CRITICAL(&mux);
+}
+
+void printBeats() {
+  static Beat copy[MAX_BEATS];
+  portENTER_CRITICAL(&mux);
+  const uint32_t n = beatsIn < MAX_BEATS ? beatsIn : MAX_BEATS;
+  for (uint32_t i = 0; i < n; ++i) copy[i] = beats[(beatsIn - n + i) % MAX_BEATS];
+  portEXIT_CRITICAL(&mux);
+  uint32_t zero = n ? copy[n - 1].us : 0;
+  for (uint32_t i = 0; i < n; ++i) if (copy[i].kind == CHUNK) zero = copy[i].us;
+  static const char *const NAMES[] = { "chunk", "status", "erase", "done" };
+  char line[240];
+  int at = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const Beat &b = copy[i];
+    if (at == 0) at = snprintf(line, sizeof(line), "[beat]");
+    at += snprintf(line + at, sizeof(line) - at, " %s", NAMES[b.kind]);
+    if (b.kind == ERASE) at += snprintf(line + at, sizeof(line) - at, " %u", (unsigned)b.sector);
+    at += snprintf(line + at, sizeof(line) - at, " %.1f/%u;", (int32_t)(b.us - zero) / 1000.0, (unsigned)b.unsent);
+    if (i % 8 == 7 || i + 1 == n) {
+      Serial.printf("%s\n", line);
+      at = 0;
+    }
+  }
+}
+
+// G22 (proposed). In Bluedroid's own task, which owns both numbers
+std::atomic<uint16_t> freeInController(0);
+std::atomic<uint16_t> freeInHost(0);
+std::atomic<uint32_t> sendLooks(0);
+void lookAtSends(void *) {
+  const uint16_t conn = ownerConn;
+  portENTER_CRITICAL(&mux);
+  const bool up = linkIsUp[conn % MAX_CONN];
+  portEXIT_CRITICAL(&mux);
+  freeInController = esp_ble_get_sendable_packets_num();
+  if (up) freeInHost = esp_ble_get_cur_sendable_packets_num(conn);  // it counts what waits in the host's queues
+  sendLooks++;
+}
+
+ota::SendWait sendWait;                        // OTA task only
+uint32_t pausedMs = 0;                         // OTA task only: how long the last chunk was held back on purpose
+
+bool lookForSends() {
+  const uint32_t before = sendLooks;
+  if (!runInBluetooth(lookAtSends)) return false;
+  for (int i = 0; sendLooks == before; ++i) {
+    if (i == 20) return false;
+    vTaskDelay(1);
+  }
+  sendWait.look(freeInController, freeInHost);
+  return true;
+}
+
+ota::SendWait::Answer waitForSends() {
+  const uint32_t since = millis();
+  for (;;) {
+    const bool known = lookForSends();
+    const uint32_t waited = millis() - since;
+    if (droppedInTransfer) return ota::SendWait::GO;
+    if (known || waited >= ota::SEND_WAIT_MS) {
+      const ota::SendWait::Answer a = sendWait.answer(waited);
+      if (a != ota::SendWait::WAIT) return a;
+    }
+    vTaskDelay(1);
+  }
+}
+
+// Of the running transfer, for the line at its end (G21)
+std::atomic<uint32_t> erases(0), erasesUnsent(0), waitTotalMs(0), waitMostMs(0), waitsGivenUp(0);
+
+bool erasesAhead() { return OTA_TRIALS && trialNow == ota::ERASED_AHEAD; }
+
+void publishStatus(bool notify);
+
+void beforeErase(uint32_t sector, bool ahead) {
+  if (!OTA_TRIALS) return;
+  const uint32_t since = millis();
+  if (ahead || trialNow == ota::ERASE_WAITS) {
+    const bool gaveUp = waitForSends() == ota::SendWait::GIVE_UP;
+    const uint32_t waited = millis() - since;
+    waitTotalMs += waited;
+    if (waited > waitMostMs) waitMostMs = waited;
+    if (gaveUp) waitsGivenUp++;
+  } else if (trialNow == ota::COLLIDE) {
+    const uint32_t before = unsentNow();
+    publishStatus(true);
+    for (int i = 0; i < 20 && unsentNow() <= before; ++i) vTaskDelay(1);
+    vTaskDelay(pdMS_TO_TICKS(ota::collidePauseMs(sector + trialCount)));
+  }
+  pausedMs = millis() - since;
+  if (!ahead) {
+    erases++;
+    if (unsentNow()) erasesUnsent++;
+  }
+  beat(ERASE, sector);
+}
+
+void afterErase() { beat(ERASE_DONE); }
+
 esp_err_t askForParameters(uint16_t connId, const uint8_t bda[6]) {
   esp_ble_conn_update_params_t p;
   memcpy(p.bda, bda, 6);
@@ -258,6 +422,7 @@ void publishStatus(bool notify) {
   if (notify && controlChar != NULL) {
     controlChar->setValue(buf, ota::STATUS_LEN);
     controlChar->notify();
+    beat(STATUS);
   }
 }
 
@@ -286,12 +451,20 @@ void otaTask(void *) {
             downReason = 0;
             begunAt = now;
             trialCount++;
+            erases = erasesUnsent = waitTotalMs = waitMostMs = waitsGivenUp = 0;
+            portENTER_CRITICAL(&mux);
+            beatsIn = 0;
+            portEXIT_CRITICAL(&mux);
           }
           updating = true;
         }
         xSemaphoreGive(gate);
         if (!wasActive && updater.active() && calling) Serial.println("[ota] waits for the end of a call");
         if (!wasActive && updater.active()) {
+          if (OTA_TRIALS) {  // G22; may take 20 ms, so not inside the gate
+            sendWait.begin();
+            lookForSends();
+          }
           // G15: a long supervision timeout and a steady interval for the transfer, so short stalls while
           // flash is written do not drop the link (Apple's limits: interval >= 15 ms, timeout <= 6 s).
           uint8_t phone[6];
@@ -308,8 +481,9 @@ void otaTask(void *) {
         }
       }
       else if (req.kind == REQ_DATA) {
+        pausedMs = 0;
         updater.data(link, req.buf, req.len, now);
-        const uint32_t took = millis() - now;
+        const uint32_t took = millis() - now - pausedMs;
         if (took > flashWorstMs.load()) flashWorstMs = took;
         if (OTA_TRIALS && trialNow == ota::SLOW) vTaskDelay(pdMS_TO_TICKS(ota::SLOW_CHUNK_MS));
       }
@@ -327,6 +501,10 @@ void otaTask(void *) {
       const int link = ownerConn % MAX_CONN;
       holds = holds || ota::waitsForLink(linkReady[link], linkReadyAt[link], begunAt, millis()) ||
         (trialNow == ota::SETTLED && ota::isYoung(linkUpAt[link], millis()));
+    }
+    if (erasesAhead() && updater.active()) {  // a calm link before the erases, and PREPARING published before they block this task
+      const int link = ownerConn % MAX_CONN;
+      holds = holds || (uint32_t)(millis() - begunAt) < 100 || ota::waitsForLink(linkReady[link], linkReadyAt[link], begunAt, millis());
     }
     updater.tick(playing.load(), millis(), holds);
     if (!updater.active()) updating = false;
@@ -403,6 +581,7 @@ class ControlCallbacks : public BLECharacteristicCallbacks {
 class DataCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr, esp_ble_gatts_cb_param_t *param) override {
     dataAt = millis();
+    beat(CHUNK);
     std::string v = chr->getValue();
     enqueue(REQ_DATA, param->write.conn_id, (const uint8_t *)v.data(), v.size());
   }
@@ -554,6 +733,7 @@ void watchLoop(uint32_t nowMs) {
   static uint32_t readsBefore = 0;
   static uint32_t askedAt = 0;
   static uint32_t lookedAt = 0;
+  static bool beatsShown = false;
   const uint8_t state = otaStateNow.load();
   if (!watching) {
     if (state != ota::RECEIVING) over = droppedInTransfer = false;
@@ -567,6 +747,7 @@ void watchLoop(uint32_t nowMs) {
     askedAt = nowMs - RSSI_EVERY_MS;
     rssiNow = NO_RSSI;
     flashWorstMs = queueMost = probes = 0;
+    beatsShown = false;
   }
   const bool dropped = droppedInTransfer.load();
   const bool ended = state != ota::RECEIVING;
@@ -583,6 +764,8 @@ void watchLoop(uint32_t nowMs) {
         (unsigned)probes.load(), (unsigned)(readCount - readsBefore), (unsigned)uxQueueMessagesWaiting(queue),
         stackEncrypted.load(), (unsigned)stackUnsent.load(), (unsigned)(millis() - stackAt.load()), rssiNow.load(), (unsigned)(millis() - rssiAt.load()));
       if (OTA_TRIALS) Serial.printf("[link] status notifications are %s\n", statusCccd && statusCccd->getNotifications() ? "on" : "OFF");
+      if (OTA_TRIALS && !beatsShown) printBeats();
+      beatsShown = true;
       probeWanted = true;
     }
     if (quiet || (uint32_t)(nowMs - askedAt) >= RSSI_EVERY_MS) {
@@ -597,6 +780,7 @@ void watchLoop(uint32_t nowMs) {
   }
   watching = false;
   over = true;
+  if (OTA_TRIALS && dropped && !beatsShown && downReason == 0x08) printBeats();
   Serial.printf("[ota] transfer %s: ", dropped ? "lost its link" : "ended");
   if (dropped) Serial.printf("last chunk %u ms before, ", (unsigned)(droppedAt - watch.lastMs()));
   Serial.printf("longest quiet %u ms, %u probes, %u status reads, encrypted %d, %u packets unsent, longest flash write %u ms, "
@@ -687,6 +871,9 @@ Advertising trialLoop() {
   Serial.printf("[ota] trial %u ended: %s, %s after %u/%u (%d), longest quiet %u ms\n", (unsigned)running,
     ota::trialName((ota::Trial)variant), whole ? "complete" : cut && !died ? "time over" : "stopped", (unsigned)got,
     (unsigned)size, slept, (unsigned)longestQuiet.load());
+  Serial.printf("[ota] trial %u erases: %u with data, %u of them with unsent packets; waited %u ms in all, %u ms at most, %u given up\n",
+    (unsigned)running, (unsigned)erases.load(), (unsigned)erasesUnsent.load(), (unsigned)waitTotalMs.load(), (unsigned)waitMostMs.load(),
+    (unsigned)waitsGivenUp.load());
   char line[320];  // in one piece, or lines of other tasks land in it
   int n = snprintf(line, sizeof(line), "[ota] trials clean:");
   for (int t = 0; t < ota::NUM_TRIALS; ++t) {
