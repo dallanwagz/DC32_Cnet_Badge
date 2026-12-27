@@ -65,8 +65,9 @@ class SendWait {
 public:
   enum Answer { WAIT, GO, GIVE_UP };
   SendWait() : mostController_(0), mostHost_(0), unsent_(0), lost_(0) {}
-  void begin() { lost_ = 0; }                                    // a new transfer
-  void look(uint16_t freeInController, uint16_t freeInHost);     // the most ever seen free is all there is
+  // A new transfer. The host's number starts over: Bluedroid never gives back the place of a notification whose link went away.
+  void begin() { lost_ = 0; mostHost_ = 0; }
+  void look(uint16_t freeInController, uint16_t freeInHost);     // the most seen free is all there is
   Answer answer(uint32_t waitedMs);
   uint32_t unsent() const { return unsent_; }
 private:

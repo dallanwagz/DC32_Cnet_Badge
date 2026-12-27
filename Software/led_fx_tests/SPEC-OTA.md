@@ -255,7 +255,9 @@ Rules:
   later than its arrival), status (handed to the stack), erase <sector> and done (erase and write finished). At the end of a trial: the erases while data flowed, how many began with unsent packets, and what the waits cost.
 - G22 (PROPOSED, not a rule yet: only trial builds with bit 512 do this; amends G14) Before a chunk that makes the badge erase a sector is written, the OTA task waits until none of the badge's LE packets is under way: none in the
   host's queues and none in the controller that the phone has not acknowledged. The wait ends after 300 ms at most; then the erase goes ahead, and the packets that were still under way count as lost (H13) until fewer are, so that one
-  lost packet costs one wait and not one per sector. BEGIN forgets them. A lost link ends the wait. Chunks keep arriving into the queue (16 places, the window is 8). Nothing else changes: verify, commit and rollback as before.
+  lost packet costs one wait and not one per sector. BEGIN forgets them. "Under way" means fewer free places than the most seen: for the controller since the start of the badge, for the host since BEGIN. The host's number has to be
+  taken anew: Bluedroid counts a notification that is still queued when its link goes away as queued until the next restart, and every later transfer then waited 300 ms for a packet that did not exist (run of 2026-12-27: exactly one
+  wait given up in every such trial from the 5th on, after the restart from the 12th). So a packet that the host already holds at BEGIN is noticed only once a place has become free. A lost link ends the wait. Chunks keep arriving into the queue (16 places, the window is 8). Nothing else changes: verify, commit and rollback as before.
   It becomes a rule if a run shows no losses with it and full transfers confirm that.
 - G18 (amends V3, G4, G9) A link lost before the commit does not end the update. The client closes the link, waits 1 s and connects again, at most 5 times with 15 s each, reads
   SETTINGS (encrypts) and INFO, and then:
@@ -303,8 +305,8 @@ Vectors:
 - OV11 Mask 0x1A1: plain, early, no request, settled; early, no request, settled, plain; no request, settled, plain, early; settled, plain, early, no request; and again. Mask 1 or 0: always plain. Mask 16: always slow.
 - OV15 Which sector a chunk of 505 bytes makes the badge erase: at 0: 0; at 505 to 3535: none; at 4040: 1; at 8080: 2; at 40905: 10. One that ends exactly at 4096: 1, and the one at 4096: 1 again (as esp_ota_write does). In sectors 1 to 9 it is
   the 1st chunk of a group of 4, in 10 to 18 the 2nd, in 37 the 1st again.
-- OV16 G22 with 10 places in the controller and 9 in the host. All free: go. One packet in either: wait at 0 and 299 ms, give up at 300 ms. After that the same one packet: go at once; two: wait; none, then one: wait. After BEGIN one: wait. The most
-  places ever seen free count as all.
+- OV16 G22 with 10 places in the controller and 9 in the host. All free: go. One packet in either: wait at 0 and 299 ms, give up at 300 ms. After that the same one packet: go at once; two: wait; none, then one: wait. The most
+  places seen free count as all: after BEGIN one packet in the controller: wait; 8 places in the host: go, and 7 after that: wait.
 - OV17 Mask 0xE01: plain, erase waits, erased ahead, always collide; the next round begins with erase waits. The pauses of "always collide" are 0, 5, 10 and 20 ms in turn.
 - OV14 A link that came up at t is too young at t+9999 and old enough at t+10000, also across the wrap of millis().
 - OV12 Interval 12 to 24, latency 0 and timeout 600 count as in place. In place since t+100: the wait ends at t+600. Never in place: at t+5000. In place 500 ms before BEGIN: no wait.

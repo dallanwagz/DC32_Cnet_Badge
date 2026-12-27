@@ -1245,6 +1245,24 @@ void test_trials() {
       w.look(9, 9);
       CHECK(w.answer(0) == W::WAIT && w.answer(300) == W::GIVE_UP && w.answer(0) == W::GO);
       w.begin();
+      w.look(9, 9);                                      // the controller's places are known since the start
+      CHECK(w.answer(0) == W::WAIT);
+    }
+    {
+      W w;                                               // the host lost a place with the last link: no packet, no wait
+      w.look(10, 9);
+      w.begin();
+      w.look(10, 8);
+      CHECK(w.unsent() == 0 && w.answer(0) == W::GO);
+      w.look(10, 7);
+      CHECK(w.unsent() == 1 && w.answer(0) == W::WAIT);
+      w.look(10, 8);
+      CHECK(w.answer(0) == W::GO);
+      w.begin();
+      w.look(10, 7);                                     // one is queued at BEGIN: noticed once a place was free
+      CHECK(w.answer(0) == W::GO);
+      w.look(10, 8);
+      w.look(10, 7);
       CHECK(w.answer(0) == W::WAIT);
     }
     W w;
