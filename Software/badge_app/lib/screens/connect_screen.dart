@@ -50,7 +50,15 @@ class ConnectScreen extends StatelessWidget {
           ? ('Found it', 'Welcome\nback.', 'Connecting to your badge.')
           : (_step, 'Say yes on\nyour phone.', 'If your phone asks to pair with Fony Bitman, tap Pair.');
     }
-    if (controller.stage == ConnectStage.refused && controller.pairingSeconds == 0) {
+    if (controller.stage == ConnectStage.stuck) {
+      return (
+        'Not paired',
+        'Turn\nBluetooth\noff and on.',
+        'Your phone didn’t finish pairing. Turn Bluetooth off and on'
+            '${controller.access.port.isAndroid ? '' : ' in Settings'}, hold Play for three seconds and try again.',
+      );
+    }
+    if (controller.windowClosed) {
       return (
         'Not paired',
         'Hold Play,\nthen try\nagain.',
@@ -209,7 +217,7 @@ class ConnectScreen extends StatelessWidget {
     if (controller.bluetoothProblem case final problem?) return _problem(context, problem);
     final found = controller.found;
     final pairing = controller.stage == ConnectStage.pairing;
-    final retry = controller.stage == ConnectStage.refused;
+    final retry = controller.stage == ConnectStage.refused || controller.stage == ConnectStage.stuck;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: <Widget>[
       const Eyebrow('Nearby'),
       const SizedBox(height: 14),
@@ -283,6 +291,12 @@ class ConnectScreen extends StatelessWidget {
       'Pairing keeps failing?',
       'Open your phone’s Bluetooth settings, choose FONY BITMAN and forget it. Then hold Play and pair again here. '
           'If it still fails, turn your phone’s Bluetooth off and on, then pair again.',
+    ),
+    (
+      'Nothing else helps?',
+      'Make the badge forget every phone: hold Rewind and Mute together for ten seconds, until the red lights have run '
+          'out and turn white. After three white flashes, forget FONY BITMAN on your phone, hold Play and pair again. '
+          'This needs badge version 18 or newer.',
     ),
     ('Playing music is separate', 'To play music, also pick FONY BITMAN in your phone’s Bluetooth settings.'),
   ];

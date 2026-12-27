@@ -64,6 +64,40 @@ PADS, INFO, the OTA characteristics, the commands and the mode numbers do not ch
 - PM13 Actions run in loop() at the moment of the scan, as before. The dispatcher (`badge_pads.h`) is pure: press, still held,
   release in; at most one action out. Commands from the app use the same functions as the actions.
 
+## PF. Rewind and Mute held together: forget all phones (2026-12-26; amends PM12, PM13 and PMA6)
+
+The way out when no phone has a working link: it needs neither app, computer nor USB. The owner said yes to it after PR 23.
+
+- PF1 **Rwd and Mute held together for 10 s** start "Forget all phones", the same as command 0x02 (SPEC-PAIR K6, K24). Only this gesture deletes anything; PM12 and PMA6 stay true for every action of the map.
+- PF2 Why these two. They are 64 mm apart with three pads between them, so no finger, thumb or slip reaches both. **Play has no part in it**, although it is even further from Mute: holding Play for 3 s is how
+  people pair, and if Mute read low by itself (PM12), holding Play too long would forget every phone. Fwd and Rwd together, or VUp and Mute, are neighbours. No gesture uses two pads otherwise.
+- PF3 Why 10 s: more than three times the longest other hold (Play, 3 s), twelve times that of the other pads, and long enough to see the lights and let go.
+- PF4 It begins at the debounced press of the second pad, if the first was pressed at most 1000 ms before, no other pad is pressed, and neither pad is left over from an earlier try (PF6). So a pad that reads low for good
+  cannot be one of the two by accident. It ends without effect when either pad is released or any other pad is pressed: a hand laid on the board, water or a bag press more than two.
+  *Cost:* while a third pad is stuck low the gesture does not work. USB remains.
+- PF5 **It is not in the map** and has no action number. It looks at pads, not at what they do, so no map, app, preset or reset can move or block it. The thresholds are settings as before.
+- PF6 While it runs, and after it until each of the two is released, these two pads do nothing else: no action at the second press, no repeat, hold or tap. The first pad's press came before and has run as always (PM7); if it was
+  mute on or off, that is undone, so nobody pairs again with a muted badge. A look changed by Rwd's 0.8 s hold before the second press stays. The other pads, Play's hold included, never notice anything (PM5).
+- PF7 Refused while a firmware update runs or the badge is about to restart after one (as G6), at the start and again at the end of the 10 s. The end looks and starts under the OTA Gate (SPEC-PAIR K32); so does command 0x02 now.
+  While a forget runs, the gesture does not begin. Should command 0x02 start one during the 10 s, there is still only one forget. At the end of the hold:
+  - it still runs: RUNNING, then its end;
+  - it ended meanwhile and no bond is left: DONE at once, nothing is started; if it could not remove a bond: REFUSED at once, nothing is started (K24 tries again);
+  - it removed every bond, but a phone has paired since: that phone was not part of it, so the hold starts a forget as usual.
+
+  (Amended after the review of PR 24: a forget that ended during the hold was not remembered, and the hold started a second one.)
+- PF8 Lights, drawn by the renderer, above everything in D5, above the update's picture, and also when the lights are switched off (PM9), asleep or fading. Brightness counts (C2). All sums are at most 255 (R1).
+  | picture | when | pixels |
+  |---|---|---|
+  | HOLDING | the 10 s | red (160, 0, 0) on the lowest n, n = 8 - 8 * e / 10000, never below 1: a bar that runs out |
+  | RUNNING | the 10 s are over, the badge forgets (up to some 20 s) | all white (40, 40, 40) |
+  | DONE | no bond is left | all white (85, 85, 85), 200 ms on, 200 ms off, for 1200 ms |
+  | CANCELLED | let go too early, or a third pad | all amber (120, 60, 0) for 1200 ms, steady |
+  | REFUSED | PF7, or some bond could not be removed (the next start tries again, K24) | all red (160, 0, 0), blinking like DONE |
+
+  e = ms since the picture was asked for. A new picture replaces the old one. RUNNING and DONE are only shown after this gesture, not for 0x02 alone or a forget that goes on after a restart.
+- PF9 Everything happens in loop(): the scan, the gesture (`badge_pads.h`, pure), the lights and the start. No callback is involved. Protocol, settings and capabilities do not change.
+- PF10 After it the pairing window is not opened: Play stays the only way to let a phone in (I11). The phone still has its own half of the pairing and must forget the badge too.
+
 ## PS. Settings v4
 
 - PS1 PROTO_VERSION = 4. SETTINGS is 48 bytes: bytes 1..35 as in v3, byte 0 = 4, then for pad i (0..5): byte 36 + 2 * i = tap, byte
@@ -112,6 +146,12 @@ PADS, INFO, the OTA characteristics, the commands and the mode numbers do not ch
 - PV6 PLAYER, caps 0x7FF, timer off, lights switched off, 5 changes = `01 FF 07 00 00 00 00 00 00 02 05`. Without the last two bytes:
   not switched off, 0 changes. NV1, NV2, VV6, VV8 and KV7 are encoded with an eleventh byte `00`, and this firmware's own value (KV7) has
   caps `FF 07`.
+
+- PV7 (PF) Rwd at 0, Mute at 1000 ms: begins; at 1001: does not. Begun at t: nothing at t + 9999, done at t + 10000, once. Either pad released, or any other pad pressed, before that: cancelled, once, and holding on does nothing; both
+  released and pressed again: begins. A third pad down before: does not begin. The same with every map, in either order, and across the wrap of the clock. Any other two pads: never.
+- PV9 (PF7) Hold begun, 0x02 starts a forget. It ends during the hold: at the end DONE, or REFUSED when it failed, and nothing starts; with a new bond: starts. It ends after the hold: RUNNING, then its end, once. No 0x02: starts, RUNNING,
+  then its end. A forget that ended before the hold began, or during a hold that was cancelled, does not count. A forget nobody holds for shows nothing.
+- PV8 (PF8) HOLDING at e = 0, 1249, 1250, 8749, 8750, 9999, 20000: 8, 8, 7, 2, 1, 1, 1 pixels. The timed pictures: gone at 1200. With pairing open, a phone bonded and the link flash: still these pictures.
 
 ## Amendments after review (2026-12-22, GPT-6; these override the above)
 

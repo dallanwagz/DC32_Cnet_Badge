@@ -27,6 +27,9 @@ const int MAX_STOPS = 4;               // SPEC-V3 H1
 const uint32_t BEAT_FLASH_MS = 150;    // SPEC-V3 H9
 const uint32_t DIM_FADE_MS = 3000;     // SPEC-V3 Z2
 
+const uint32_t FORGET_HOLD_MS = 10000; // SPEC-PADS PF8: as pads::FORGET_HOLD_MS
+const uint32_t FORGET_SHOW_MS = 1200;
+
 struct Rgb { uint8_t r, g, b; };
 
 struct Inputs {
@@ -70,6 +73,9 @@ enum IdleAnim { IDLE_RAINBOW = 0, IDLE_THEATER, IDLE_WIPE, IDLE_LARSON, IDLE_TWI
                 IDLE_COMETS, IDLE_COUNT };
 const int IDLE_CYCLE = IDLE_COUNT;
 
+// SPEC-PADS PF8
+enum ForgetPicture { FORGET_OFF = 0, FORGET_HOLDING, FORGET_RUNNING, FORGET_DONE, FORGET_CANCELLED, FORGET_REFUSED };
+
 // 0..LEVEL_MAX for a peak (R6)
 uint16_t peakToLevel(uint16_t peak);
 // The colour wheel of the original firmware (R7)
@@ -91,6 +97,9 @@ public:
   void setConfig(const Config &c);
   Config config() const;
   void setPairing(bool open);
+  // SPEC-PADS PF8: above every other picture. HOLDING and RUNNING stay until the next call.
+  void showForget(ForgetPicture picture, uint32_t nowMs);
+  bool forgetShown() const { return forget_ != FORGET_OFF; }  // in the most recent render
   // SPEC-IDLE D3/E10: the idle animation chosen by the most recent render (0..7)
   int idleAnim() const;
   // SPEC-V3 Z1: somebody is here, so the idle picture is bright again
@@ -129,6 +138,7 @@ private:
   void drawLink(Rgb out[NUM_LEDS]) const;
   void drawMuted(Rgb out[NUM_LEDS]) const;
   void drawOverlay(const Inputs &in, Rgb out[NUM_LEDS]) const;
+  void drawForget(uint32_t nowMs, Rgb out[NUM_LEDS]) const;
   void drawBonded(Rgb out[NUM_LEDS]) const;
   void drawPairing(Rgb out[NUM_LEDS]) const;
   void applyBrightness(Rgb out[NUM_LEDS]) const;
@@ -147,6 +157,8 @@ private:
   Mode mode_;
   Config cfg_;
   bool pairingOpen_;
+  ForgetPicture forget_;
+  uint32_t forgetStart_;
   uint32_t pairingPhase_;
   uint32_t rng_;
   uint32_t lastNow_;

@@ -165,6 +165,8 @@ Renderer::Renderer(uint32_t seed)
     : mode_(MODE_GRADIENT),
       cfg_(defaultConfig()),
       pairingOpen_(false),
+      forget_(FORGET_OFF),
+      forgetStart_(0),
       pairingPhase_(0),
       rng_(seed == 0u ? 1u : seed),
       lastNow_(0),
@@ -236,6 +238,11 @@ Config Renderer::config() const { return cfg_; }
 
 // C3: pairing is a plain flag, no time involved.
 void Renderer::setPairing(bool open) { pairingOpen_ = open; }
+
+void Renderer::showForget(ForgetPicture picture, uint32_t nowMs) {
+  forget_ = picture;
+  forgetStart_ = nowMs;
+}
 
 void Renderer::nextMode(uint32_t nowMs) {
   mode_ = (Mode)(((int)mode_ + 1) % MODE_COUNT);
@@ -608,6 +615,21 @@ void Renderer::drawMuted(Rgb out[NUM_LEDS]) const {
   out[0] = c;
 }
 
+// SPEC-PADS PF8
+void Renderer::drawForget(uint32_t nowMs, Rgb out[NUM_LEDS]) const {
+  const Rgb red = { 160, 0, 0 }, dim = { 40, 40, 40 }, white = { 85, 85, 85 }, amber = { 120, 60, 0 };
+  const uint32_t e = nowMs - forgetStart_;
+  int n = NUM_LEDS;
+  if (forget_ == FORGET_HOLDING) {
+    n = e < FORGET_HOLD_MS ? NUM_LEDS - (int)(NUM_LEDS * e / FORGET_HOLD_MS) : 1;
+  } else if ((forget_ == FORGET_DONE || forget_ == FORGET_REFUSED) && e % 400u >= 200u) {
+    n = 0;
+  }
+  const Rgb c = forget_ == FORGET_RUNNING ? dim : forget_ == FORGET_DONE ? white : forget_ == FORGET_CANCELLED ? amber : red;
+  fillOff(out);
+  for (int i = 0; i < n; ++i) out[i] = c;
+}
+
 // C4 step 0a: the bonded overlay.
 void Renderer::drawBonded(Rgb out[NUM_LEDS]) const {
   Rgb c = { 0, 120, 0 };
@@ -830,10 +852,13 @@ void Renderer::render(const Inputs &in, Rgb out[NUM_LEDS]) {
     hasLink_ = false;
   }
 
+  if (forget_ > FORGET_RUNNING && (uint32_t)(in.nowMs - forgetStart_) >= FORGET_SHOW_MS) forget_ = FORGET_OFF;
+
   // D5 precedence (replaces R8/C4)
   const bool overlay = overlayActive(in.nowMs);
-  enum { B_BONDED, B_PAIRING, B_LINK, B_OVERLAY, B_MUTED, B_IDLE, B_MUSIC } branch;
-  if (overlay && overlayEvent_ == EVENT_BONDED) branch = B_BONDED;
+  enum { B_FORGET, B_BONDED, B_PAIRING, B_LINK, B_OVERLAY, B_MUTED, B_IDLE, B_MUSIC } branch;
+  if (forgetShown()) branch = B_FORGET;
+  else if (overlay && overlayEvent_ == EVENT_BONDED) branch = B_BONDED;
   else if (pairingOpen_) branch = B_PAIRING;
   else if (hasLink_) branch = B_LINK;
   else if (overlay) branch = B_OVERLAY;
@@ -851,6 +876,7 @@ void Renderer::render(const Inputs &in, Rgb out[NUM_LEDS]) {
   }
 
   switch (branch) {
+    case B_FORGET: drawForget(in.nowMs, out); break;
     case B_BONDED: drawBonded(out); break;
     case B_PAIRING: drawPairing(out); break;
     case B_LINK: drawLink(out); break;

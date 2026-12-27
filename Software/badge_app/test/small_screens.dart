@@ -217,6 +217,18 @@ void smallScreenTests(Size size) {
       await _lookThrough(tester, 'help');
     });
 
+    testWidgets('Connect: pairing failed twice, $on', (tester) async {
+      final link = _badge()..refusePairing = true;
+      link.pushStatus(status(pairing: 50));
+      await pumpApp(tester, link, store: MemoryStore(), size: size, textScale: scale);
+      await settle(tester, 1000);
+      for (var i = 0; i < 2; i++) {
+        await tapKey(tester, 'pair-button');
+      }
+      expect(find.textContaining('didn’t finish pairing'), findsOneWidget);
+      await _lookThrough(tester, 'stuck');
+    });
+
     for (final (name, problem, android, report) in const <(String, PhoneBluetooth, bool, AccessReport?)>[
       ('off', PhoneBluetooth.off, true, null),
       ('off on iPhone', PhoneBluetooth.off, false, null),

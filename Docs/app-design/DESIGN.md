@@ -111,6 +111,8 @@ Drawn by `Software/badge_app/tool/make_icons.py`; rule: SPEC-APP SR2.
 - **Connection.** Remember the last badge and reconnect on launch without showing Connect. While
   reconnecting, keep the last screen, dim the controls and show `Reconnecting…` in the link chip. Connect
   is shown for first run, after Forget, or when reconnection fails for a while.
+- **Pairing that fails twice.** The intro of Connect (eyebrow, display title, one sentence) changes to `Turn Bluetooth off and on.`; no extra card or
+  dialog. The primary button is `Try again`. A closed pairing window keeps its own words (SPEC-PAIR K46).
 - **Words.** Plain and short. Say what happens to the badge (`If anything goes wrong, your badge keeps the
   old version`). No protocol words (`GATT`, `bond`, `characteristic`) in the UI.
 - **Accessibility.** Every control has a semantic label and value; sliders are adjustable with VoiceOver
