@@ -40,7 +40,7 @@ const uint32_t READY_LOOP_MS = 30000;        // G8: loop ran this long after adv
 const uint32_t READY_DEADLINE_MS = 90000;    // G8: no local readiness by then -> roll back
 const uint32_t CONFIRM_DEADLINE_MS = 600000; // G8: no CONFIRM by then -> roll back
 const int QUEUE_DEPTH = 16;                  // G2
-const int MAX_CONN = 8;                      // conn_id slots for the generation table
+const int MAX_CONN = ota::LinkTable::MAX_CONN;
 
 void waitBeforeErase();  // G22
 
@@ -101,7 +101,7 @@ BLECharacteristic *controlChar = NULL;
 
 // Shared with the Bluetooth task and loop()
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-uint32_t generations[MAX_CONN] = {};         // guarded by mux
+ota::LinkTable links;                        // guarded by mux
 uint8_t addrs[MAX_CONN][6] = {};             // guarded by mux
 std::atomic<bool> playing(false);
 std::atomic<bool> calling(false);            // G16
@@ -137,31 +137,32 @@ std::atomic<uint32_t> droppedAt(0);     // the owner's link went down in a trans
 std::atomic<bool> droppedInTransfer(false);
 
 // G22: the free places are read in Bluedroid's own task, which owns both numbers. The OTA task asks and waits.
-std::atomic<uint16_t> freeInController(0);
-std::atomic<uint16_t> freeInHost(0);
-std::atomic<uint32_t> sendLooks(0);
+ota::Link owner = {};                   // of the running transfer (OTA task only)
+ota::SendLook lastLook = {};            // guarded by mux
 
-void lookAtSends(void *) {
-  freeInController = esp_ble_get_sendable_packets_num();
-  freeInHost = esp_ble_get_cur_sendable_packets_num(ownerConn);  // 0 when the link is gone
-  sendLooks++;
+void lookAtSends(void *number) {
+  const ota::SendLook seen = { (uint32_t)(uintptr_t)number, esp_ble_get_sendable_packets_num(),
+    esp_ble_get_cur_sendable_packets_num(ownerConn) };  // the last one is 0 when the link is gone
+  portENTER_CRITICAL(&mux);
+  lastLook = seen;
+  portEXIT_CRITICAL(&mux);
 }
 
 class EspSends : public ota::SendSource {
 public:
-  bool look(uint32_t limitMs, uint16_t &inController, uint16_t &inHost) override {
-    const uint32_t before = sendLooks;
-    const uint32_t since = millis();
-    if (!runInBluetooth(lookAtSends)) return false;
-    while (sendLooks == before) {
-      if ((uint32_t)(millis() - since) >= limitMs) return false;
-      vTaskDelay(1);
-    }
-    inController = freeInController;
-    inHost = freeInHost;
-    return true;
+  bool ask(uint32_t number) override { return runInBluetooth(lookAtSends, (void *)(uintptr_t)number); }
+  ota::SendLook answer() override {
+    portENTER_CRITICAL(&mux);
+    const ota::SendLook seen = lastLook;
+    portEXIT_CRITICAL(&mux);
+    return seen;
   }
-  bool linkGone() override { return droppedInTransfer; }
+  bool linkGone() override {
+    portENTER_CRITICAL(&mux);
+    const bool alive = links.alive(owner);
+    portEXIT_CRITICAL(&mux);
+    return !alive;
+  }
   uint32_t nowMs() override { return millis(); }
   void pause() override { vTaskDelay(1); }
 };
@@ -181,7 +182,7 @@ bool decided = false;
 
 uint32_t generationOf(uint16_t connId) {
   portENTER_CRITICAL(&mux);
-  uint32_t g = generations[connId % MAX_CONN];
+  uint32_t g = links.generation(connId);
   portEXIT_CRITICAL(&mux);
   return g;
 }
@@ -231,11 +232,14 @@ void otaTask(void *) {
         bool wasActive = updater.active();
         xSemaphoreTake(gate, portMAX_DELAY);
         updater.control(link, req.buf, req.len, playing.load(), now);
+        if (!wasActive && updater.active()) {  // before `updating`: linkDown() asks for both
+          owner = link;
+          ownerConn = req.connId;
+        }
         if (updater.active()) updating = true;
         xSemaphoreGive(gate);
         if (!wasActive && updater.active() && calling) Serial.println("[ota] waits for the end of a call");
         if (!wasActive && updater.active()) {
-          ownerConn = req.connId;
           sendWait.begin(sends);  // may take 20 ms, so not inside the gate
           // G15: a long supervision timeout and a steady interval for the transfer, so short stalls while
           // flash is written do not drop the link (Apple's limits: interval >= 15 ms, timeout <= 6 s).
@@ -396,12 +400,15 @@ void begin(BLEService *service) {
 
 void linkUp(uint16_t connId, const uint8_t bda[6]) {
   portENTER_CRITICAL(&mux);
-  generations[connId % MAX_CONN]++;
+  links.up(connId);
   memcpy(addrs[connId % MAX_CONN], bda, 6);
   portEXIT_CRITICAL(&mux);
 }
 
 void linkDown(uint16_t connId) {
+  portENTER_CRITICAL(&mux);
+  links.down(connId);
+  portEXIT_CRITICAL(&mux);
   if (updating && ownerConn == connId) {
     droppedAt = millis();
     droppedInTransfer = true;

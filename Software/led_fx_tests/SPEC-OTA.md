@@ -214,22 +214,29 @@ What later runs added (builds 15 to 18 and trial builds). The missing numbers ar
   |---|---|---|---|
   | 3 | 6 s | 2 of 41 | 0 of 40 |
   | 4 | 6 s | 4 of 40 | 0 of 40 |
-  | 6 | 45 s | 17 of 30 | 0 of 30 |
+  | 6, trials 1 to 60 | 45 s | 17 of 30 | 0 of 30 |
+  | 6, trials 1 to 84 | 45 s | 24 of 42 | 1 of 42 (H26) |
 
-  The rule for run 6 was fixed before it began (pass: at least 5 lost without the wait, none with it). In all 17 losses the last erase began 0.1 ms after a chunk and 3 to 8 ms after a status, with a packet unsent (one in 16 of them,
+  The rule for run 6 was fixed before it began (pass: at least 5 of 30 lost without the wait, 0 of 30 with it). The run went on after that; the second line is as of 2026-12-27, 15:35. In all 17 losses of the first 60 the last erase began 0.1 ms after a chunk and 3 to 8 ms after a status, with a packet unsent (one in 16 of them,
   four in the other, on a link with lost packets, H13). In runs 3 and 4 the wait still counted wrongly and gave up once in most transfers; run 6 had the version of G22.
-  With the wait 5 of 6032 erases began with a packet unsent, 4 waits were given up, and it took 2.3 s of 45 s. The transfers were no slower (median 845 KB against 824 KB in 45 s).
+  In the first 60, with the wait, 5 of 6032 erases began with a packet unsent, 4 waits were given up, and it took 2.3 s of 45 s. The transfers were no slower (median 845 KB against 824 KB in 45 s).
 - H25 Still not known: what goes wrong inside the controller, and whether the empty queue or only the later erase helps. Most erases with a packet unsent do not end the link (740 of 757 in run 6).
+- H26 A second kind of loss, at the start of a transfer, which the wait does not prevent: run 3, trial 91 (without the wait) and run 6, trial 71 (with it). Both stopped at 1515 bytes (3 chunks), 0.2 to 0.3 s after BEGIN and just
+  after the erase of sector 0, with no packet unsent. The parameters asked for at BEGIN (G15) had not been confirmed, so the link was still on the phone's 720 ms and went down 0.7 s after the last chunk. Whether the change of
+  parameters, the erase or the radio is behind it is not known. The app starts over (G18).
 
 Rules:
 
 - G22 (2026-12-27; amends G14; from H21 to H24) Before a chunk that makes the badge erase a sector is written, the OTA task waits until none of the badge's LE packets is under way: none in the host's queues and none in the
-  controller that the phone has not acknowledged.
+  controller that the phone has not acknowledged. With several LE links the controller's number covers all of them; the host's covers the owner's link and the queues that all links share, not what waits on another link.
   - It waits 300 ms at most for each erase, also when Bluedroid's task does not answer. Then the erase goes ahead, and the packets that were still under way count as lost (H13) until fewer are, so that one lost packet costs one
     wait and not one per sector. BEGIN forgets them, so a new transfer on the same link may wait for them once more.
   - "Under way" means fewer free places than the most seen: for the controller since the start of the badge, for the host since BEGIN. The host's number has to be taken anew: Bluedroid counts a notification that is still queued
     when its link goes away as queued until the next restart. So a packet that the host already holds at BEGIN is noticed only once a place has become free.
-  - A lost link ends the wait. Chunks, ABORT, BEGIN and the news of a lost link go into the OTA task's queue meanwhile (16 places, the window is 8 chunks) and are handled after the write, in order.
+  - A lost link ends the wait, also while Bluedroid's task has not answered. That is the link of this transfer, by conn_id and generation, known before the transfer counts as running; it depends on nothing that loop() does.
+  - Each look has a number, and only the answer with that number counts. An erase whose look got no answer in 300 ms is logged as waited and given up.
+  - Which chunk erases follows from the offset. That is exact only without flash encryption, which is off in this build (CONFIG_SECURE_FLASH_ENC_ENABLED is not set).
+  - Chunks, ABORT, BEGIN and the news of a lost link go into the OTA task's queue meanwhile (16 places, the window is 8 chunks) and are handled after the write, in order.
   - Only the OTA task waits, never a Bluetooth callback. Both numbers are read in Bluedroid's own task.
   - When a transfer ends, one line: "[ota] erases: <n>, <n> waited for the phone, <ms> ms in all, <ms> ms at most, <n> given up". "Longest flash write" (G19) does not include the wait.
   - Verify, commit, confirm and rollback are as before.
@@ -281,5 +288,8 @@ Vectors:
 - OV16 G22 with 10 places in the controller and 9 in the host. All free: go. One packet in either: wait at 0 and 299 ms, give up at 300 ms. After that the same one packet: go at once; two: wait; none, then one: wait. The most
   places seen free count as all: after BEGIN one packet in the controller: wait; 8 places in the host: go, and 7 after that: wait. One lost packet from the transfer before: the first erase waits 300 ms, the second does not.
 - OV18 The wait ends: at once with nothing under way; after 12 ms when the phone acknowledges then; after 300 ms when it never does; after 40 ms when the link is lost then; after 300 ms when Bluedroid's task stops answering, from
-  the start or 100 ms into the wait. At BEGIN that costs 20 ms. All across the wrap of millis().
+  the start or 100 ms into the wait (counted as waited and given up); after 40 ms when the link is lost then and Bluedroid's task does not answer. At BEGIN no answer costs 20 ms. All across the wrap of millis().
+- OV19 The look at BEGIN is answered after 25 ms with "all free", 5 ms into the first erase; since then a packet is under way until 50 ms. The late answer does not count: the erase begins after 50 ms.
+- OV20 The owner's link drops and a phone that is already connected begins before anything else has run: its erase waits for its packet (30 ms). The old owner's link drops 10 ms into the new transfer's wait: it goes on to 30 ms.
+  The new owner's drops: the wait ends at 10 ms. A conn_id that is used again is another link.
 - OV10 Two badges with the same name, the wrong one heard first after the start; a drop at 3000 bytes: only the first badge gets connections and writes. If it is gone, the update ends and the other one is untouched.

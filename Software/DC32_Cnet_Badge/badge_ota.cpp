@@ -434,30 +434,41 @@ SendWait::Answer SendWait::answer(uint32_t waitedMs) {
   return GIVE_UP;
 }
 
+bool SendWait::ask(SendSource &from, uint32_t sinceMs, uint32_t limitMs) {
+  if (!from.ask(++number_)) return false;
+  for (;;) {
+    const SendLook seen = from.answer();
+    if (seen.number == number_) {   // not a late answer to an older request
+      look(seen.inController, seen.inHost);
+      return true;
+    }
+    if (from.linkGone() || (uint32_t)(from.nowMs() - sinceMs) >= limitMs) return false;
+    from.pause();
+  }
+}
+
 void SendWait::begin(SendSource &from) {
   lost_ = 0;
   mostHost_ = 0;
   clearTally();
-  uint16_t inController, inHost;
-  if (from.look(SEND_FIRST_LOOK_MS, inController, inHost)) look(inController, inHost);
+  ask(from, from.nowMs(), SEND_FIRST_LOOK_MS);
 }
 
 void SendWait::beforeErase(SendSource &from) {
   const uint32_t since = from.nowMs();
-  uint32_t waited = 0;
+  uint32_t waited;
   bool held = false;
   Answer a = WAIT;
   for (;;) {
-    uint16_t inController, inHost;
-    const bool known = from.look(waited < SEND_WAIT_MS ? SEND_WAIT_MS - waited : 0, inController, inHost);
-    if (known) look(inController, inHost);
+    const bool known = ask(from, since, SEND_WAIT_MS);
     waited = from.nowMs() - since;
+    if (!known) held = true;
     if (from.linkGone()) break;
     if (known || waited >= SEND_WAIT_MS) a = answer(waited);
+    if (!known && a == GO) a = GIVE_UP;   // no answer in all that time
     if (a != WAIT) break;
     held = true;
     from.pause();
-    waited = from.nowMs() - since;
   }
   tally_.erases++;
   if (held) tally_.waits++;
