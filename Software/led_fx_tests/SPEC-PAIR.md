@@ -216,9 +216,10 @@ A phone that forgot the badge must be able to pair again, with the audio key, wh
 - K22 Losing the link, leaving the app or skipping ends a try. A late answer of an ended try changes nothing.
 
 - K46 (2026-12-26) **Two failed pairings in a row** make the Connect screen say that turning Bluetooth off and on on the phone helps (KH13). It replaces the words of N6, not the buttons; the help sentence stays.
-  - A pairing failed when the app asked for SETTINGS while STATUS showed at least 3 s of pairing window left, and that ended in an error of any kind (a phone reports a failed pairing as an encryption error, a lost link or not at all).
+  - A pairing failed when the app asked for SETTINGS while STATUS, **read right before that**, showed at least 3 s of pairing window left, and that ended in an error of any kind (a phone reports a failed pairing as an encryption error, a lost link or not at all).
     Not when Bluetooth was switched off or the app itself ended the attempt.
-  - A refusal with the window closed, or with less than 3 s left, is not one. It neither counts nor starts the count again, and shows its own words ("Hold Play, then try again").
+    The last notification is not enough: when notifications stop, it goes on showing a window that has long closed. If STATUS cannot be read, SETTINGS is not asked for and nothing is counted.
+  - A refusal with the window closed, or with less than 3 s left, is not one. It neither counts nor starts the count again, and shows its own words ("Hold Play, then try again"). Those words stay as long as the screen shows less than 3 s left.
   - The count starts again when a pairing works, when Bluetooth goes off on the phone (that was the advice) and when another badge is picked. It is not stored.
   - On an iPhone it says "in Settings": the button in Control Center does not switch Bluetooth off.
 

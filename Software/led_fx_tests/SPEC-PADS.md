@@ -79,7 +79,12 @@ The way out when no phone has a working link: it needs neither app, computer nor
 - PF6 While it runs, and after it until each of the two is released, these two pads do nothing else: no action at the second press, no repeat, hold or tap. The first pad's press came before and has run as always (PM7); if it was
   mute on or off, that is undone, so nobody pairs again with a muted badge. A look changed by Rwd's 0.8 s hold before the second press stays. The other pads, Play's hold included, never notice anything (PM5).
 - PF7 Refused while a firmware update runs or the badge is about to restart after one (as G6), at the start and again at the end of the 10 s. The end looks and starts under the OTA Gate (SPEC-PAIR K32); so does command 0x02 now.
-  While a forget runs, the gesture does not begin. Should command 0x02 start one during the 10 s, there is still only one forget, and at the end of the hold the lights tell how it goes on.
+  While a forget runs, the gesture does not begin. Should command 0x02 start one during the 10 s, there is still only one forget. At the end of the hold:
+  - it still runs: RUNNING, then its end;
+  - it ended meanwhile and no bond is left: DONE at once, nothing is started; if it could not remove a bond: REFUSED at once, nothing is started (K24 tries again);
+  - it removed every bond, but a phone has paired since: that phone was not part of it, so the hold starts a forget as usual.
+
+  (Amended after the review of PR 24: a forget that ended during the hold was not remembered, and the hold started a second one.)
 - PF8 Lights, drawn by the renderer, above everything in D5, above the update's picture, and also when the lights are switched off (PM9), asleep or fading. Brightness counts (C2). All sums are at most 255 (R1).
   | picture | when | pixels |
   |---|---|---|
@@ -144,6 +149,8 @@ The way out when no phone has a working link: it needs neither app, computer nor
 
 - PV7 (PF) Rwd at 0, Mute at 1000 ms: begins; at 1001: does not. Begun at t: nothing at t + 9999, done at t + 10000, once. Either pad released, or any other pad pressed, before that: cancelled, once, and holding on does nothing; both
   released and pressed again: begins. A third pad down before: does not begin. The same with every map, in either order, and across the wrap of the clock. Any other two pads: never.
+- PV9 (PF7) Hold begun, 0x02 starts a forget. It ends during the hold: at the end DONE, or REFUSED when it failed, and nothing starts; with a new bond: starts. It ends after the hold: RUNNING, then its end, once. No 0x02: starts, RUNNING,
+  then its end. A forget that ended before the hold began, or during a hold that was cancelled, does not count. A forget nobody holds for shows nothing.
 - PV8 (PF8) HOLDING at e = 0, 1249, 1250, 8749, 8750, 9999, 20000: 8, 8, 7, 2, 1, 1, 1 pixels. The timed pictures: gone at 1200. With pairing open, a phone bonded and the link flash: still these pictures.
 
 ## Amendments after review (2026-12-22, GPT-6; these override the above)

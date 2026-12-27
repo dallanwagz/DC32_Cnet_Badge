@@ -58,7 +58,7 @@ class ConnectScreen extends StatelessWidget {
             '${controller.access.port.isAndroid ? '' : ' in Settings'}, hold Play for three seconds and try again.',
       );
     }
-    if (controller.stage == ConnectStage.refused && controller.pairingSeconds == 0) {
+    if (controller.windowClosed) {
       return (
         'Not paired',
         'Hold Play,\nthen try\nagain.',

@@ -160,7 +160,7 @@ TouchButton buttons[pads::COUNT] = {
 pads::Dispatcher padDispatcher;   // turns presses into actions, with settings.padMap
 pads::ForgetHold forgetHold;      // Rwd and Mute held together (SPEC-PADS PF)
 static_assert(pads::FORGET_HOLD_MS == ledfx::FORGET_HOLD_MS, "the bar must run out when the hold is over");
-bool forgetFromPads = false;      // the forget that runs was started with it, so the lights tell how it ends
+pads::ForgetWatch forgetWatch;    // what the lights tell about the forget it starts or finds running
 bool lightsSwitchedOff = false;   // by the "lights off or on" action; not saved (PM9)
 uint8_t padChanges = 0;           // settings changed with a pad since the start (PS5)
 uint8_t padChangesShown = 0;      // those the readable SETTINGS value already holds; this is what the app is told (PMA1)
@@ -655,6 +655,32 @@ bool forgetPhones(uint32_t now) {
 	return true;
 }
 
+void showForgetTell(pads::ForgetTell tell, uint32_t now) {
+	switch (tell) {
+		case pads::TELL_RUNNING: renderer.showForget(ledfx::FORGET_RUNNING, now); break;
+		case pads::TELL_DONE:    renderer.showForget(ledfx::FORGET_DONE, now); break;
+		case pads::TELL_FAILED:  renderer.showForget(ledfx::FORGET_REFUSED, now); break;
+		default: break;
+	}
+}
+
+// The 10 s are over: starts a forget, unless command 0x02 did during the hold (SPEC-PADS PF7)
+void forgetHoldDone(uint32_t now) {
+	const bool bondsLeft = esp_ble_get_bond_device_num() > 0 || esp_bt_gap_get_bond_device_num() > 0;
+	const pads::ForgetTell tell = forgetWatch.holdDone(pairsvc::forgetting(), bondsLeft);
+	if (tell != pads::TELL_START) {
+		Serial.println("[pads] Rwd and Mute held: the app started a forget meanwhile");
+		showForgetTell(tell, now);
+	} else if (forgetPhones(now)) {
+		Serial.println("[pads] Rwd and Mute held: forgetting all phones");
+		showForgetTell(pads::TELL_RUNNING, now);
+	} else {
+		Serial.println("[pads] Rwd and Mute held: refused, an update runs");
+		forgetWatch.drop();
+		renderer.showForget(ledfx::FORGET_REFUSED, now);
+	}
+}
+
 // Rwd and Mute held together (SPEC-PADS PF). `isNew`: the pads pressed in this scan, which have run nothing yet
 void forgetHoldStep(pads::HoldStep step, const bool isNew[pads::COUNT], uint32_t now) {
 	switch (step) {
@@ -669,15 +695,15 @@ void forgetHoldStep(pads::HoldStep step, const bool isNew[pads::COUNT], uint32_t
 				renderer.showForget(ledfx::FORGET_REFUSED, now);
 				Serial.println("[pads] Rwd and Mute held: refused, an update runs");
 			} else {
+				forgetWatch.holdBegins();
 				renderer.showForget(ledfx::FORGET_HOLDING, now);
 			}
 			break;
 		case pads::HOLD_DONE:
-			forgetFromPads = forgetPhones(now);
-			renderer.showForget(forgetFromPads ? ledfx::FORGET_RUNNING : ledfx::FORGET_REFUSED, now);
-			Serial.printf("[pads] Rwd and Mute held: %s\n", forgetFromPads ? "forgetting all phones" : "refused, an update runs");
+			forgetHoldDone(now);
 			break;
 		case pads::HOLD_CANCELLED:
+			forgetWatch.drop();
 			renderer.showForget(ledfx::FORGET_CANCELLED, now);
 			Serial.println("[pads] Rwd and Mute: cancelled");
 			break;
@@ -946,12 +972,6 @@ void playerLoop(uint32_t now) {
 	playersvc::loop(now, a2dp_sink.is_connected(), lights);
 }
 
-// How a forget started with two pads ended (SPEC-PADS PF8)
-void showForgetEnd(ledfx::ForgetPicture picture, uint32_t now) {
-	if (forgetFromPads) renderer.showForget(picture, now);
-	forgetFromPads = false;
-}
-
 // "Forget all phones" (SPEC-PAIR K6): no link, then no bond, and only then may anybody connect again
 void forgetLoop(uint32_t now) {
 	switch (pairsvc::forgetLoop(now)) {
@@ -965,12 +985,12 @@ void forgetLoop(uint32_t now) {
 			break;
 		case pairing::FORGET_DONE:
 			prefs.remove("forget");
-			showForgetEnd(ledfx::FORGET_DONE, now);
+			showForgetTell(forgetWatch.forgetEnded(true), now);
 			a2dp_sink.set_connectable(true);
 			advertiseBle();
 			break;
 		case pairing::FORGET_GAVE_UP:  // the note stays, so the next start tries again
-			showForgetEnd(ledfx::FORGET_REFUSED, now);
+			showForgetTell(forgetWatch.forgetEnded(false), now);
 			a2dp_sink.set_connectable(true);
 			advertiseBle();
 			break;

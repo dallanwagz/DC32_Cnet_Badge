@@ -148,18 +148,59 @@ void main() {
         expect(find.textContaining('off and on in Settings'), findsOneWidget);
       });
 
-      for (final pairing in const <int>[0, 2]) {
+      for (final pairing in const <int>[0, 1, 2]) {
         testWidgets('refusals never do, $pairing s of the window left', (tester) async {
           final link = await failing(tester, pairing: pairing);
           for (var i = 0; i < 3; i++) {
             link.pushStatus(status(pairing: pairing));
             await tapKey(tester, 'pair-button');
+            expect(find.text(window), findsOneWidget);
           }
           await settle(tester, 3000);
           expect(find.text(advice), findsNothing);
-          expect(find.text(window), pairing == 0 ? findsOneWidget : anything);
+          expect(find.text(window), findsOneWidget);
         });
       }
+
+      testWidgets('three seconds left count', (tester) async {
+        final link = await failing(tester, pairing: 3);
+        for (var i = 0; i < 2; i++) {
+          link.pushStatus(status(pairing: 3));
+          await tapKey(tester, 'pair-button');
+        }
+        expect(find.text(advice), findsOneWidget);
+      });
+
+      testWidgets('a window that closed while STATUS was silent is a refusal', (tester) async {
+        final link = await failing(tester);
+        await tapKey(tester, 'pair-button');
+        await settle(tester, 3000); // connected again, 50 s left
+        link.currentStatus = status(); // no notification tells
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsNothing);
+        expect(find.text(window), findsOneWidget);
+
+        await settle(tester, 3000);
+        link.currentStatus = status(pairing: 50); // opened again, as silently
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsOneWidget, reason: 'the second real failure');
+      });
+
+      testWidgets('nothing counts when STATUS cannot be read', (tester) async {
+        final link = _StatusFails();
+        await pumpApp(tester, link, store: MemoryStore());
+        await settle(tester, 1000);
+        for (var i = 0; i < 3; i++) {
+          link.fails = true;
+          await tapKey(tester, 'pair-button');
+          link.fails = false;
+          await settle(tester, 3000);
+        }
+        expect(link.failed, 3);
+        expect(find.text(advice), findsNothing);
+        await tapKey(tester, 'pair-button');
+        expect(find.text(advice), findsNothing, reason: 'the first that counts');
+      });
 
       testWidgets('a refusal in between shows its own words and does not start the count again', (tester) async {
         final link = await failing(tester);
@@ -1101,5 +1142,22 @@ class _PairingHangs extends FakeBadgeLink {
     for (final read in _reads) {
       read.complete(storedSettings);
     }
+  }
+}
+
+/// Refuses to pair, and STATUS can fail to be read.
+class _StatusFails extends FakeBadgeLink {
+  _StatusFails() : super(badges: const <FoundBadge>[badgeA], status: status(pairing: 50)) {
+    refusePairing = true;
+  }
+
+  bool fails = false;
+  int failed = 0;
+
+  @override
+  Future<BadgeStatus> readStatus() async {
+    if (!fails) return super.readStatus();
+    failed++;
+    throw const BadgeLinkException('no answer');
   }
 }

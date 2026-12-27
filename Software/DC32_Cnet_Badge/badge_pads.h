@@ -83,4 +83,21 @@ private:
   uint32_t since_;
 };
 
+// PF7, PF8: what the end of the hold does, and what the lights tell about the forget. Remembers one that command 0x02
+// started and that ended during the hold, so that the hold does not start another.
+enum ForgetTell { TELL_NOTHING = 0, TELL_START, TELL_RUNNING, TELL_DONE, TELL_FAILED };
+
+class ForgetWatch {
+public:
+  ForgetWatch() : phase_(IDLE), ended_(TELL_NOTHING) {}
+  void holdBegins() { phase_ = HOLDING; ended_ = TELL_NOTHING; }
+  void drop() { phase_ = IDLE; }                      // the hold was cancelled, or its start refused
+  ForgetTell holdDone(bool running, bool bondsLeft);  // TELL_START: the caller starts one and shows it running, or drop()
+  ForgetTell forgetEnded(bool allGone);               // any forget, whoever started it
+private:
+  enum Phase { IDLE, HOLDING, SHOWING };
+  Phase phase_;
+  ForgetTell ended_;
+};
+
 }  // namespace pads

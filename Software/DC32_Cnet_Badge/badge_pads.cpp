@@ -109,4 +109,20 @@ HoldStep ForgetHold::scan(const bool pressed[COUNT], uint32_t nowMs) {
   return HOLD_STARTED;
 }
 
+ForgetTell ForgetWatch::holdDone(bool running, bool bondsLeft) {
+  phase_ = SHOWING;
+  if (running) return TELL_RUNNING;
+  if (ended_ == TELL_NOTHING || (ended_ == TELL_DONE && bondsLeft)) return TELL_START;
+  phase_ = IDLE;
+  return ended_;
+}
+
+ForgetTell ForgetWatch::forgetEnded(bool allGone) {
+  const ForgetTell end = allGone ? TELL_DONE : TELL_FAILED;
+  if (phase_ == HOLDING) ended_ = end;
+  if (phase_ != SHOWING) return TELL_NOTHING;
+  phase_ = IDLE;
+  return end;
+}
+
 }  // namespace pads

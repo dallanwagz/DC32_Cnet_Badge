@@ -1,4 +1,5 @@
 // Host tests for the touch pad map (SPEC-PADS.md): protocol v4, correction, dispatcher.
+#include "badge_pair.h"
 #include "badge_pads.h"
 #include "badge_player.h"
 #include "badge_settings.h"
@@ -387,6 +388,70 @@ static void testForgetHold() {
   CHECK(d.atPress(MUTE) == ACT_MUTE && d.atPress(RWD) == ACT_NONE, "mute at once, Rwd waits");
 }
 
+// PV9: the hold and command 0x02 together, with the badge's own Forgetter
+static void testForgetWatch() {
+  using namespace pads;
+  gTest = "PV9 0x02 during the hold";
+  const unsigned both = 1u << RWD | 1u << MUTE;
+  for (int endsAt = 0; endsAt < 3; ++endsAt) {  // never sent, over during the hold, over after it
+    ForgetHold h;
+    ForgetWatch w;
+    pairing::Forgetter f;
+    int starts = 0, running = 0, done = 0;
+    uint32_t doneAt = 0;
+    bool bonds = true, fRuns = false;
+    for (uint32_t t = 0; t < 40000; t += 10) {
+      const HoldStep step = hold2(h, t, both);
+      if (step == HOLD_STARTED) w.holdBegins();
+      if (step == HOLD_DONE) {
+        const ForgetTell tell = w.holdDone(fRuns, bonds);
+        if (tell == TELL_START) { f.start(t); fRuns = true; ++starts; }
+        running += tell == TELL_START || tell == TELL_RUNNING;
+        if (tell == TELL_DONE) { ++done; doneAt = t; }
+      }
+      if ((endsAt == 1 && t == 1000) || (endsAt == 2 && t == 9900)) { f.start(t); fRuns = true; ++starts; }
+      pairing::ForgetInputs in = {};
+      in.audioIdle = true;
+      in.leBonds = in.classicBonds = bonds ? 1 : 0;
+      const pairing::ForgetStep s = f.tick(t, in);
+      if (s == pairing::FORGET_REMOVE_LE || s == pairing::FORGET_REMOVE_CLASSIC) bonds = false;
+      if (s == pairing::FORGET_DONE) {
+        fRuns = false;
+        if (w.forgetEnded(true) == TELL_DONE) { ++done; doneAt = t; }
+      }
+    }
+    CHECK(starts == 1, "one forget");
+    CHECK(done == 1 && !bonds && !fRuns, "its end is shown once");
+    CHECK(running == (endsAt == 1 ? 0 : 1) && (endsAt == 1 ? doneAt == 10000 : doneAt > 10000), "when the hold is over");
+  }
+
+  gTest = "PV9 the other ends";
+  ForgetWatch w;
+  CHECK(w.forgetEnded(true) == TELL_NOTHING, "nobody holds: nothing");
+  w.holdBegins();
+  CHECK(w.holdDone(false, true) == TELL_START, "one that ended before does not count");
+  CHECK(w.forgetEnded(false) == TELL_FAILED && w.forgetEnded(true) == TELL_NOTHING, "failed, once");
+  w.holdBegins();
+  CHECK(w.forgetEnded(false) == TELL_NOTHING && w.holdDone(false, true) == TELL_FAILED, "failed during the hold");
+  CHECK(w.forgetEnded(true) == TELL_NOTHING, "and that was all");
+  w.holdBegins();
+  w.forgetEnded(true);
+  CHECK(w.holdDone(false, true) == TELL_START, "a phone paired since");
+  w.drop();
+  CHECK(w.forgetEnded(true) == TELL_NOTHING, "refused: nothing to show later");
+  w.holdBegins();
+  w.forgetEnded(true);
+  w.drop();
+  CHECK(w.forgetEnded(true) == TELL_NOTHING, "cancelled");
+  w.holdBegins();
+  CHECK(w.holdDone(false, false) == TELL_START, "the next hold starts afresh");
+  w.drop();
+  w.holdBegins();
+  w.forgetEnded(true);
+  CHECK(w.holdDone(true, true) == TELL_RUNNING, "a second 0x02 still runs");
+  CHECK(w.forgetEnded(true) == TELL_DONE, "and its end is shown");
+}
+
 static void testForgetPictures() {
   using namespace ledfx;
   gTest = "PV8 pictures";
@@ -438,6 +503,7 @@ int main() {
   testDispatcher();
   testOverlays();
   testForgetHold();
+  testForgetWatch();
   testForgetPictures();
   printf("%d passed, %d failed\n", gPass, gFail);
   return gFail != 0;

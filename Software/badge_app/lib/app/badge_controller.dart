@@ -100,7 +100,7 @@ class BadgeController extends ChangeNotifier {
   /// The person may need to answer the phone's pairing question.
   static const Duration pairLimit = Duration(seconds: 60);
 
-  /// With fewer seconds of the badge's pairing window left, a failure may be a refusal (SPEC-PAIR K46).
+  /// With fewer seconds of the badge's pairing window left, a failure counts as a refusal (SPEC-PAIR K46).
   static const int pairingMargin = 3;
 
   final BadgeLink link;
@@ -619,6 +619,9 @@ class BadgeController extends ChangeNotifier {
   /// Seconds left in which the selected badge accepts new phones; 0 when closed or not known.
   int get pairingSeconds => _pairingSeconds;
 
+  /// The badge said no, and its window is closed or about to close (SPEC-PAIR K46).
+  bool get windowClosed => _stage == ConnectStage.refused && _pairingSeconds < pairingMargin;
+
   void _showConnect({bool outOfReach = false, FoundBadge? refused}) {
     _stopReconnect();
     _stopConnectScreen();
@@ -764,7 +767,14 @@ class BadgeController extends ChangeNotifier {
     var windowOpen = false;
     try {
       if (!reuse && !await _open(badge.id, generation, withSound: withSound)) throw const LinkLostException();
-      windowOpen = _status!.pairingSecondsLeft >= pairingMargin;
+      if (reuse) {
+        // Read again: notifications may have stopped, and then the last one says nothing about now (K46)
+        final now = await _guard(link.readStatus());
+        if (generation != _generation) throw const LinkLostException();
+        _status = now;
+      }
+      _pairingSeconds = _status!.pairingSecondsLeft;
+      windowOpen = _pairingSeconds >= pairingMargin;
       final settings = await _guard(link.readSettings(), pairLimit);
       if (generation != _generation) throw const LinkLostException();
       unawaited(HapticFeedback.successNotification());
