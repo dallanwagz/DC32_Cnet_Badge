@@ -25,6 +25,47 @@ enum Error {
 };
 enum Command { CMD_BEGIN = 0x10, CMD_END = 0x11, CMD_ABORT = 0x12, CMD_CONFIRM = 0x13 };
 
+// Does esp_ota_write (OTA_WITH_SEQUENTIAL_WRITES) erase a sector for this chunk? A chunk is shorter than a sector.
+bool erasesSector(uint32_t offset, size_t len);
+
+// Before an erase the badge waits until the phone has acknowledged its packets (G22).
+const uint32_t SEND_WAIT_MS = 300;       // per erase
+const uint32_t SEND_FIRST_LOOK_MS = 20;  // at BEGIN
+
+// What the wait needs from the badge
+class SendSource {
+public:
+  virtual ~SendSource() {}
+  // Free places for LE packets in the controller and in the host. False: no answer within limitMs.
+  virtual bool look(uint32_t limitMs, uint16_t &inController, uint16_t &inHost) = 0;
+  virtual bool linkGone() = 0;
+  virtual uint32_t nowMs() = 0;
+  virtual void pause() = 0;              // about 1 ms
+};
+
+class SendWait {
+public:
+  enum Answer { WAIT, GO, GIVE_UP };
+  struct Tally { uint32_t erases, waits, totalMs, longestMs, givenUp; };
+  SendWait() : mostController_(0), mostHost_(0), unsent_(0), lost_(0), tally_() {}
+  // A new transfer. The host's number starts over: Bluedroid never gives back the place of a notification whose link
+  // went away.
+  void begin(SendSource &from);
+  void beforeErase(SendSource &from);    // returns when the erase may begin, after SEND_WAIT_MS at the latest
+  const Tally &tally() const { return tally_; }
+  void clearTally() { tally_ = Tally(); }
+
+  void look(uint16_t freeInController, uint16_t freeInHost);  // the most seen free is all there is
+  Answer answer(uint32_t waitedMs);
+  uint32_t unsent() const { return unsent_; }
+private:
+  uint16_t mostController_;
+  uint16_t mostHost_;
+  uint32_t unsent_;
+  uint32_t lost_;      // given up: they do not hold back an erase again
+  Tally tally_;
+};
+
 // FIPS 180-4 SHA-256.
 class Sha256 {
 public:

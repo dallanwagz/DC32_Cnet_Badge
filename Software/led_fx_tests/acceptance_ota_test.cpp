@@ -1189,6 +1189,132 @@ void test_quiet_watch() {
   endTest();
 }
 
+// The badge as the wait sees it: a clock, and packets that the phone acknowledges at a given time
+struct FakeSends : public ota::SendSource {
+  uint32_t now = 0xFFFFFFF0u;     // the clock wraps during the test
+  uint32_t start = now;
+  uint32_t ackedAt = 0;           // ms after start; until then one packet is under way
+  uint32_t goneAt = 0xFFFFFFFFu;
+  uint32_t stuckFrom = 0xFFFFFFFFu;
+  int looks = 0;
+  uint32_t age() const { return now - start; }
+  bool look(uint32_t limitMs, uint16_t &c, uint16_t &h) override {
+    looks++;
+    if (age() >= stuckFrom) { now += limitMs; return false; }
+    c = age() < ackedAt ? 9 : 10;
+    h = 9;
+    return true;
+  }
+  bool linkGone() override { return age() >= goneAt; }
+  uint32_t nowMs() override { return now; }
+  void pause() override { now++; }
+};
+
+void test_wait_before_erase() {
+  beginTest("G22_OV15_which_chunk_erases");
+  {
+    CHECK(ota::erasesSector(0, 505) && !ota::erasesSector(505, 505) && !ota::erasesSector(3535, 505) && ota::erasesSector(4040, 505));
+    CHECK(ota::erasesSector(3591, 505) && ota::erasesSector(4096, 505));
+    int erases = 0;
+    for (uint32_t chunk = 0; chunk < 330; ++chunk) {
+      if (!ota::erasesSector(chunk * 505, 505)) continue;
+      if ((erases >= 1 && erases <= 9) || erases == 37) CHECK(chunk % 4 == 0);
+      if (erases >= 10 && erases <= 18) CHECK(chunk % 4 == 1);
+      erases++;
+    }
+    CHECK(erases == 41);
+  }
+  endTest();
+
+  beginTest("G22_OV16_wait_for_unsent_packets");
+  {
+    typedef ota::SendWait W;
+    for (int host = 0; host < 2; ++host) {
+      W w;
+      w.look(10, 9);
+      CHECK(w.answer(0) == W::GO && w.unsent() == 0);
+      w.look(host ? 10 : 9, host ? 8 : 9);
+      CHECK(w.unsent() == 1 && w.answer(0) == W::WAIT && w.answer(299) == W::WAIT && w.answer(300) == W::GIVE_UP);
+      CHECK(w.answer(0) == W::GO);                       // lost: it does not hold back the next erase
+      w.look(host ? 10 : 8, host ? 7 : 9);
+      CHECK(w.unsent() == 2 && w.answer(0) == W::WAIT);
+      w.look(10, 9);
+      CHECK(w.answer(0) == W::GO);
+      w.look(9, 9);
+      CHECK(w.answer(0) == W::WAIT && w.answer(300) == W::GIVE_UP && w.answer(0) == W::GO);
+    }
+    W w;
+    w.look(9, 9);
+    CHECK(w.answer(0) == W::GO);                         // the first look finds one under way and cannot know it
+    w.look(10, 9);
+    w.look(9, 9);
+    CHECK(w.answer(0) == W::WAIT);
+  }
+  {
+    // A second transfer: the host lost a place with the last link. No packet, no wait.
+    struct Places : public FakeSends {
+      uint16_t c = 10, h = 9;
+      bool look(uint32_t, uint16_t &inController, uint16_t &inHost) override { inController = c; inHost = h; return true; }
+    } s;
+    ota::SendWait w;
+    w.begin(s);
+    s.h = 8;
+    w.begin(s);
+    CHECK(w.unsent() == 0 && w.answer(0) == ota::SendWait::GO);
+    w.look(10, 7);
+    CHECK(w.unsent() == 1 && w.answer(0) == ota::SendWait::WAIT);
+    s.c = 9;                                             // the controller's places are known since the start
+    w.begin(s);
+    CHECK(w.unsent() == 1 && w.answer(0) == ota::SendWait::WAIT);
+    w.beforeErase(s);                                    // lost in the transfer before, on the same link: one wait, not two
+    w.beforeErase(s);
+    CHECK(w.tally().erases == 2 && w.tally().waits == 1 && w.tally().givenUp == 1 && w.tally().totalMs == 300);
+    w.begin(s);
+    CHECK(w.tally().erases == 0 && w.tally().totalMs == 0 && w.answer(0) == ota::SendWait::WAIT);
+  }
+  endTest();
+
+  beginTest("G22_OV18_the_wait_always_ends");
+  {
+    ota::SendWait w;
+    FakeSends s;
+    w.begin(s);
+    w.beforeErase(s);                                    // nothing under way
+    CHECK(s.age() == 0 && w.tally().erases == 1 && w.tally().waits == 0 && s.looks == 2);
+    s.ackedAt = 12;
+    w.beforeErase(s);
+    CHECK(s.age() == 12 && w.tally().waits == 1 && w.tally().totalMs == 12 && w.tally().givenUp == 0);
+    s.ackedAt = 0xFFFFFFFFu;                             // never acknowledged
+    w.beforeErase(s);
+    CHECK(s.age() == 312 && w.tally().longestMs == 300 && w.tally().totalMs == 312 && w.tally().givenUp == 1);
+    w.beforeErase(s);
+    CHECK(s.age() == 312 && w.tally().erases == 4 && w.tally().waits == 2);
+  }
+  {
+    ota::SendWait w;                                     // the link goes away during the wait
+    FakeSends s;
+    w.begin(s);
+    s.ackedAt = 0xFFFFFFFFu;
+    s.goneAt = 40;
+    w.beforeErase(s);
+    CHECK(s.age() == 40 && w.tally().givenUp == 0 && w.tally().longestMs == 40);
+  }
+  for (uint32_t from : { 0u, 100u }) {                   // Bluedroid's task does not answer, from the start or during a wait
+    ota::SendWait w;
+    FakeSends s;
+    w.begin(s);
+    s.ackedAt = 0xFFFFFFFFu;
+    s.stuckFrom = from;
+    w.beforeErase(s);
+    CHECK(s.age() == 300 && w.tally().longestMs == 300 && w.tally().givenUp == (from ? 1u : 0u));
+    FakeSends stuck;
+    stuck.stuckFrom = 0;
+    w.begin(stuck);
+    CHECK(stuck.age() == ota::SEND_FIRST_LOOK_MS);
+  }
+  endTest();
+}
+
 } // namespace
 
 int main() {
@@ -1211,6 +1337,7 @@ int main() {
   test_waits_for_a_call();
   test_starts_over_after_a_drop();
   test_quiet_watch();
+  test_wait_before_erase();
 
   printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed > 0 ? 1 : 0;

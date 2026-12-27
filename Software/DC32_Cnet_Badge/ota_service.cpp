@@ -42,6 +42,8 @@ const uint32_t CONFIRM_DEADLINE_MS = 600000; // G8: no CONFIRM by then -> roll b
 const int QUEUE_DEPTH = 16;                  // G2
 const int MAX_CONN = 8;                      // conn_id slots for the generation table
 
+void waitBeforeErase();  // G22
+
 // ESP-IDF flash calls behind badge_ota's interface. Only the OTA task uses it.
 class EspOtaFlash : public ota::OtaFlash {
 public:
@@ -53,12 +55,16 @@ public:
   int begin(uint32_t size) override {
     target_ = esp_ota_get_next_update_partition(NULL);
     if (target_ == NULL || target_ == esp_ota_get_running_partition() || size > target_->size) return 1;
+    written_ = 0;
     // Erase each sector just before it is written instead of the whole image up front: a multi-second erase
     // starves Bluetooth and the phone drops the link (G14, found on the badge).
     return esp_ota_begin(target_, OTA_WITH_SEQUENTIAL_WRITES, &handle_) == ESP_OK ? 0 : 1;
   }
   int write(const uint8_t *data, size_t len) override {
-    return esp_ota_write(handle_, data, len) == ESP_OK ? 0 : 1;
+    if (ota::erasesSector(written_, len)) waitBeforeErase();
+    if (esp_ota_write(handle_, data, len) != ESP_OK) return 1;
+    written_ += len;
+    return 0;
   }
   int end() override {
     esp_err_t r = esp_ota_end(handle_);
@@ -75,6 +81,7 @@ public:
 private:
   const esp_partition_t *target_ = NULL;
   esp_ota_handle_t handle_ = 0;
+  uint32_t written_ = 0;
 };
 
 enum ReqKind : uint8_t { REQ_CONTROL, REQ_DATA, REQ_DROPPED };
@@ -128,6 +135,41 @@ std::atomic<bool> stackAsked(false);
 std::atomic<uint32_t> ownerConn(0);
 std::atomic<uint32_t> droppedAt(0);     // the owner's link went down in a transfer (Bluetooth task)
 std::atomic<bool> droppedInTransfer(false);
+
+// G22: the free places are read in Bluedroid's own task, which owns both numbers. The OTA task asks and waits.
+std::atomic<uint16_t> freeInController(0);
+std::atomic<uint16_t> freeInHost(0);
+std::atomic<uint32_t> sendLooks(0);
+
+void lookAtSends(void *) {
+  freeInController = esp_ble_get_sendable_packets_num();
+  freeInHost = esp_ble_get_cur_sendable_packets_num(ownerConn);  // 0 when the link is gone
+  sendLooks++;
+}
+
+class EspSends : public ota::SendSource {
+public:
+  bool look(uint32_t limitMs, uint16_t &inController, uint16_t &inHost) override {
+    const uint32_t before = sendLooks;
+    const uint32_t since = millis();
+    if (!runInBluetooth(lookAtSends)) return false;
+    while (sendLooks == before) {
+      if ((uint32_t)(millis() - since) >= limitMs) return false;
+      vTaskDelay(1);
+    }
+    inController = freeInController;
+    inHost = freeInHost;
+    return true;
+  }
+  bool linkGone() override { return droppedInTransfer; }
+  uint32_t nowMs() override { return millis(); }
+  void pause() override { vTaskDelay(1); }
+};
+
+EspSends sends;            // OTA task only, like the next one
+ota::SendWait sendWait;
+
+void waitBeforeErase() { sendWait.beforeErase(sends); }
 
 // Health check (loop() only)
 std::atomic<bool> advOk(false);
@@ -193,10 +235,11 @@ void otaTask(void *) {
         xSemaphoreGive(gate);
         if (!wasActive && updater.active() && calling) Serial.println("[ota] waits for the end of a call");
         if (!wasActive && updater.active()) {
+          ownerConn = req.connId;
+          sendWait.begin(sends);  // may take 20 ms, so not inside the gate
           // G15: a long supervision timeout and a steady interval for the transfer, so short stalls while
           // flash is written do not drop the link (Apple's limits: interval >= 15 ms, timeout <= 6 s).
           esp_ble_conn_update_params_t p;
-          ownerConn = req.connId;
           portENTER_CRITICAL(&mux);
           memcpy(p.bda, addrs[req.connId % MAX_CONN], 6);
           portEXIT_CRITICAL(&mux);
@@ -209,8 +252,9 @@ void otaTask(void *) {
         }
       }
       else if (req.kind == REQ_DATA) {
+        const uint32_t waitedBefore = sendWait.tally().totalMs;
         updater.data(link, req.buf, req.len, now);
-        const uint32_t took = millis() - now;
+        const uint32_t took = millis() - now - (sendWait.tally().totalMs - waitedBefore);
         if (took > flashWorstMs.load()) flashWorstMs = took;
       }
       else {
@@ -224,6 +268,12 @@ void otaTask(void *) {
     }
     updater.tick(playing.load(), millis(), calling.load());
     if (!updater.active()) updating = false;
+    const ota::SendWait::Tally &w = sendWait.tally();
+    if (!updater.active() && w.erases) {
+      Serial.printf("[ota] erases: %u, %u waited for the phone, %u ms in all, %u ms at most, %u given up\n", (unsigned)w.erases,
+        (unsigned)w.waits, (unsigned)w.totalMs, (unsigned)w.longestMs, (unsigned)w.givenUp);
+      sendWait.clearTally();
+    }
     ota::Link who;
     ota::Error err;
     while (updater.takeRejection(who, err)) {

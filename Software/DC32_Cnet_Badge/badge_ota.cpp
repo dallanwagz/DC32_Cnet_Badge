@@ -415,6 +415,57 @@ void Updater::tick(bool playing, uint32_t nowMs, bool calling) {
   notify_ = true;
 }
 
+bool erasesSector(uint32_t offset, size_t len) {
+  const uint32_t SECTOR = 4096;
+  return offset % SECTOR == 0 || (uint32_t)(offset + len) / SECTOR != offset / SECTOR;
+}
+
+void SendWait::look(uint16_t freeInController, uint16_t freeInHost) {
+  if (freeInController > mostController_) mostController_ = freeInController;
+  if (freeInHost > mostHost_) mostHost_ = freeInHost;
+  unsent_ = (uint32_t)(mostController_ - freeInController) + (uint32_t)(mostHost_ - freeInHost);
+  if (unsent_ < lost_) lost_ = unsent_;
+}
+
+SendWait::Answer SendWait::answer(uint32_t waitedMs) {
+  if (unsent_ <= lost_) return GO;
+  if (waitedMs < SEND_WAIT_MS) return WAIT;
+  lost_ = unsent_;
+  return GIVE_UP;
+}
+
+void SendWait::begin(SendSource &from) {
+  lost_ = 0;
+  mostHost_ = 0;
+  clearTally();
+  uint16_t inController, inHost;
+  if (from.look(SEND_FIRST_LOOK_MS, inController, inHost)) look(inController, inHost);
+}
+
+void SendWait::beforeErase(SendSource &from) {
+  const uint32_t since = from.nowMs();
+  uint32_t waited = 0;
+  bool held = false;
+  Answer a = WAIT;
+  for (;;) {
+    uint16_t inController, inHost;
+    const bool known = from.look(waited < SEND_WAIT_MS ? SEND_WAIT_MS - waited : 0, inController, inHost);
+    if (known) look(inController, inHost);
+    waited = from.nowMs() - since;
+    if (from.linkGone()) break;
+    if (known || waited >= SEND_WAIT_MS) a = answer(waited);
+    if (a != WAIT) break;
+    held = true;
+    from.pause();
+    waited = from.nowMs() - since;
+  }
+  tally_.erases++;
+  if (held) tally_.waits++;
+  tally_.totalMs += waited;
+  if (waited > tally_.longestMs) tally_.longestMs = waited;
+  if (a == GIVE_UP) tally_.givenUp++;
+}
+
 void QuietWatch::begin(uint32_t nowMs) {
   lastMs_ = nowMs;
   steps_ = 0;
