@@ -415,6 +415,63 @@ void Updater::tick(bool playing, uint32_t nowMs, bool calling) {
   notify_ = true;
 }
 
+const char *trialName(Trial t) {
+  static const char *const NAMES[NUM_TRIALS] = { "plain", "still lights", "no modem sleep", "no advertising", "slow",
+    "early parameters", "+9 dBm", "no request", "settled", "erase waits", "erased ahead",
+    "always collide" };
+  return t >= PLAIN && t < NUM_TRIALS ? NAMES[t] : "?";
+}
+
+bool linkIsReady(uint16_t interval, uint16_t latency, uint16_t timeout) {
+  return interval >= LINK_MIN_INTERVAL && interval <= LINK_MAX_INTERVAL && latency == 0 && timeout == LINK_TIMEOUT;
+}
+
+bool waitsForLink(bool ready, uint32_t readyAtMs, uint32_t begunAtMs, uint32_t nowMs) {
+  if ((uint32_t)(nowMs - begunAtMs) >= SETTLE_LIMIT_MS) return false;
+  return !ready || (uint32_t)(nowMs - readyAtMs) < SETTLE_MS;
+}
+
+bool cutsTrial(uint32_t limitMs, uint32_t receivingSinceMs, uint32_t lastChunkMs, uint32_t nowMs) {
+  if (limitMs == 0 || (uint32_t)(nowMs - receivingSinceMs) < limitMs) return false;
+  const int32_t quiet = (int32_t)(nowMs - lastChunkMs);   // below 0: it came after the caller read the clock
+  return quiet < (int32_t)FLOWING_MS;
+}
+
+Trial trialFor(uint32_t mask, uint32_t n) {
+  Trial changed[NUM_TRIALS];
+  uint32_t count = 0;
+  for (int t = PLAIN; t < NUM_TRIALS; ++t) {
+    if (mask & (1u << t)) changed[count++] = (Trial)t;
+  }
+  if (count == 0) return PLAIN;
+  return changed[(n + n / count) % count];
+}
+
+uint32_t collidePauseMs(uint32_t n) {
+  static const uint8_t PAUSES[4] = { 0, 5, 10, 20 };
+  return PAUSES[n % 4];
+}
+
+int32_t sectorErasedBy(uint32_t offset, size_t len) {
+  if (offset % FLASH_SECTOR == 0) return (int32_t)(offset / FLASH_SECTOR);
+  const uint32_t after = (uint32_t)(offset + len) / FLASH_SECTOR;
+  return after != offset / FLASH_SECTOR ? (int32_t)after : -1;
+}
+
+void SendWait::look(uint16_t freeInController, uint16_t freeInHost) {
+  if (freeInController > mostController_) mostController_ = freeInController;
+  if (freeInHost > mostHost_) mostHost_ = freeInHost;
+  unsent_ = (uint32_t)(mostController_ - freeInController) + (uint32_t)(mostHost_ - freeInHost);
+  if (unsent_ < lost_) lost_ = unsent_;
+}
+
+SendWait::Answer SendWait::answer(uint32_t waitedMs) {
+  if (unsent_ <= lost_) return GO;
+  if (waitedMs < SEND_WAIT_MS) return WAIT;
+  lost_ = unsent_;
+  return GIVE_UP;
+}
+
 void QuietWatch::begin(uint32_t nowMs) {
   lastMs_ = nowMs;
   steps_ = 0;

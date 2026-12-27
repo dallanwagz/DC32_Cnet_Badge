@@ -1189,6 +1189,122 @@ void test_quiet_watch() {
   endTest();
 }
 
+void test_trials() {
+  beginTest("G21_OV11_trial_order");
+  const int turns[4] = { ota::PLAIN, ota::EARLY_PARAMETERS, ota::NO_REQUEST, ota::SETTLED };
+  for (uint32_t n = 0; n < 48; ++n) CHECK(ota::trialFor(0x1A1, n) == turns[(n % 4 + n / 4) % 4]);
+  CHECK(ota::trialFor(0x1A1, 4) == ota::EARLY_PARAMETERS && ota::trialFor(0x1A1, 7) == ota::PLAIN);
+  for (int t = 0; t < ota::NUM_TRIALS; ++t) CHECK(strcmp(ota::trialName((ota::Trial)t), "?") != 0);
+  CHECK(ota::asksEarly(ota::SETTLED) && ota::asksEarly(ota::EARLY_PARAMETERS) && !ota::asksEarly(ota::NO_REQUEST) && !ota::asksEarly(ota::PLAIN));
+  for (uint32_t n = 0; n < 4; ++n) {
+    CHECK(ota::trialFor(0x01, n) == ota::PLAIN && ota::trialFor(0, n) == ota::PLAIN);
+    CHECK(ota::trialFor(0x10, n) == ota::SLOW);
+  }
+  endTest();
+
+  beginTest("G21_OV17_erase_variants");
+  const int kinds[4] = { ota::PLAIN, ota::ERASE_WAITS, ota::ERASED_AHEAD, ota::COLLIDE };
+  for (uint32_t n = 0; n < 48; ++n) CHECK(ota::trialFor(0xE01, n) == kinds[(n % 4 + n / 4) % 4]);
+  const uint32_t pauses[4] = { 0, 5, 10, 20 };
+  for (uint32_t n = 0; n < 12; ++n) CHECK(ota::collidePauseMs(n) == pauses[n % 4]);
+  CHECK(!ota::asksEarly(ota::ERASE_WAITS) && !ota::asksEarly(ota::ERASED_AHEAD) && !ota::asksEarly(ota::COLLIDE));
+  endTest();
+
+  beginTest("G21_OV15_which_chunk_erases");
+  CHECK(ota::sectorErasedBy(0, 505) == 0 && ota::sectorErasedBy(505, 505) == -1 && ota::sectorErasedBy(3535, 505) == -1);
+  CHECK(ota::sectorErasedBy(4040, 505) == 1 && ota::sectorErasedBy(8080, 505) == 2 && ota::sectorErasedBy(40905, 505) == 10);
+  CHECK(ota::sectorErasedBy(3591, 505) == 1 && ota::sectorErasedBy(4096, 505) == 1);
+  {
+    int last = -1;
+    for (uint32_t chunk = 0; chunk < 330; ++chunk) {   // each sector once, in order
+      const int32_t s = ota::sectorErasedBy(chunk * 505, 505);
+      if (s < 0) continue;
+      CHECK(s == last + 1);
+      last = s;
+      if ((s >= 1 && s <= 9) || s == 37) CHECK(chunk % 4 == 0);
+      if (s >= 10 && s <= 18) CHECK(chunk % 4 == 1);
+    }
+    CHECK(last == 40);
+  }
+  endTest();
+
+  beginTest("G22_OV16_wait_for_unsent_packets");
+  {
+    typedef ota::SendWait W;
+    for (int host = 0; host < 2; ++host) {
+      W w;
+      w.look(10, 9);
+      CHECK(w.answer(0) == W::GO && w.unsent() == 0);
+      w.look(host ? 10 : 9, host ? 8 : 9);
+      CHECK(w.unsent() == 1 && w.answer(0) == W::WAIT && w.answer(299) == W::WAIT && w.answer(300) == W::GIVE_UP);
+      CHECK(w.answer(0) == W::GO);                       // lost: it does not hold back the next erase
+      w.look(host ? 10 : 8, host ? 7 : 9);
+      CHECK(w.unsent() == 2 && w.answer(0) == W::WAIT);
+      w.look(10, 9);
+      CHECK(w.answer(0) == W::GO);
+      w.look(9, 9);
+      CHECK(w.answer(0) == W::WAIT && w.answer(300) == W::GIVE_UP && w.answer(0) == W::GO);
+      w.begin();
+      w.look(9, 9);                                      // the controller's places are known since the start
+      CHECK(w.answer(0) == W::WAIT);
+    }
+    {
+      W w;                                               // the host lost a place with the last link: no packet, no wait
+      w.look(10, 9);
+      w.begin();
+      w.look(10, 8);
+      CHECK(w.unsent() == 0 && w.answer(0) == W::GO);
+      w.look(10, 7);
+      CHECK(w.unsent() == 1 && w.answer(0) == W::WAIT);
+      w.look(10, 8);
+      CHECK(w.answer(0) == W::GO);
+      w.begin();
+      w.look(10, 7);                                     // one is queued at BEGIN: noticed once a place was free
+      CHECK(w.answer(0) == W::GO);
+      w.look(10, 8);
+      w.look(10, 7);
+      CHECK(w.answer(0) == W::WAIT);
+    }
+    W w;
+    w.look(9, 9);
+    CHECK(w.answer(0) == W::GO);                         // the first look finds one under way and cannot know it
+    w.look(10, 9);
+    w.look(9, 9);
+    CHECK(w.answer(0) == W::WAIT);
+  }
+  endTest();
+
+  beginTest("G21_OV14_age_of_a_link");
+  for (uint32_t t : { 5000u, 0xFFFFF000u }) {
+    CHECK(ota::isYoung(t, t) && ota::isYoung(t, t + 9999u) && !ota::isYoung(t, t + 10000u));
+  }
+  CHECK(ota::SETTLED_MS < ota::HOLD_LIMIT_MS);   // or the hold ends first
+  endTest();
+
+  beginTest("G21_OV12_parameters_in_place");
+  CHECK(ota::linkIsReady(24, 0, 600) && ota::linkIsReady(12, 0, 600));
+  CHECK(!ota::linkIsReady(25, 0, 600) && !ota::linkIsReady(11, 0, 600) && !ota::linkIsReady(24, 1, 600) && !ota::linkIsReady(24, 0, 500));
+  const uint32_t starts[2] = { 7000u, 0xFFFFFF00u };
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t t = starts[i];
+    CHECK(ota::waitsForLink(false, 0, t, t) && ota::waitsForLink(false, 0, t, t + 4999u) && !ota::waitsForLink(false, 0, t, t + 5000u));
+    CHECK(ota::waitsForLink(true, t + 100u, t, t + 599u) && !ota::waitsForLink(true, t + 100u, t, t + 600u));
+    CHECK(!ota::waitsForLink(true, t - 500u, t, t));                    // in place before BEGIN: no wait
+    CHECK(ota::waitsForLink(true, t + 4800u, t, t + 4999u) && !ota::waitsForLink(true, t + 4800u, t, t + 5000u));
+  }
+  endTest();
+
+  beginTest("G21_OV13_a_short_trial_ends_only_while_chunks_arrive");
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t t = starts[i];
+    CHECK(!ota::cutsTrial(10000, t, t + 9990u, t + 9999u) && ota::cutsTrial(10000, t, t + 9990u, t + 10000u));
+    CHECK(ota::cutsTrial(10000, t, t + 9001u, t + 10000u) && !ota::cutsTrial(10000, t, t + 9000u, t + 10000u));
+    CHECK(ota::cutsTrial(10000, t, t + 14505u, t + 14500u));            // the chunk came after the clock was read
+    CHECK(!ota::cutsTrial(0, t, t + 90000u, t + 90000u));
+  }
+  endTest();
+}
+
 } // namespace
 
 int main() {
@@ -1211,6 +1327,7 @@ int main() {
   test_waits_for_a_call();
   test_starts_over_after_a_drop();
   test_quiet_watch();
+  test_trials();
 
   printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed > 0 ? 1 : 0;
