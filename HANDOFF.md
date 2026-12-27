@@ -237,11 +237,12 @@ them. If you change the protocol, add vectors first.
 
 **User flow:** app → Settings → Badge firmware → Update. Takes about 1.5–2.5 min for 1.16 MB.
 
-**The sequence (`SPEC-OTA.md`, with amendments G1–G15):**
+**The sequence (`SPEC-OTA.md`, with amendments G1–G22):**
 
 1. BEGIN carries size, SHA-256 and build. It's refused while music plays, if the size is wrong, if the link isn't
    encrypted, or if the running image isn't yet valid.
-2. The badge asks for a 6 s supervision timeout. It erases each 4 KB sector just before writing it.
+2. The badge asks for a 6 s supervision timeout. It erases each 4 KB sector just before writing it,
+   and only after the phone has acknowledged everything the badge sent (G22, 300 ms at most per sector).
 3. DATA chunks are each up to MTU−7 bytes. The phone keeps at most 8 chunks unacknowledged.
 4. END triggers verification: hash of what was received, ESP-IDF's image check, re-read and hash of the flash.
    Only then does the badge switch its boot slot and restart.
@@ -353,7 +354,11 @@ The first use pairs: hold Play for 3 s first.
    acknowledgements of your processing. OTA therefore uses its own acknowledgements (G2).
 6. **Flash writes and erases starve Bluetooth.** A 3 s up-front erase made the iPhone drop the link. Use
    incremental erase (`OTA_WITH_SEQUENTIAL_WRITES`, G14) and a long supervision timeout (G15), and never do large
-   flash work in a BLE callback.
+   flash work in a BLE callback. **Even one 4 KB erase can kill the link** if it begins while a notification of the
+   badge is still unacknowledged: chunks stop, and 6 s later the link is down with reason 0x08. That was
+   behind most drops of builds 11 to 18: 24 of 42 test transfers were lost without the wait of G22 and 1 of 42 with
+   it, and that one was of another, rarer kind (H26). So send, wait for the acknowledgement, then erase. The log line
+   `[ota] erases: …` at the end of a transfer shows the waits; many "given up" mean packets that never left the badge.
 7. **This Mac couldn't see the badge's adverts at all late in the project** (the phone could). We couldn't fix
    it: the Mac held no pairing, and toggling Bluetooth didn't help. `badgectl` worked earlier the same week. Use
    another computer or the app if you hit this.

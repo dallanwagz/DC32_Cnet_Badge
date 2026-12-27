@@ -8,8 +8,8 @@ extern "C" void *btu_get_current_thread(void);
 extern "C" bool osi_thread_post(void *thread, void (*func)(void *), void *context, int queueIndex, uint32_t timeoutMs);
 
 // Never waits. False when Bluetooth is not up or its queue is full. `func` must be as short as a callback.
-inline bool runInBluetooth(void (*func)(void *)) {
+inline bool runInBluetooth(void (*func)(void *), void *context = nullptr) {
   void *thread = btu_get_current_thread();
-  return thread != nullptr && osi_thread_post(thread, func, nullptr, 0, 0);
+  return thread != nullptr && osi_thread_post(thread, func, context, 0, 0);
 }
 #endif

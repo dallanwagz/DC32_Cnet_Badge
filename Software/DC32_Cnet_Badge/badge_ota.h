@@ -25,6 +25,53 @@ enum Error {
 };
 enum Command { CMD_BEGIN = 0x10, CMD_END = 0x11, CMD_ABORT = 0x12, CMD_CONFIRM = 0x13 };
 
+// Does esp_ota_write (OTA_WITH_SEQUENTIAL_WRITES) erase a sector for this chunk? A chunk is shorter than a sector.
+// Not exact with flash encryption, which this build does not have.
+bool erasesSector(uint32_t offset, size_t len);
+
+// Before an erase the badge waits until the phone has acknowledged its packets (G22).
+const uint32_t SEND_WAIT_MS = 300;       // per erase
+const uint32_t SEND_FIRST_LOOK_MS = 20;  // at BEGIN
+
+// Free places for LE packets, and the request they answer
+struct SendLook { uint32_t number; uint16_t inController, inHost; };
+
+// What the wait needs from the badge
+class SendSource {
+public:
+  virtual ~SendSource() {}
+  virtual bool ask(uint32_t number) = 0;  // false: the request did not go out
+  virtual SendLook answer() = 0;          // the latest
+  virtual bool linkGone() = 0;            // the link of this transfer
+  virtual uint32_t nowMs() = 0;
+  virtual void pause() = 0;              // about 1 ms
+};
+
+class SendWait {
+public:
+  enum Answer { WAIT, GO, GIVE_UP };
+  struct Tally { uint32_t erases, waits, totalMs, longestMs, givenUp; };
+  SendWait() : mostController_(0), mostHost_(0), unsent_(0), lost_(0), number_(0), tally_() {}
+  // A new transfer. The host's number starts over: Bluedroid never gives back the place of a notification whose link
+  // went away.
+  void begin(SendSource &from);
+  void beforeErase(SendSource &from);    // returns when the erase may begin, after SEND_WAIT_MS at the latest
+  const Tally &tally() const { return tally_; }
+  void clearTally() { tally_ = Tally(); }
+
+  void look(uint16_t freeInController, uint16_t freeInHost);  // the most seen free is all there is
+  Answer answer(uint32_t waitedMs);
+  uint32_t unsent() const { return unsent_; }
+private:
+  bool ask(SendSource &from, uint32_t sinceMs, uint32_t limitMs);  // false: no answer in time, or the link is gone
+  uint16_t mostController_;
+  uint16_t mostHost_;
+  uint32_t unsent_;
+  uint32_t lost_;      // given up: they do not hold back an erase again
+  uint32_t number_;    // of the last request
+  Tally tally_;
+};
+
 // FIPS 180-4 SHA-256.
 class Sha256 {
 public:
@@ -59,6 +106,20 @@ struct Link {
   uint16_t connId;
   uint32_t generation;   // increments for every new connection, so a reused conn_id is a different link
   bool encrypted;
+};
+
+// The links by conn_id. The caller locks: the Bluetooth task writes, the OTA task reads.
+class LinkTable {
+public:
+  static const int MAX_CONN = 8;
+  LinkTable() : generation_(), up_() {}
+  void up(uint16_t connId) { generation_[connId % MAX_CONN]++; up_[connId % MAX_CONN] = true; }
+  void down(uint16_t connId) { up_[connId % MAX_CONN] = false; }
+  uint32_t generation(uint16_t connId) const { return generation_[connId % MAX_CONN]; }
+  bool alive(const Link &l) const { return up_[l.connId % MAX_CONN] && generation(l.connId) == l.generation; }
+private:
+  uint32_t generation_[MAX_CONN];
+  bool up_[MAX_CONN];
 };
 
 struct Status {
