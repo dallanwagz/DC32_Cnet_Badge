@@ -57,9 +57,47 @@ public:
   uint8_t press(int pad, const Map &map, uint32_t nowMs);
   uint8_t held(int pad, uint32_t nowMs);          // a later scan with the pad pressed and the finger on it
   uint8_t release(int pad);
+  uint8_t atPress(int pad) const;                 // what the last press ran at once
 private:
   struct Press { PadActions does; uint32_t at; uint32_t repeatAt; bool holdDone; };
   Press presses_[COUNT];
+};
+
+// PF: Rwd and Mute held together forget all phones. Looks at the pads only, never at the map.
+const int FORGET_PAD_A = RWD, FORGET_PAD_B = MUTE;
+const uint32_t FORGET_HOLD_MS = 10000;
+const uint32_t FORGET_TOGETHER_MS = 1000;  // PF4: the second pad comes at most this long after the first
+
+enum HoldStep { HOLD_NONE = 0, HOLD_STARTED, HOLD_DONE, HOLD_CANCELLED };
+
+class ForgetHold {
+public:
+  ForgetHold();
+  HoldStep scan(const bool pressed[COUNT], uint32_t nowMs);  // the debounced pads, once per scan, before their actions
+  void stop() { counting_ = false; }                         // refused: the pads stay taken until released
+  bool takes(int pad) const { return taken_[pad]; }          // PF6: in this scan the pad does nothing of its own
+private:
+  bool down_[COUNT], taken_[COUNT];
+  uint32_t at_[COUNT];
+  bool counting_;
+  uint32_t since_;
+};
+
+// PF7, PF8: what the end of the hold does, and what the lights tell about the forget. Remembers one that command 0x02
+// started and that ended during the hold, so that the hold does not start another.
+enum ForgetTell { TELL_NOTHING = 0, TELL_START, TELL_RUNNING, TELL_DONE, TELL_FAILED };
+
+class ForgetWatch {
+public:
+  ForgetWatch() : phase_(IDLE), ended_(TELL_NOTHING) {}
+  void holdBegins() { phase_ = HOLDING; ended_ = TELL_NOTHING; }
+  void drop() { phase_ = IDLE; }                      // the hold was cancelled, or its start refused
+  ForgetTell holdDone(bool running, bool bondsLeft);  // TELL_START: the caller starts one and shows it running, or drop()
+  ForgetTell forgetEnded(bool allGone);               // any forget, whoever started it
+private:
+  enum Phase { IDLE, HOLDING, SHOWING };
+  Phase phase_;
+  ForgetTell ended_;
 };
 
 }  // namespace pads

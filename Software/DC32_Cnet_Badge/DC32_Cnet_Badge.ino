@@ -158,6 +158,9 @@ TouchButton buttons[pads::COUNT] = {
 	TOUCH_BUTTON("Mute", MUTEPIN),
 };
 pads::Dispatcher padDispatcher;   // turns presses into actions, with settings.padMap
+pads::ForgetHold forgetHold;      // Rwd and Mute held together (SPEC-PADS PF)
+static_assert(pads::FORGET_HOLD_MS == ledfx::FORGET_HOLD_MS, "the bar must run out when the hold is over");
+pads::ForgetWatch forgetWatch;    // what the lights tell about the forget it starts or finds running
 bool lightsSwitchedOff = false;   // by the "lights off or on" action; not saved (PM9)
 uint8_t padChanges = 0;           // settings changed with a pad since the start (PS5)
 uint8_t padChangesShown = 0;      // those the readable SETTINGS value already holds; this is what the app is told (PMA1)
@@ -641,7 +644,75 @@ void padPressed(TouchButton &b) {
 	wakeLights();
 }
 
+// "Forget all phones", from the app or with two pads (SPEC-PAIR K6, K45). False: refused during an update (G6).
+bool forgetPhones(uint32_t now) {
+	otasvc::Gate gate;  // no update begins between the look and the start (SPEC-PAIR K32)
+	if (gate.updating() || otasvc::restarting()) return false;
+	if (pairsvc::forgetting()) return true;
+	prefs.putUChar("forget", FORGET_BOOTS);  // first, so that a power cut does not leave a phone behind (K24)
+	prefs.remove("lastphone");
+	pairsvc::startForget(now);
+	return true;
+}
+
+void showForgetTell(pads::ForgetTell tell, uint32_t now) {
+	switch (tell) {
+		case pads::TELL_RUNNING: renderer.showForget(ledfx::FORGET_RUNNING, now); break;
+		case pads::TELL_DONE:    renderer.showForget(ledfx::FORGET_DONE, now); break;
+		case pads::TELL_FAILED:  renderer.showForget(ledfx::FORGET_REFUSED, now); break;
+		default: break;
+	}
+}
+
+// The 10 s are over: starts a forget, unless command 0x02 did during the hold (SPEC-PADS PF7)
+void forgetHoldDone(uint32_t now) {
+	const bool bondsLeft = esp_ble_get_bond_device_num() > 0 || esp_bt_gap_get_bond_device_num() > 0;
+	const pads::ForgetTell tell = forgetWatch.holdDone(pairsvc::forgetting(), bondsLeft);
+	if (tell != pads::TELL_START) {
+		Serial.println("[pads] Rwd and Mute held: the app started a forget meanwhile");
+		showForgetTell(tell, now);
+	} else if (forgetPhones(now)) {
+		Serial.println("[pads] Rwd and Mute held: forgetting all phones");
+		showForgetTell(pads::TELL_RUNNING, now);
+	} else {
+		Serial.println("[pads] Rwd and Mute held: refused, an update runs");
+		forgetWatch.drop();
+		renderer.showForget(ledfx::FORGET_REFUSED, now);
+	}
+}
+
+// Rwd and Mute held together (SPEC-PADS PF). `isNew`: the pads pressed in this scan, which have run nothing yet
+void forgetHoldStep(pads::HoldStep step, const bool isNew[pads::COUNT], uint32_t now) {
+	switch (step) {
+		case pads::HOLD_STARTED:
+			for (int id : { pads::FORGET_PAD_A, pads::FORGET_PAD_B }) {
+				if (!isNew[id] && padDispatcher.atPress(id) == pads::ACT_MUTE) muteOnOff(now);  // undone (PF6)
+			}
+			if (pairsvc::forgetting()) {
+				forgetHold.stop();
+			} else if (otasvc::active() || otasvc::restarting()) {
+				forgetHold.stop();
+				renderer.showForget(ledfx::FORGET_REFUSED, now);
+				Serial.println("[pads] Rwd and Mute held: refused, an update runs");
+			} else {
+				forgetWatch.holdBegins();
+				renderer.showForget(ledfx::FORGET_HOLDING, now);
+			}
+			break;
+		case pads::HOLD_DONE:
+			forgetHoldDone(now);
+			break;
+		case pads::HOLD_CANCELLED:
+			forgetWatch.drop();
+			renderer.showForget(ledfx::FORGET_CANCELLED, now);
+			Serial.println("[pads] Rwd and Mute: cancelled");
+			break;
+		default: break;
+	}
+}
+
 void scanTouchButtons(uint32_t now) {
+	bool pressed[pads::COUNT], changed[pads::COUNT], isNew[pads::COUNT];
 	for (int id = 0; id < pads::COUNT; id++) {
 		TouchButton &b = buttons[id];
 		b.raw = touchRead(b.pin);
@@ -652,19 +723,21 @@ void scanTouchButtons(uint32_t now) {
 			b.touching = touching;
 			b.changedAt = now;
 		}
+		changed[id] = b.touching != b.pressed && now - b.changedAt >= TOUCH_DEBOUNCE_MS;
+		if (changed[id]) b.pressed = b.touching;
+		pressed[id] = b.pressed;
+		isNew[id] = changed[id] && b.pressed;
+	}
+	forgetHoldStep(forgetHold.scan(pressed, now), isNew, now);
 
+	for (int id = 0; id < pads::COUNT; id++) {
+		TouchButton &b = buttons[id];
+		if (isNew[id]) padPressed(b);
+		if (forgetHold.takes(id)) continue;  // SPEC-PADS PF6
 		uint8_t action = pads::ACT_NONE;
-		if (b.touching != b.pressed && now - b.changedAt >= TOUCH_DEBOUNCE_MS) {
-			b.pressed = b.touching;
-			if (b.pressed) {
-				padPressed(b);
-				action = padDispatcher.press(id, settings.padMap, now);
-			} else {
-				action = padDispatcher.release(id);
-			}
-		} else if (b.pressed && b.touching) {
-			action = padDispatcher.held(id, now);
-		}
+		if (isNew[id]) action = padDispatcher.press(id, settings.padMap, now);
+		else if (changed[id]) action = padDispatcher.release(id);
+		else if (b.pressed && b.touching) action = padDispatcher.held(id, now);
 		runPadAction(action, b, now);
 	}
 }
@@ -867,11 +940,7 @@ void runCommand(const player::Command &command, uint32_t now) {
 			break;
 		}
 		case player::OP_FORGET_BONDS:
-			if (otasvc::active()) break;  // refused during an update (G6)
-			if (pairsvc::forgetting()) break;
-			prefs.putUChar("forget", FORGET_BOOTS);  // first, so that a power cut does not leave a phone behind (K24)
-			prefs.remove("lastphone");
-			pairsvc::startForget(now);
+			forgetPhones(now);
 			break;
 		case player::OP_PLAY_PAUSE: playPause(); break;
 		case player::OP_NEXT:
@@ -920,10 +989,12 @@ void forgetLoop(uint32_t now) {
 			break;
 		case pairing::FORGET_DONE:
 			prefs.remove("forget");
+			showForgetTell(forgetWatch.forgetEnded(true), now);
 			a2dp_sink.set_connectable(true);
 			advertiseBle();
 			break;
 		case pairing::FORGET_GAVE_UP:  // the note stays, so the next start tries again
+			showForgetTell(forgetWatch.forgetEnded(false), now);
 			a2dp_sink.set_connectable(true);
 			advertiseBle();
 			break;
@@ -953,6 +1024,7 @@ void reconnectLoop(uint32_t now) {
 	if (pairsvc::reconnectLoop(now, gate.updating(), phone)) a2dp_sink.connect_to(phone);
 	gate.setCalling(pairsvc::calling());
 	if (!gate.updating() && pairsvc::newAudioPhone(phone)) prefs.putBytes("lastphone", phone, sizeof(phone));  // K26
+	pairsvc::bondLoop(now, gate.updating());  // K36, K40
 }
 
 void bleLoop(uint32_t now) {
@@ -1180,8 +1252,10 @@ void updateLeds(uint32_t now) {
 
 	ledfx::Rgb frame[ledfx::NUM_LEDS];
 	renderer.render(in, frame);
-	// An update's progress picture replaces everything (SPEC-OTA U3); C2 brightness still applies
-	if (otasvc::picture(now, frame)) {
+	if (renderer.forgetShown()) {
+		// Nothing covers or darkens the two-pad hold (SPEC-PADS PF8)
+	} else if (otasvc::picture(now, frame)) {
+		// An update's progress picture replaces everything else (SPEC-OTA U3); C2 brightness still applies
 		for (int i = 0; i < ledfx::NUM_LEDS; i++) {
 			frame[i].r = (uint8_t)((uint32_t)frame[i].r * settings.brightness / 255);
 			frame[i].g = (uint8_t)((uint32_t)frame[i].g * settings.brightness / 255);
@@ -1333,6 +1407,7 @@ void setup() {
 	pairsvc::takeOverClassicEvents(ccall_app_gap_callback);
 
 	resumeForget();
+	pairsvc::bondLoop(millis(), false);  // SPEC-PAIR K36
 
 	// The BLE control channel comes up after the A2DP sink (I10)
 	startBle();

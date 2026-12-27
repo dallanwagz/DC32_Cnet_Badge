@@ -55,6 +55,15 @@ void main() {
     await _shot(tester, '01m-connect-hold-play');
   });
 
+  testWidgets('connect: pairing failed twice', (tester) async {
+    await pumpApp(tester, link(now: status(pairing: 40))..refusePairing = true,
+        store: MemoryStore(), phone: FakePhone(isAndroid: false));
+    await settle(tester, 1000);
+    await tapKey(tester, 'pair-button');
+    await tapKey(tester, 'pair-button');
+    await _shot(tester, '01n-connect-stuck');
+  });
+
   testWidgets('connect: pairing refused', (tester) async {
     await pumpApp(tester, link()..refusePairing = true, store: MemoryStore());
     await settle(tester, 1000);

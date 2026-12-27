@@ -121,7 +121,7 @@ SPEC-IDLE.md stay true unless a rule here overrides them.
 - G6 Audio: BEGIN is refused while the A2DP stream is started or AVRCP reports playing (E_PLAYING). During
   PREPARING/RECEIVING/VERIFYING the Play pad does not start playback; if audio starts anyway before the commit,
   the transfer aborts with E_PLAYING. Settings saves are deferred and FORGET_BONDS is refused while an OTA is
-  active.
+  active (2026-12-26: so is the same thing started with two pads, SPEC-PADS PF7).
 - G7 Baseline: the USB-installed firmware boots with otadata from boot_app0.bin (image state not VALID). When the
   running image's state is anything but VALID or PENDING_VERIFY (a USB install), it marks itself valid once
   local readiness (G8) is reached. BEGIN requires esp_ota_get_state_partition(running) == VALID (else

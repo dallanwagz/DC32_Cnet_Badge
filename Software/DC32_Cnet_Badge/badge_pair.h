@@ -24,10 +24,23 @@ struct OfferInputs {
   int classicBonds;   // negative: could not be read
   int classicLinks;
   bool audioIdle;
+  bool bondIsTheirs;  // the only Classic bond can be that of the phone that asks (K38)
 };
 Offer offerAudioKey(const OfferInputs &in);
 uint8_t keysFor(Offer offer);
 const char *offerText(Offer offer);
+
+// K38: whether a private address belongs to this identity key (as the stack keeps it, lowest byte first)
+typedef void (*Aes128)(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
+bool resolves(const uint8_t addr[6], const uint8_t irk[16], Aes128 aes);
+
+// K36: an LE bond in flash. `order`: the lower, the newer.
+struct Bond {
+  uint8_t addr[6];
+  uint8_t identity[6];
+  int order;
+};
+bool superseded(const Bond *bonds, int count, int i);  // the same phone has a newer one
 
 // K4: what the pinned SDK's bte_appl_cfg holds before the first security call
 const size_t SDK_CONFIG_LEN = 8;
@@ -53,9 +66,31 @@ bool decodeAudioLink(const uint8_t *data, size_t len, AudioLink *out);
 bool worthNotifying(const uint8_t before[AUDIO_LINK_LEN], const uint8_t now[AUDIO_LINK_LEN]);  // K11
 Audio audioFor(bool connected, bool connecting, bool identityKnown, const uint8_t identity[6], const uint8_t peer[6]);
 
-// Whether a "pairing or encryption done" for `event` ends the pairing that was offered the key (K5). Not when it is about
-// another phone that is connected; an address nobody has counts as the pairing's, because it can change along the way.
-bool endsOffer(const uint8_t event[6], const uint8_t offeredTo[6], bool eventIsAnotherLink);
+// K5, K39, K44: the pairing the window let in, and the offer that goes with it. Used under the lock that also guards the
+// table of links.
+class Admission {
+public:
+  Admission() : granted_(false), offered_(false), addressed_(false), keys_(false), withdrawn_(false), failures_(0), at_(0) {}
+  bool granted() const { return granted_; }
+  bool offered() const { return offered_; }
+  bool withdrawn() const { return withdrawn_; }
+  void windowOpened() { withdrawn_ = failures_ >= 2; }
+  void ask(uint32_t nowMs, bool windowOpen, bool offer);     // a request, and its answer...
+  void from(const uint8_t addr[6]);                          // ...and who sent it, which the stack tells just after
+  void gotKeys() { keys_ = true; }
+  struct End {
+    bool paired;                                             // a new phone, let in by the window
+    bool wasOffered;
+  };
+  End ended(const uint8_t addr[6], bool success);            // a result; only one from the address that asked counts
+  bool poll(uint32_t nowMs, bool anyLink, uint32_t limitMs); // true: an offered pairing went silent, and is over now
+private:
+  void offerFailed();
+  bool granted_, offered_, addressed_, keys_, withdrawn_;
+  int failures_;                                             // offered ones in a row
+  uint32_t at_;
+  uint8_t addr_[6];
+};
 
 // K10
 const uint32_t PAGE_GAP_MS = 30000;

@@ -35,6 +35,9 @@ enum ConnectStage {
 
   /// The badge said no: its pairing window is closed.
   refused,
+
+  /// Pairing failed twice in a row with the window open (SPEC-PAIR K46).
+  stuck,
 }
 
 /// The link of an operation went away before it finished.
@@ -96,6 +99,9 @@ class BadgeController extends ChangeNotifier {
 
   /// The person may need to answer the phone's pairing question.
   static const Duration pairLimit = Duration(seconds: 60);
+
+  /// With fewer seconds of the badge's pairing window left, a failure counts as a refusal (SPEC-PAIR K46).
+  static const int pairingMargin = 3;
 
   final BadgeLink link;
   final BundledFirmwareLoader firmwareLoader;
@@ -353,6 +359,10 @@ class BadgeController extends ChangeNotifier {
     if (now == _bluetooth || now == PhoneBluetooth.unknown) return; // SRA10
     final hadProblem = _bluetooth != PhoneBluetooth.unknown && _bluetooth != PhoneBluetooth.ready;
     _bluetooth = now;
+    if (now == PhoneBluetooth.off) {
+      _failedPairings = 0; // what the screen asked for (K46)
+      if (_stage == ConnectStage.stuck) _stage = ConnectStage.ready;
+    }
     if (now == PhoneBluetooth.notAllowed) {
       _access = null;
       unawaited(_lookAtAccess());
@@ -592,6 +602,8 @@ class BadgeController extends ChangeNotifier {
 
   /// The person picked a badge or tapped Pair since the screen opened (N10).
   bool _personActed = false;
+  /// Pairings in a row that failed with the badge's window open (SPEC-PAIR K46).
+  int _failedPairings = 0;
   bool _probed = false;
   bool _probedWithSound = false;
   int _pairingSeconds = 0;
@@ -606,6 +618,9 @@ class BadgeController extends ChangeNotifier {
 
   /// Seconds left in which the selected badge accepts new phones; 0 when closed or not known.
   int get pairingSeconds => _pairingSeconds;
+
+  /// The badge said no, and its window is closed or about to close (SPEC-PAIR K46).
+  bool get windowClosed => _stage == ConnectStage.refused && _pairingSeconds < pairingMargin;
 
   void _showConnect({bool outOfReach = false, FoundBadge? refused}) {
     _stopReconnect();
@@ -695,7 +710,7 @@ class BadgeController extends ChangeNotifier {
   }
 
   void _select(FoundBadge badge) {
-    if (_selected?.id != badge.id) _pairingSeconds = 0;
+    if (_selected?.id != badge.id) _pairingSeconds = _failedPairings = 0;
     _selected = badge;
     _stage = ConnectStage.ready;
     _changed();
@@ -749,18 +764,31 @@ class BadgeController extends ChangeNotifier {
     final reuse = _probed && link.deviceId == badge.id && _probedWithSound == withSound;
     final generation = reuse ? _generation : _newGeneration();
     _probed = false;
+    var windowOpen = false;
     try {
       if (!reuse && !await _open(badge.id, generation, withSound: withSound)) throw const LinkLostException();
+      if (reuse) {
+        // Read again: notifications may have stopped, and then the last one says nothing about now (K46)
+        final now = await _guard(link.readStatus());
+        if (generation != _generation) throw const LinkLostException();
+        _status = now;
+      }
+      _pairingSeconds = _status!.pairingSecondsLeft;
+      windowOpen = _pairingSeconds >= pairingMargin;
       final settings = await _guard(link.readSettings(), pairLimit);
       if (generation != _generation) throw const LinkLostException();
       unawaited(HapticFeedback.successNotification());
       _ready(RememberedBadge(badge.id, badge.name), settings, pairedNow: withSound);
       _stage = ConnectStage.ready;
+      _failedPairings = 0;
     } catch (error) {
       if (_disposed || _phase != AppPhase.connect) return;
       unawaited(HapticFeedback.errorNotification());
-      _stage = error is PairingRefusedException ? ConnectStage.refused : ConnectStage.ready;
-      if (error is! PairingRefusedException && !_blocked) _say(plainError(error)); // the screen says it already
+      if (windowOpen && !_blocked) _failedPairings++;
+      _stage = windowOpen && _failedPairings >= 2
+          ? ConnectStage.stuck
+          : (error is PairingRefusedException ? ConnectStage.refused : ConnectStage.ready);
+      if (_stage == ConnectStage.ready && !_blocked) _say(plainError(error)); // the screen says it already
       _changed();
       _background ? _letGo() : _probeLost();
     }

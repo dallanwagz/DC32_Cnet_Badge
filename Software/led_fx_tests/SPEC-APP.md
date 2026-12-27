@@ -82,7 +82,7 @@ Amended 2026-12-22 by `SPEC-PADS.md` (PA31..PA39): the pad editor on Device / To
 - N4 After 60 s without success the app shows Connect. If the remembered badge is then seen in the scan, the app
   connects to it by itself, once per appearance of the screen. Tapping the chip while offline opens Connect at once.
 - N5 If the badge refuses the remembered phone, the app stops retrying and shows Connect with the pairing refusal.
-- N6 Connect picks the strongest badge found (the person can pick another), connects to it and reads STATUS, which
+- N6 (two failed pairings in a row: SPEC-PAIR K46) Connect picks the strongest badge found (the person can pick another), connects to it and reads STATUS, which
   needs no pairing, to show the pairing window and its seconds left. "Pair this badge" then reads SETTINGS, which
   makes the phone pair. If the link is gone by then, it connects again first.
 - N7 During a firmware update the app's own reconnecting is off; the updater owns the link (G8). When the update

@@ -55,7 +55,12 @@ uint8_t Dispatcher::press(int pad, const Map &map, uint32_t nowMs) {
   p.at = nowMs;
   p.repeatAt = nowMs + REPEAT_DELAY_MS;
   p.holdDone = false;
-  return p.does.hold == ACT_NONE ? p.does.tap : ACT_NONE;
+  return atPress(pad);
+}
+
+uint8_t Dispatcher::atPress(int pad) const {
+  const PadActions &a = presses_[pad].does;
+  return a.hold == ACT_NONE ? a.tap : (uint8_t)ACT_NONE;
 }
 
 uint8_t Dispatcher::held(int pad, uint32_t nowMs) {
@@ -73,6 +78,51 @@ uint8_t Dispatcher::held(int pad, uint32_t nowMs) {
 uint8_t Dispatcher::release(int pad) {
   const Press &p = presses_[pad];
   return p.does.hold == ACT_NONE || p.holdDone ? (uint8_t)ACT_NONE : p.does.tap;
+}
+
+ForgetHold::ForgetHold() : counting_(false), since_(0) {
+  memset(down_, 0, sizeof(down_));
+  memset(taken_, 0, sizeof(taken_));
+  memset(at_, 0, sizeof(at_));
+}
+
+HoldStep ForgetHold::scan(const bool pressed[COUNT], uint32_t nowMs) {
+  bool isNew = false, others = false;
+  for (int i = 0; i < COUNT; ++i) {
+    if (!down_[i]) taken_[i] = false;  // the scan of the release was still taken
+    if (pressed[i] && !down_[i]) at_[i] = nowMs;
+    if (i == FORGET_PAD_A || i == FORGET_PAD_B) isNew = isNew || (pressed[i] && !down_[i]);
+    else others = others || pressed[i];
+    down_[i] = pressed[i];
+  }
+  const int a = FORGET_PAD_A, b = FORGET_PAD_B;
+  const bool both = pressed[a] && pressed[b] && !others;
+  if (counting_) {
+    if (both && (uint32_t)(nowMs - since_) < FORGET_HOLD_MS) return HOLD_NONE;
+    counting_ = false;
+    return both ? HOLD_DONE : HOLD_CANCELLED;
+  }
+  if (!both || !isNew || taken_[a] || taken_[b]) return HOLD_NONE;
+  if ((uint32_t)(nowMs - at_[a]) > FORGET_TOGETHER_MS || (uint32_t)(nowMs - at_[b]) > FORGET_TOGETHER_MS) return HOLD_NONE;
+  counting_ = taken_[a] = taken_[b] = true;
+  since_ = nowMs;
+  return HOLD_STARTED;
+}
+
+ForgetTell ForgetWatch::holdDone(bool running, bool bondsLeft) {
+  phase_ = SHOWING;
+  if (running) return TELL_RUNNING;
+  if (ended_ == TELL_NOTHING || (ended_ == TELL_DONE && bondsLeft)) return TELL_START;
+  phase_ = IDLE;
+  return ended_;
+}
+
+ForgetTell ForgetWatch::forgetEnded(bool allGone) {
+  const ForgetTell end = allGone ? TELL_DONE : TELL_FAILED;
+  if (phase_ == HOLDING) ended_ = end;
+  if (phase_ != SHOWING) return TELL_NOTHING;
+  phase_ = IDLE;
+  return end;
 }
 
 }  // namespace pads
