@@ -349,13 +349,14 @@ void Updater::linkDropped(const Link &link) {
   if (active() && owner(link)) cancel();
 }
 
-void Updater::tick(bool playing, uint32_t nowMs) {
+void Updater::tick(bool playing, uint32_t nowMs, bool calling) {
   if (!active()) return;
   if (playing) {
     fail(E_PLAYING);
     return;
   }
   if (state_ == PREPARING) {
+    if (calling && (uint32_t)(nowMs - lastTraffic_) < HOLD_LIMIT_MS) return;  // lastTraffic_: the BEGIN
     if (flash_.begin(size_) != 0) {
       fail(E_FLASH);
       return;
@@ -412,6 +413,90 @@ void Updater::tick(bool playing, uint32_t nowMs) {
   hasOwner_ = false;
   doneAt_ = nowMs;
   notify_ = true;
+}
+
+bool erasesSector(uint32_t offset, size_t len) {
+  const uint32_t SECTOR = 4096;
+  return offset % SECTOR == 0 || (uint32_t)(offset + len) / SECTOR != offset / SECTOR;
+}
+
+void SendWait::look(uint16_t freeInController, uint16_t freeInHost) {
+  if (freeInController > mostController_) mostController_ = freeInController;
+  if (freeInHost > mostHost_) mostHost_ = freeInHost;
+  unsent_ = (uint32_t)(mostController_ - freeInController) + (uint32_t)(mostHost_ - freeInHost);
+  if (unsent_ < lost_) lost_ = unsent_;
+}
+
+SendWait::Answer SendWait::answer(uint32_t waitedMs) {
+  if (unsent_ <= lost_) return GO;
+  if (waitedMs < SEND_WAIT_MS) return WAIT;
+  lost_ = unsent_;
+  return GIVE_UP;
+}
+
+bool SendWait::ask(SendSource &from, uint32_t sinceMs, uint32_t limitMs) {
+  if (!from.ask(++number_)) return false;
+  for (;;) {
+    const SendLook seen = from.answer();
+    if (seen.number == number_) {   // not a late answer to an older request
+      look(seen.inController, seen.inHost);
+      return true;
+    }
+    if (from.linkGone() || (uint32_t)(from.nowMs() - sinceMs) >= limitMs) return false;
+    from.pause();
+  }
+}
+
+void SendWait::begin(SendSource &from) {
+  lost_ = 0;
+  mostHost_ = 0;
+  clearTally();
+  ask(from, from.nowMs(), SEND_FIRST_LOOK_MS);
+}
+
+void SendWait::beforeErase(SendSource &from) {
+  const uint32_t since = from.nowMs();
+  uint32_t waited;
+  bool held = false;
+  Answer a = WAIT;
+  for (;;) {
+    const bool known = ask(from, since, SEND_WAIT_MS);
+    waited = from.nowMs() - since;
+    if (!known) held = true;
+    if (from.linkGone()) break;
+    if (known || waited >= SEND_WAIT_MS) a = answer(waited);
+    if (!known && a == GO) a = GIVE_UP;   // no answer in all that time
+    if (a != WAIT) break;
+    held = true;
+    from.pause();
+  }
+  tally_.erases++;
+  if (held) tally_.waits++;
+  tally_.totalMs += waited;
+  if (waited > tally_.longestMs) tally_.longestMs = waited;
+  if (a == GIVE_UP) tally_.givenUp++;
+}
+
+void QuietWatch::begin(uint32_t nowMs) {
+  lastMs_ = nowMs;
+  steps_ = 0;
+  longestMs_ = 0;
+}
+
+bool QuietWatch::look(uint32_t dataMs, uint32_t nowMs) {
+  // A chunk that came after begin(), and after the last one seen
+  if ((int32_t)(dataMs - lastMs_) > 0) {
+    const uint32_t gap = dataMs - lastMs_;
+    if (gap > longestMs_) longestMs_ = gap;
+    lastMs_ = dataMs;
+    steps_ = 0;
+  }
+  if ((int32_t)(nowMs - lastMs_) <= 0) return false;  // it arrived after the caller looked at the clock
+  const uint32_t quiet = nowMs - lastMs_;
+  if (quiet > longestMs_) longestMs_ = quiet;
+  if (quiet / QUIET_STEP_MS <= steps_) return false;
+  steps_ = quiet / QUIET_STEP_MS;
+  return true;
 }
 
 }  // namespace ota

@@ -18,6 +18,25 @@ void setPlaying(bool playing);
 // An update is running (PREPARING, RECEIVING or VERIFYING): Play must not start music, settings saves wait and
 // FORGET_BONDS is refused (G6).
 bool active();
+// The update is done and the badge restarts within RESTART_DELAY_MS (G5, G17).
+bool restarting();
+// loop() only, for what must not begin during an update (SPEC-PAIR K32). BEGIN is admitted in the OTA task; while a Gate
+// exists it waits, so updating() stays true to its word. Keep it short, and never two at once.
+class Gate {
+public:
+  Gate();
+  ~Gate();
+  bool updating() const { return active(); }
+  // The badge is calling a phone over Classic: an update that begins now waits for the end of it (G16)
+  void setCalling(bool calling);
+private:
+  Gate(const Gate &);
+  Gate &operator=(const Gate &);
+};
+// From loop(): what the link does during a transfer, for the serial log (G19).
+void watchLoop(uint32_t nowMs);
+// GAP event hook (Bluetooth task): the answer to watchLoop()'s question; 127 when there is none.
+void rssiRead(int8_t rssi);
 // The progress picture (U3/G12): true when it replaces everything else this frame.
 bool picture(uint32_t nowMs, ledfx::Rgb out[ledfx::NUM_LEDS]);
 // GAP event hook: advertising start completed (G8 local readiness).

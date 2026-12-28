@@ -265,14 +265,14 @@ static void testModeChanges() {
   r.render(in, out);
   CHECK(!(out[0].r == 120 && out[0].b == 120), "setMode starts no overlay");
   // nextMode wraps and starts overlay
-  r.setMode(MODE_COMET);
+  r.setMode(MODE_COUNT - 1);
   r.nextMode(0);
   CHECK(r.mode() == MODE_GRADIENT, "nextMode wraps to gradient");
   r.prevMode(0);
-  CHECK(r.mode() == MODE_COMET, "prevMode wraps back to comet");
+  CHECK(r.mode() == MODE_MIRROR, "prevMode wraps back to the last mode");
   r.render(in, out);
   bool lit = true;
-  for (int i = 0; i <= MODE_COMET; ++i)
+  for (int i = 0; i <= MODE_MIRROR; ++i)
     if (!(out[i].r == 120 && out[i].b == 120)) lit = false;
   CHECK(lit, "nextMode/prevMode show EVENT_MODE overlay");
 }

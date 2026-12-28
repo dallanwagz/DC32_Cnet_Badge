@@ -72,7 +72,7 @@ SPEC-IDLE.md stay true unless a rule here overrides them.
 - V1 Build: `Software/tools/bundle_firmware.sh` compiles the firmware (pinned toolchain, min_spiffs), and
   writes `badge_app/assets/firmware/badge.bin` plus `badge.json` `{build, version, size, sha256}`; both are
   listed in pubspec.yaml assets. The app reads them at start.
-- V2 Settings tab, "Badge firmware" section: shows the badge's version (INFO) and the bundled version. When the
+- V2 (now in the Device tab, SPEC-APP.md U2, 2026-12-22) Settings tab, "Badge firmware" section: shows the badge's version (INFO) and the bundled version. When the
   bundled build is newer, an "Update badge firmware" button; otherwise "Reinstall firmware" under an advanced
   expander. Both confirm first ("Keep the phone near the badge and the badge powered; music must be stopped;
   about 2 minutes").
@@ -121,7 +121,7 @@ SPEC-IDLE.md stay true unless a rule here overrides them.
 - G6 Audio: BEGIN is refused while the A2DP stream is started or AVRCP reports playing (E_PLAYING). During
   PREPARING/RECEIVING/VERIFYING the Play pad does not start playback; if audio starts anyway before the commit,
   the transfer aborts with E_PLAYING. Settings saves are deferred and FORGET_BONDS is refused while an OTA is
-  active.
+  active (2026-12-26: so is the same thing started with two pads, SPEC-PADS PF7).
 - G7 Baseline: the USB-installed firmware boots with otadata from boot_app0.bin (image state not VALID). When the
   running image's state is anything but VALID or PENDING_VERIFY (a USB install), it marks itself valid once
   local readiness (G8) is reached. BEGIN requires esp_ota_get_state_partition(running) == VALID (else
@@ -168,3 +168,128 @@ SPEC-IDLE.md stay true unless a rule here overrides them.
   6 s supervision timeout (Apple's accessory limits), and logs the result. Found on the badge: one of three full
   transfers lost its link at about 88%; flash writes can briefly stall Bluetooth, and the default iOS supervision
   timeout left too little margin.
+- G16 (amends G3, G6) While the badge calls a phone over Classic (SPEC-PAIR K32), an admitted BEGIN stays in PREPARING: esp_ota_begin runs
+  when the call has ended, or 16 s after BEGIN at the latest. An unanswered call takes about 5 s; both clients wait 60 s for RECEIVING. ABORT, a
+  dropped link and starting audio end the update as always. Admission (BEGIN to PREPARING) happens under the lock that loop() holds while it
+  begins a call. Vectors: held at +0 and at +15999 ms, no flash call; released, or +16000 ms: begin, RECEIVING; held in RECEIVING: no effect.
+- G17 (amends G5) Between DONE and the restart the badge closes its Classic links (SPEC-PAIR K33). The restart comes after the same 1500 ms, whether that worked or not. It is not held back for the link: SPEC-PAIR K35 says why that is not
+  needed, and what happens when the link does not close in time.
+
+## Lost links during a transfer (H, G18, G19; 2026-12-22)
+
+What the serial log of 9 transfers shows (builds 8 to 14, one badge, one iPhone next to it):
+
+- H1 Three transfers lost the link with reason 0x08, the supervision timeout: the badge's controller received no valid packet for 6 s. Each time the chunks came steadily,
+  then stopped, and the link went down 6 s after the last "received" line. The phone was back within 0 to 1 s.
+- H2 Two transfers (received by builds 13 and 14) had a silence of 6 to 7 s between two "received" lines near the start and went on. The first then succeeded, the second dropped later.
+  Whether the link or only the data was silent is not in the log.
+- H3 The host stack cannot cause 0x08. An app that stops writing, a full queue, missing credits and a lost notification all leave the controllers exchanging empty or refused
+  packets, and each of those restarts the timeout. Only the controllers or the radio can.
+- H4 Not a long flash operation: the status line came every 0.5 s through all three silences, and with the cache off loop() stands still too. The controller's interrupt runs from
+  IRAM (`CONFIG_BTDM_CTRL_HLI`), an erase yields every 10 ms (`CONFIG_SPI_FLASH_YIELD_DURING_ERASE`), and no chunk was left to write.
+- H5 Not explained by Classic: page scan takes 11.25 ms (22.5 ms interlaced) of every 1.28 s, and a silence of 6 s is 200 connection events in a row. Two drops happened without a
+  Classic link and one with a paused one; no Classic link came or went, and no pairing window was open.
+- H6 Open: a fault inside the closed controller library (`libbtdm_app.a`), or the phone's radio. ESP-IDF 4.4.6 lists "Fixed instant setting for BLE LLC procedures with instants on
+  ESP32"; the pinned core has 4.4.5. If one side changes the channel map or the timing at another moment than the other, both listen in the wrong place until the timeout, and a
+  new link works at once, which fits H1. It is a suspicion: nothing in the log shows such a procedure.
+- H7 A tenth transfer (build 14 to 15) stopped at 10100 bytes with the link up; the owner tapped retry 19 s after BEGIN. 5 s after BEGIN the log has "LE link secure ... known phone" without a
+  "link down" before it. That is the same link: a second one would have its own number, and events are not kept for 8 minutes. The stack raises it whenever encryption starts, also for a
+  key refresh on a running link (`btu_hcif_encryption_key_refresh_cmpl_evt`), and only the phone, as the central, can start that. A phone does so by itself, or because the badge
+  refused a request as not encrypted. In that second case the badge also throws away chunks in silence, since a write without response gets no error (`gatts_process_write_req`), which would
+  fit: chunks from about second 2, the app's status read 3 s after the last progress, re-encryption at second 5. Not proven; "encrypted" in G19 will tell.
+- H8 The errors after the tap were made by the old app, not by the radio. It found RECEIVING from the stopped transfer, its BEGIN was refused (11, G4), it took that state for the answer to BEGIN and sent
+  offset 0 to a transfer that stood at 10100: error 5.
+
+What later runs added (builds 15 to 18 and trial builds). The missing numbers are in the notes of the trial branch (PR 22); they are not needed for a rule.
+
+- H9 (2026-12-22, build 15) The drops follow the bytes sent since BEGIN, not the time, with a period of about 147 KB.
+- H13 (2026-12-24) After some silences the link lived on, but the badge's packets from before stayed unsent until the link ended, and later transfers on that link ran with them still counted. LE delivers in order, so the
+  controller lost these packets or never reported them.
+- H21 (2026-12-26, build 18, 160 trials of 6 s) 68 silences, 67 of them just after the erase of a sector that began with the first chunk of a group of 4: 67 of 1176 such erases, against 1 of 1495 for an erase on the 2nd to 4th
+  chunk. The first chunk of a group comes just after a status notification (G2). With 505 bytes in a chunk that is so in sectors 1 to 9 and again every 36 sectors, 147.7 KB: the period of H9.
+- H22 In those silences the status from just before the erase never left the controller.
+- H24 (2026-12-27, trial builds of build 18, audio connected, no music) Three runs in which transfers without and with the wait of G22 took turns:
+
+  | run | each transfer | links lost without the wait | with the wait |
+  |---|---|---|---|
+  | 3 | 6 s | 2 of 41 | 0 of 40 |
+  | 4 | 6 s | 4 of 40 | 0 of 40 |
+  | 6, trials 1 to 60 | 45 s | 17 of 30 | 0 of 30 |
+  | 6, all 95 trials | 45 s | 26 of 47 | 1 of 48 (H26) |
+
+  The rule for run 6 was fixed before it began (pass: at least 5 of 30 lost without the wait, 0 of 30 with it). The run went on after that; the second line is the whole run, ended by hand on 2026-12-27 at 15:42. Build 19 then took 16 complete updates in a row, all confirmed, with no lost link. In all 17 losses of the first 60 the last erase began 0.1 ms after a chunk and 3 to 8 ms after a status, with a packet unsent (one in 16 of them,
+  four in the other, on a link with lost packets, H13). In runs 3 and 4 the wait still counted wrongly and gave up once in most transfers; run 6 had the version of G22.
+  In the first 60, with the wait, 5 of 6032 erases began with a packet unsent, 4 waits were given up, and it took 2.3 s of 45 s. The transfers were no slower (median 845 KB against 824 KB in 45 s).
+- H25 Still not known: what goes wrong inside the controller, and whether the empty queue or only the later erase helps. Most erases with a packet unsent do not end the link (740 of 757 in run 6).
+- H26 A second kind of loss, at the start of a transfer, which the wait does not prevent: run 3, trial 91 (without the wait) and run 6, trial 71 (with it). Both stopped at 1515 bytes (3 chunks), 0.2 to 0.3 s after BEGIN and just
+  after the erase of sector 0, with no packet unsent. The parameters asked for at BEGIN (G15) had not been confirmed, so the link was still on the phone's 720 ms and went down 0.7 s after the last chunk. Whether the change of
+  parameters, the erase or the radio is behind it is not known. The app starts over (G18).
+
+Rules:
+
+- G22 (2026-12-27; amends G14; from H21 to H24) Before a chunk that makes the badge erase a sector is written, the OTA task waits until none of the badge's LE packets is under way: none in the host's queues and none in the
+  controller that the phone has not acknowledged. With several LE links the controller's number covers all of them; the host's covers the owner's link and the queues that all links share, not what waits on another link.
+  - It waits 300 ms at most for each erase, also when Bluedroid's task does not answer. Then the erase goes ahead, and the packets that were still under way count as lost (H13) until fewer are, so that one lost packet costs one
+    wait and not one per sector. BEGIN forgets them, so a new transfer on the same link may wait for them once more.
+  - "Under way" means fewer free places than the most seen: for the controller since the start of the badge, for the host since BEGIN. The host's number has to be taken anew: Bluedroid counts a notification that is still queued
+    when its link goes away as queued until the next restart. So a packet that the host already holds at BEGIN is noticed only once a place has become free.
+  - A lost link ends the wait, also while Bluedroid's task has not answered. That is the link of this transfer, by conn_id and generation, known before the transfer counts as running; it depends on nothing that loop() does.
+  - Each look has a number, and only the answer with that number counts. An erase whose look got no answer in 300 ms is logged as waited and given up.
+  - Which chunk erases follows from the offset. That is exact only without flash encryption, which is off in this build (CONFIG_SECURE_FLASH_ENC_ENABLED is not set).
+  - Chunks, ABORT, BEGIN and the news of a lost link go into the OTA task's queue meanwhile (16 places, the window is 8 chunks) and are handled after the write, in order.
+  - Only the OTA task waits, never a Bluetooth callback. Both numbers are read in Bluedroid's own task.
+  - When a transfer ends, one line: "[ota] erases: <n>, <n> waited for the phone, <ms> ms in all, <ms> ms at most, <n> given up". "Longest flash write" (G19) does not include the wait.
+  - Verify, commit, confirm and rollback are as before.
+- G18 (amends V3, G4, G9) A link lost before the commit does not end the update. The client closes the link, waits 1 s and connects again, at most 5 times with 15 s each, reads
+  SETTINGS (encrypts) and INFO, and then:
+  1. END was sent, in this transfer or an earlier one. While INFO says that a transfer still runs, ask again every 0.5 s, 30 s at most: VERIFYING, or RECEIVING with END still in the badge's queue. OTA state DONE: the badge is about to restart; go on with G8.
+  2. END was sent, INFO has the new build and image state 1: the badge already runs the new image; go on with CONFIRM.
+  3. INFO says ERROR: INFO has no error code, so the client reads the OTA status. If the error is not one of the three below, the update ends with it. It is this update's error: BEGIN is sent only after an
+     older one was cleared, and an ERROR found before the first BEGIN does not count.
+  4. Otherwise the update starts over with BEGIN at offset 0, at most 3 times (4 transfers). After that it ends with a message that says so and that the badge keeps its firmware.
+  A lost link is: reported by the phone, a call that fails or takes longer than 8 s, or status IDLE during the transfer. With the link up these count the same, and the client closes the link
+  itself: no progress for 10 s (H2 recovered after 7), and the errors that say chunks got lost or late: 5 (offset), 12 (timeout), 14 (overflow). Every other error ends the update as before.
+  If the badge reports a running transfer before BEGIN, the client sends ABORT once, which ends an older transfer of the same link (H8) and is refused for another link's (G4). Then it waits up
+  to 10 s for the badge to notice the end of the old link, and reports E_BUSY after that.
+  Still running after 30 s: the update ends, says that the badge is still busy, and does not say which firmware it keeps.
+  Cancel works until END is sent. From then on the badge may commit before the client hears of it, so the app takes the Cancel button away, sends no ABORT and claims nothing: the update runs on to CONFIRM or
+  to the badge's own error. If the transfer starts over, Cancel is back; one that was asked for in between stops it there. (An abort that says "may restart into the new firmware" was rejected: the badge would
+  run an image nobody confirms and roll back 10 minutes later.) The app shows "Trying again" while it connects and then "The connection was interrupted, so the update started over. This is try 2 of 4."
+  On the badge nothing changes: it discards the partial image with the link, and verify, commit, confirm and rollback are as before.
+- G20 An update stays with the badge it began with. Every later connection, after a lost link and after the restart, goes to the same device id (iOS and macOS: the identifier of CoreBluetooth; Android and others:
+  the address, which is public and fixed). Another badge is never taken instead, whatever its name; if the first one stays away, the update ends. The app connects by id and does not scan.
+- G19 Serial diagnostics, printed only by loop(). While RECEIVING without a chunk for 1 s, and every further second: one "[ota] quiet for ..." line, one extra status notification
+  (the probe) and one question for the RSSI; the RSSI is also read every 5 s. At the end or the loss of a transfer one summary line. How to read a silence:
+  - "encrypted 0" (-1: not known): the badge refuses the phone's requests and drops its chunks (H7).
+  - "status reads" goes up: the link lives, and the app is there but its chunks do not arrive or it does not send them.
+  - no status reads, and "packets unsent" stays above 0 after the first probe: the probe did not get out, or the stack was not told that it did. With reason 0x08 after it: the link was dead (H6).
+  - no status reads, 0 unsent: the phone's radio takes packets, and the app is silent.
+  - "stack answered" grows beyond 1 s: the badge's Bluetooth task is stuck. If only the age of the RSSI grows (asked every second in a silence): its controller does not answer.
+  - "queue" stays above 0, or "longest flash write" is above 1000 ms: the OTA task or the flash is stuck.
+
+Vectors:
+
+- OV1 Image of 20000 bytes, drops at 12000, 5000 and 19999 bytes: 4 BEGINs, the update succeeds. Four drops: 4 BEGINs, it ends, no commit. On the badge: BEGIN from the new link
+  while the old one still owns a transfer is E_BUSY; after the drop the state is IDLE with 0 bytes, and the new BEGIN starts at 0.
+- OV2 (END sent, restarts so far, INFO build, image state, OTA state; the update installs build 16): (no,0,15,0,0) and (no,2,15,0,0) start over; (no,3,15,0,0) gives up;
+  (yes,0,15,0,0) starts over; (yes,3,15,0,0) gives up; (yes,0,16,0,0) starts over (a reinstall: still the old image); (yes,3,16,1,0) confirms; (yes,3,15,0,3) waits for the
+  restart; (no,0,15,0,3) starts over. With OTA state ERROR after END: error 7 fails with 0 or 3 restarts; error 5 starts over with 0 and gives up with 3.
+- OV3 The link drops at END: before the commit, 2 BEGINs; after it, seen while the badge verifies, before or after the restart, 1 BEGIN. All four end with CONFIRM.
+- OV4 Quiet since t: a line at t+1000 and t+2000, none at t+999, t+1001 and t+1999; a chunk starts the count again; a look at t+6100 after a gap gives one line, not six; the same
+  across the wrap of millis().
+- OV5 Of the errors 1 to 14 only 5, 12 and 14 start over. Chunk 3 of the first transfer is lost: error 5, a new link, 2 BEGINs, the update succeeds.
+- OV6 From some chunk on none arrives, the link stays up and status reads work: "Trying again" 10 to 14 s after the start of the stall, 2 BEGINs, the update succeeds. The same at the last chunk.
+- OV7 RECEIVING with 10100 bytes from an older transfer of the same link: ABORT, then BEGIN, and it succeeds at once.
+- OV8 The badge ends the transfer with an error at END and the link drops before the client has read it: 3, 6, 7 and 8 end the update with that error after 1 BEGIN; 5, 12 and 14 give 2 BEGINs and success. An error 7
+  from before the update does not end it. If the link drops again while the error is read, the client connects again, 5 times at most.
+- OV9 Cancel right after END: BEGIN, END, CONFIRM and no ABORT, and the update succeeds; with a bad image it ends with error 7. A drop at END before the commit, then Cancel in the second transfer: ABORT; and Cancel after that one lost its link too, with the badge out of reach: it ends at once.
+- OV15 Which chunk of 505 bytes makes the badge erase a sector (as esp_ota_write does): at 0, 4040 and 8080 yes, at 505 to 3535 no. One that ends exactly at 4096: yes, and the one at 4096: yes again. In sectors 1 to 9 it is the
+  1st chunk of a group of 4, in 10 to 18 the 2nd, in 37 the 1st again.
+- OV16 G22 with 10 places in the controller and 9 in the host. All free: go. One packet in either: wait at 0 and 299 ms, give up at 300 ms. After that the same one packet: go at once; two: wait; none, then one: wait. The most
+  places seen free count as all: after BEGIN one packet in the controller: wait; 8 places in the host: go, and 7 after that: wait. One lost packet from the transfer before: the first erase waits 300 ms, the second does not.
+- OV18 The wait ends: at once with nothing under way; after 12 ms when the phone acknowledges then; after 300 ms when it never does; after 40 ms when the link is lost then; after 300 ms when Bluedroid's task stops answering, from
+  the start or 100 ms into the wait (counted as waited and given up); after 40 ms when the link is lost then and Bluedroid's task does not answer. At BEGIN no answer costs 20 ms. All across the wrap of millis().
+- OV19 The look at BEGIN is answered after 25 ms with "all free", 5 ms into the first erase; since then a packet is under way until 50 ms. The late answer does not count: the erase begins after 50 ms.
+- OV20 The owner's link drops and a phone that is already connected begins before anything else has run: its erase waits for its packet (30 ms). The old owner's link drops 10 ms into the new transfer's wait: it goes on to 30 ms.
+  The new owner's drops: the wait ends at 10 ms. A conn_id that is used again is another link.
+- OV10 Two badges with the same name, the wrong one heard first after the start; a drop at 3000 bytes: only the first badge gets connections and writes. If it is gone, the update ends and the other one is untouched.

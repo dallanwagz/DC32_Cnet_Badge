@@ -1,6 +1,7 @@
 // Director-written acceptance test: the P7 vectors of SPEC-BLE.md, byte for byte.
 // SPEC-IDLE Q4 supersedes the P7 encodings (protocol v2): V1/V2 stay valid decode inputs, their re-encodings
-// are now the 20-byte v2 value (byte 0 = 02, idle defaults 08 0A 02 FF appended), and STATUS is 10 bytes (W5).
+// are the longer value of the current protocol, and STATUS is 10 bytes (W5).
+// SPEC-V3 (2026-12-22): that is now the 36-byte v3 value (byte 0 = 03, V1's defaults appended).
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fony_bitman/protocol.dart';
 
@@ -18,12 +19,15 @@ void main() {
   });
   test('V1 encode(defaults)', () {
     expect(BadgeSettings.defaults().encode().toList(),
-        hex('02 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF')); // W1
+        hex('04 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03 08 0A 02 FF 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20'
+            ' 01 FF 03 0C 02 0B 05 00 04 00 06 00')); // SPEC-PADS PV1
   });
   test('V2 decode clamps, re-encode', () {
     final r = BadgeSettings.decode(hex('01 07 00 FF FF FF FF FF FF 00 FF 05 78 79 04 FF'));
     expect(r.isOk, isTrue);
-    expect(r.settings!.encode().toList(), hex('02 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF'));
+    expect(r.settings!.encode().toList(),
+        hex('04 00 08 64 C8 3C 28 64 20 05 78 05 78 78 05 14 08 0A 02 FF 00 3A 1F FF C8 1F E0 FF 2E 88 FF 9A 2E 00 00 20'
+            ' 01 FF 03 0C 02 0B 05 00 04 00 06 00'));
   });
   test('V3 errors', () {
     final v1 = hex('01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03');
@@ -47,7 +51,7 @@ void main() {
   test('V6 decode(V1) == defaults and round trip', () {
     final d = BadgeSettings.decode(hex('01 00 FF 19 3C 14 0F 0F 0A 14 14 14 14 14 14 03')).settings!;
     expect(d.encode().toList(), BadgeSettings.defaults().encode().toList());
-    for (var m = 0; m < 4; m++) {
+    for (var m = 0; m < 7; m++) {
       for (final b in [8, 100, 255]) {
         final s = BadgeSettings.defaults()..mode = m..brightness = b..touchThreshold = [5, 6, 7, 118, 119, 120];
         expect(BadgeSettings.decode(s.encode()).settings!.encode().toList(), s.encode().toList());

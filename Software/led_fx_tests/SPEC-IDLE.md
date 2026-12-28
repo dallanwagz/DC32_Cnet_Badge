@@ -5,6 +5,9 @@ a slow cyan breath while audio was connected but paused. This replaces both with
 sequences, colour cycles) that the person picks, plus a short flash when the audio link comes or goes.
 Everything in SPEC.md and SPEC-BLE.md stays true unless a rule here overrides it.
 
+Amended 2026-12-22 by `SPEC-V3.md`: SETTINGS v3 (Q1, J2), palettes in E3..E10, dimming after D5; a v1 write now keeps
+the idle fields (E12).
+
 ## D. Renderer (led_fx.h / led_fx.cpp)
 
 - D1 New enum `IdleAnim { IDLE_RAINBOW = 0, IDLE_THEATER, IDLE_WIPE, IDLE_LARSON, IDLE_TWINKLE, IDLE_FIRE,
@@ -19,7 +22,7 @@ Everything in SPEC.md and SPEC-BLE.md stays true unless a rule here overrides it
   raises them itself when `in.connected` changes between two renders (never on the first render). They use a
   separate slot from R11's overlay, last LINK_FLASH_MS = 1000 ms (expiry observed on every render, like A12), and
   a newer one replaces an older one.
-- D5 Precedence (replaces R8 and C4; first match wins):
+- D5 Precedence (replaces R8 and C4; first match wins; 2026-12-26: the pictures of SPEC-PADS PF8 come before all of these):
   1. EVENT_BONDED overlay active -> every pixel (0, 120, 0).
   2. Pairing open -> PAIRING (C4 0b).
   3. Link flash active -> LINK_UP: every pixel (0, 90, 90); LINK_DOWN: every pixel (0, 0, 120).
@@ -97,7 +100,7 @@ Everything in SPEC.md and SPEC-BLE.md stays true unless a rule here overrides it
 
 ## K. App and badgectl
 
-- K1 The Flutter app's protocol.dart implements Q1..Q4 (and keeps passing the P7 vectors that still apply: V4;
+- K1 (screen layout replaced by SPEC-APP.md U2, 2026-12-22) The Flutter app's protocol.dart implements Q1..Q4 (and keeps passing the P7 vectors that still apply: V4;
   V1/V2 now decode as v1 input). The Lights tab gets an "When no music is playing" section: animation cards
   (Rainbow, Theater chase, Color wipe, Scanner, Twinkle, Fire, Breathe, Comets, Cycle all) and sliders for idle
   speed (shown as 0.2x..4.0x), minutes per animation (enabled only for Cycle all) and idle brightness. The header

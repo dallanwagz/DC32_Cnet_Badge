@@ -8,10 +8,11 @@ namespace {
 // One limits table for every byte of the SETTINGS characteristic (index = byte offset).
 struct FieldLimit { uint8_t min, max, def; };
 
-// byte 0 is the version, fixed at PROTO_VERSION. Bytes 16..19 are v2 (SPEC-IDLE Q1).
-const FieldLimit kLimits[SETTINGS_LEN] = {
-  { 1,   1,   1 },  // 0  version
-  { 0,   3,   0 },  // 1  mode
+// byte 0 is the version, fixed at PROTO_VERSION. Bytes 16..19 are v2 (SPEC-IDLE Q1), 20..35 v3 (SPEC-V3 V1).
+// The pad map after them has rules of its own (SPEC-PADS PM6).
+const FieldLimit kLimits[SETTINGS_LEN_V3] = {
+  { PROTO_VERSION, PROTO_VERSION, PROTO_VERSION },  // 0  version
+  { 0,   ledfx::MODE_COUNT - 1, 0 },  // 1  mode
   { 8,   255, 255 },  // 2  brightness
   { 5,   100, 25 },   // 3  fallPxPerS
   { 0,   200, 60 },   // 4  peakHold10ms
@@ -30,9 +31,17 @@ const FieldLimit kLimits[SETTINGS_LEN] = {
   { 2,   40, 10 },    // 17 idleSpeedX10
   { 1,   60, 2 },     // 18 idleCycleMin
   { 8,   255, 255 },  // 19 idleBrightness
+  { 0,   ledfx::MAX_STOPS, 0 },  // 20 paletteStops
+  { 0,   255, 0x3A }, { 0, 255, 0x1F }, { 0, 255, 0xFF },  // 21 palette[0]
+  { 0,   255, 0xC8 }, { 0, 255, 0x1F }, { 0, 255, 0xE0 },  // 24 palette[1]
+  { 0,   255, 0xFF }, { 0, 255, 0x2E }, { 0, 255, 0x88 },  // 27 palette[2]
+  { 0,   255, 0xFF }, { 0, 255, 0x9A }, { 0, 255, 0x2E },  // 30 palette[3]
+  { 0,   1,   0 },    // 33 beatFlash
+  { 0,   240, 0 },    // 34 dimAfterMin
+  { 0,   255, 32 },   // 35 dimLevel
 };
 
-// P4: every field is clamped to its limits, except mode, which becomes 0 when > 3.
+// P4: every field is clamped to its limits, except mode, which becomes 0 when out of range.
 // (idleAnim above 8 clamps to 8, which is its max, so the general rule covers it.)
 uint8_t clampField(int index, uint8_t v) {
   const FieldLimit &l = kLimits[index];
@@ -70,6 +79,16 @@ Settings defaults() {
   s.idleSpeedX10 = kLimits[17].def;
   s.idleCycleMin = kLimits[18].def;
   s.idleBrightness = kLimits[19].def;
+  s.paletteStops = kLimits[20].def;
+  for (int i = 0; i < ledfx::MAX_STOPS; ++i) {
+    s.palette[i].r = kLimits[21 + 3 * i].def;
+    s.palette[i].g = kLimits[22 + 3 * i].def;
+    s.palette[i].b = kLimits[23 + 3 * i].def;
+  }
+  s.beatFlash = kLimits[33].def;
+  s.dimAfterMin = kLimits[34].def;
+  s.dimLevel = kLimits[35].def;
+  s.padMap = pads::defaultMap();
   return s;
 }
 
@@ -90,17 +109,32 @@ bool equal(const Settings &a, const Settings &b) {
   if (a.idleSpeedX10 != b.idleSpeedX10) return false;
   if (a.idleCycleMin != b.idleCycleMin) return false;
   if (a.idleBrightness != b.idleBrightness) return false;
-  return true;
+  if (a.paletteStops != b.paletteStops) return false;
+  if (memcmp(a.palette, b.palette, sizeof(a.palette)) != 0) return false;
+  if (a.beatFlash != b.beatFlash) return false;
+  if (a.dimAfterMin != b.dimAfterMin) return false;
+  if (a.dimLevel != b.dimLevel) return false;
+  return pads::equal(a.padMap, b.padMap);
+}
+
+bool settingsLength(size_t len) {
+  return len == (size_t)SETTINGS_LEN || len == (size_t)SETTINGS_LEN_V3 || len == (size_t)SETTINGS_LEN_V2 ||
+    len == (size_t)SETTINGS_LEN_V1;
 }
 
 DecodeResult decodeSettings(const uint8_t *data, size_t len, Settings *out) {
-  if (data == NULL) return DECODE_BAD_LENGTH;
-  bool v1 = len == (size_t)SETTINGS_LEN_V1;
-  if (!v1 && len != (size_t)SETTINGS_LEN) return DECODE_BAD_LENGTH;
-  if (data[0] != (v1 ? PROTO_VERSION_V1 : PROTO_VERSION)) return DECODE_BAD_VERSION;
+  return mergeSettings(data, len, defaults(), out);
+}
+
+DecodeResult mergeSettings(const uint8_t *data, size_t len, const Settings &base, Settings *out) {
+  if (data == NULL || !settingsLength(len)) return DECODE_BAD_LENGTH;
+  const uint8_t version = len == (size_t)SETTINGS_LEN ? PROTO_VERSION
+                        : len == (size_t)SETTINGS_LEN_V3 ? PROTO_VERSION_V3
+                        : len == (size_t)SETTINGS_LEN_V2 ? PROTO_VERSION_V2 : PROTO_VERSION_V1;
+  if (data[0] != version) return DECODE_BAD_VERSION;
   if (out == NULL) return DECODE_OK;
 
-  Settings s = defaults();   // a v1 value keeps the idle defaults
+  Settings s = base;
   s.mode = clampField(1, data[1]);
   s.brightness = clampField(2, data[2]);
   s.fallPxPerS = clampField(3, data[3]);
@@ -113,11 +147,30 @@ DecodeResult decodeSettings(const uint8_t *data, size_t len, Settings *out) {
     s.touchThreshold[i] = clampField(9 + i, data[9 + i]);
   }
   s.touchHysteresis = clampField(15, data[15]);
-  if (!v1) {
+  if (version >= PROTO_VERSION_V2) {
     s.idleAnim = clampField(16, data[16]);
     s.idleSpeedX10 = clampField(17, data[17]);
     s.idleCycleMin = clampField(18, data[18]);
     s.idleBrightness = clampField(19, data[19]);
+  }
+  if (version >= PROTO_VERSION_V3) {
+    s.paletteStops = clampField(20, data[20]);
+    for (int i = 0; i < ledfx::MAX_STOPS; ++i) {
+      s.palette[i].r = data[21 + 3 * i];
+      s.palette[i].g = data[22 + 3 * i];
+      s.palette[i].b = data[23 + 3 * i];
+    }
+    s.beatFlash = clampField(33, data[33]);
+    s.dimAfterMin = clampField(34, data[34]);
+    s.dimLevel = data[35];
+  }
+  if (version >= PROTO_VERSION) {
+    pads::Map map;
+    for (int i = 0; i < pads::COUNT; ++i) {
+      map.pad[i].tap = data[36 + 2 * i];
+      map.pad[i].hold = data[37 + 2 * i];
+    }
+    s.padMap = pads::correct(map, base.padMap);
   }
   *out = s;
   return DECODE_OK;
@@ -141,6 +194,45 @@ void encodeSettings(const Settings &s, uint8_t out[SETTINGS_LEN]) {
   out[17] = clampField(17, s.idleSpeedX10);
   out[18] = clampField(18, s.idleCycleMin);
   out[19] = clampField(19, s.idleBrightness);
+  out[20] = clampField(20, s.paletteStops);
+  for (int i = 0; i < ledfx::MAX_STOPS; ++i) {
+    out[21 + 3 * i] = s.palette[i].r;
+    out[22 + 3 * i] = s.palette[i].g;
+    out[23 + 3 * i] = s.palette[i].b;
+  }
+  out[33] = clampField(33, s.beatFlash);
+  out[34] = clampField(34, s.dimAfterMin);
+  out[35] = s.dimLevel;
+  const pads::Map map = pads::correct(s.padMap, pads::defaultMap());
+  for (int i = 0; i < pads::COUNT; ++i) {
+    out[36 + 2 * i] = map.pad[i].tap;
+    out[37 + 2 * i] = map.pad[i].hold;
+  }
+}
+
+void encodeSettingsV2(const Settings &s, uint8_t out[SETTINGS_LEN_V2]) {
+  uint8_t all[SETTINGS_LEN];
+  encodeSettings(s, all);
+  memcpy(out, all, SETTINGS_LEN_V2);
+  out[0] = PROTO_VERSION_V2;
+}
+
+void encodeSettingsV3(const Settings &s, uint8_t out[SETTINGS_LEN_V3]) {
+  uint8_t all[SETTINGS_LEN];
+  encodeSettings(s, all);
+  memcpy(out, all, SETTINGS_LEN_V3);
+  out[0] = PROTO_VERSION_V3;
+}
+
+bool loadStored(const uint8_t *common, size_t commonLen, const uint8_t *v3, size_t v3Len,
+    const uint8_t *v4, size_t v4Len, Settings *out) {
+  Settings s = defaults();
+  const bool gotV4 = mergeSettings(v4, v4Len, s, &s) == DECODE_OK;
+  const bool gotV3 = mergeSettings(v3, v3Len, s, &s) == DECODE_OK;
+  const bool gotCommon = mergeSettings(common, commonLen, s, &s) == DECODE_OK;
+  if (!gotV4 && !gotV3 && !gotCommon) return false;
+  *out = s;
+  return true;
 }
 
 void encodePads(const uint16_t raw[NUM_PADS], uint8_t pressedMask, uint8_t out[PADS_LEN]) {
@@ -151,8 +243,8 @@ void encodePads(const uint16_t raw[NUM_PADS], uint8_t pressedMask, uint8_t out[P
 }
 
 void encodeStatus(const Status &st, uint8_t out[STATUS_LEN]) {
-  out[0] = PROTO_VERSION;
-  out[1] = st.mode > 3 ? 0 : st.mode;
+  out[0] = STATUS_VERSION;
+  out[1] = st.mode >= (uint8_t)ledfx::MODE_COUNT ? 0 : st.mode;
   out[2] = st.connected ? 1 : 0;
   out[3] = st.playing ? 1 : 0;
   out[4] = st.muted ? 1 : 0;
@@ -175,6 +267,11 @@ ledfx::Config toRendererConfig(const Settings &s) {
   c.idleSpeedX10 = s.idleSpeedX10;
   c.idleCycleMin = s.idleCycleMin;
   c.idleBrightness = s.idleBrightness;
+  c.paletteStops = s.paletteStops;
+  memcpy(c.palette, s.palette, sizeof(c.palette));
+  c.beatFlash = s.beatFlash;
+  c.dimAfterMin = s.dimAfterMin;
+  c.dimLevel = s.dimLevel;
   return c;
 }
 
@@ -205,6 +302,11 @@ uint8_t PairingGate::secondsLeft(uint32_t nowMs) {
   uint32_t secs = (remaining + 999u) / 1000u;
   if (secs > 60u) secs = 60u;
   return (uint8_t)secs;
+}
+
+AuthActions authActions(bool success, bool pairingOpen) {
+  AuthActions a = { success, success, success && pairingOpen };
+  return a;
 }
 
 }  // namespace badge

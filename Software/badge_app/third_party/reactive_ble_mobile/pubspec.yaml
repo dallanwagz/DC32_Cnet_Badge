@@ -1,0 +1,29 @@
+name: reactive_ble_mobile
+description: Official Android and iOS implementation for the flutter_reactive_ble plugin.
+version: 5.6.0
+homepage: https://github.com/PhilipsHue/flutter_reactive_ble
+
+environment:
+  sdk: ^3.11.0
+  flutter: ">=3.44.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  protobuf: ^6.0.0
+  reactive_ble_platform_interface: ^5.6.0
+
+flutter:
+  config:
+    enable-swift-package-manager: true
+  plugin:
+    platforms:
+      android:
+        package: com.signify.hue.flutterreactiveble
+        pluginClass: ReactiveBlePlugin
+      ios:
+        pluginClass: ReactiveBlePlugin
+        sharedDarwinSource: true
+      macos:
+        pluginClass: ReactiveBlePlugin
+        sharedDarwinSource: true  

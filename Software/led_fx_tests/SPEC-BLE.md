@@ -4,6 +4,8 @@ The badge (ESP32, Bluedroid, A2DP already running) adds a BLE GATT server so a p
 and other settings. A pairing gate keeps strangers out: new phones can pair only during a 60 s window opened by
 holding the Play pad for 3 s. Bonded phones reconnect at any time.
 
+Amended 2026-12-22 by `SPEC-V3.md`: SETTINGS is 36 bytes; 16 and 20 byte writes stay valid.
+
 ## P. The protocol (the contract between firmware and app)
 
 - P1 UUIDs (lower case): service `3be38360-8c57-4f88-8836-1d8f82cade6e`; characteristics STATUS
@@ -194,6 +196,13 @@ private:
 - B9 (C4, A12) The overlay expiry test (in.nowMs - t >= OVERLAY_MS -> clear) runs on every render, whichever picture
   is shown.
 
+- B10 (P1, P6, I14, I18; 2026-12-22) SPEC-PLAYER.md adds three characteristics and the commands 0x20..0x26. COMMAND
+  writes must now have the exact length for their command (N4); 0x01 and 0x02 stay 1 byte. Commands go through a queue
+  (N8) instead of a single slot, so two quick writes both run.
+- B11 (P1, P6, I11, I18; 2026-12-22) SPEC-PAIR.md: the link-key bit may join the key distribution of a granted pairing (K2..K5), so that
+  the phone's audio key comes out of the same pairing; the 60 s window still decides who may pair. Command 0x02 also removes the Classic
+  bonds and ends the audio (K6). New characteristic AUDIO_LINK, command 0x27. Advertising no longer says "BR/EDR not supported" (K13).
+
 ## A. The phone app (Flutter, `Software/badge_app/`)
 
 - A1 Flutter app "Fony Bitman", package `fony_bitman`, Android applicationId / iOS bundle id
@@ -210,7 +219,7 @@ private:
   status/settings, write settings, send a command, streams of status and pad readings, disconnect, and an error
   type for "pairing refused / not bonded"), one implementation over flutter_reactive_ble, and `FakeBadgeLink` for
   tests that keeps a settings blob in memory and decodes/encodes with protocol.dart.
-- A4 Screens:
+- A4 (screens replaced by SPEC-APP.md, 2026-12-22) Screens:
   - Scan: lists nearby badges (name, signal strength) and, from STATUS, whether the pairing window is open.
     Tapping one connects. If the badge refuses to pair, explain: "Hold Play for 3 seconds until the lights pulse
     blue, then tap Retry", with a Retry button.

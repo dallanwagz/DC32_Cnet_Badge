@@ -56,9 +56,9 @@ static void testV1encodeDefaults() {
   beginTest("V1_encodeDefaults");
   uint8_t out[badge::SETTINGS_LEN];
   badge::encodeSettings(badge::defaults(), out);
-  // SPEC-IDLE Q4 W1: v2 supersedes V1 as the encoding of the defaults
-  CHECK(hexEq(out, sizeof(out), "0200FF193C140F0F0A14141414141403080A02FF"),
-        "encode(defaults) != W1");
+  // SPEC-PADS PV1 supersedes VV1 and W1 as the encoding of the defaults
+  CHECK(hexEq(out, sizeof(out), "0400FF193C140F0F0A14141414141403080A02FF003A1FFFC81FE0FF2E88FF9A2E00002001FF030C020B050004000600"),
+        "encode(defaults) != PV1");
 }
 
 static void testDefaultsFields() {
@@ -91,8 +91,8 @@ static void testV2decodeClamp() {
   CHECK(r == badge::DECODE_OK, "V2 decode OK");
   uint8_t out[badge::SETTINGS_LEN];
   badge::encodeSettings(s, out);
-  CHECK(hexEq(out, sizeof(out), "02000864C83C28642005780578780514080A02FF"),
-        "encode(decode(V2)) != expected (v2, idle defaults)");
+  CHECK(hexEq(out, sizeof(out), "04000864C83C28642005780578780514080A02FF003A1FFFC81FE0FF2E88FF9A2E00002001FF030C020B050004000600"),
+        "encode(decode(V2)) != expected (v4, idle, v3 and v4 defaults)");
 }
 
 static void testV3LengthAndVersion() {
@@ -139,7 +139,7 @@ static void testV5encodeStatus() {
   st.idleAnim = 5;
   uint8_t out[badge::STATUS_LEN];
   badge::encodeStatus(st, out);
-  CHECK(hexEq(out, sizeof(out), "02020100017F3C040805"), "encodeStatus != W5 (SPEC-IDLE Q4)");
+  CHECK(hexEq(out, sizeof(out), "02020100017F3C070805"), "encodeStatus != X1 (SPEC.md, replaces W5)");
 }
 
 static void testV6roundTrip() {
@@ -153,7 +153,7 @@ static void testV6roundTrip() {
   CHECK(badge::decodeSettings(v1, 16, &s) == badge::DECODE_OK, "decode(V1) OK");
   CHECK(badge::equal(s, badge::defaults()), "decode(V1) == defaults");
 
-  badge::Settings t;
+  badge::Settings t = badge::defaults();
   t.mode = 3;
   t.brightness = 200;
   t.fallPxPerS = 7;
@@ -216,12 +216,12 @@ static void testClampLimits() {
   CHECK(s.touchHysteresis == 1, "hysteresis min 1");
   CHECK(s.idleAnim == 0 && s.idleSpeedX10 == 2 && s.idleCycleMin == 1 && s.idleBrightness == 8, "idle minima");
 
-  // all-0xFF payload: clamps down to the maxima; mode > 3 becomes 0.
+  // all-0xFF payload: clamps down to the maxima; mode > 6 becomes 0.
   uint8_t hi[badge::SETTINGS_LEN];
   memset(hi, 0xFF, sizeof(hi));
   hi[0] = badge::PROTO_VERSION;
   CHECK(badge::decodeSettings(hi, sizeof(hi), &s) == badge::DECODE_OK, "decode all-FF OK");
-  CHECK(s.mode == 0, "mode > 3 becomes 0");
+  CHECK(s.mode == 0, "mode > 6 becomes 0");
   CHECK(s.brightness == 255, "brightness max 255");
   CHECK(s.fallPxPerS == 100, "fallPxPerS max 100");
   CHECK(s.peakHold10ms == 200, "peakHold10ms max 200");
@@ -233,16 +233,16 @@ static void testClampLimits() {
   CHECK(s.touchHysteresis == 20, "hysteresis max 20");
   CHECK(s.idleAnim == 8 && s.idleSpeedX10 == 40 && s.idleCycleMin == 60 && s.idleBrightness == 255, "idle maxima");
 
-  // exact boundaries are kept unchanged (mode 3 is valid).
+  // exact boundaries are kept unchanged (mode 6 is valid).
   badge::Settings b = badge::defaults();
-  b.mode = 3;
+  b.mode = 6;
   uint8_t enc[badge::SETTINGS_LEN], dec[badge::SETTINGS_LEN];
   badge::encodeSettings(b, enc);
-  CHECK(enc[1] == 3, "mode 3 encodes as 3");
+  CHECK(enc[1] == 6, "mode 6 encodes as 6");
   badge::Settings back;
   badge::decodeSettings(enc, sizeof(enc), &back);
   badge::encodeSettings(back, dec);
-  CHECK(memcmp(enc, dec, badge::SETTINGS_LEN) == 0, "mode 3 round trip");
+  CHECK(memcmp(enc, dec, badge::SETTINGS_LEN) == 0, "mode 6 round trip (X2)");
 }
 
 static void testB1encodeClamps() {
@@ -336,13 +336,13 @@ static void testS3statusEdges() {
   CHECK(out[4] == 0, "muted false -> 0");
   CHECK(out[5] == 127, "volume 200 -> 127");
   CHECK(out[6] == 60, "secondsLeft 200 -> 60");
-  CHECK(out[7] == 4, "number of modes = 4");
+  CHECK(out[7] == 7, "number of modes = 7");
 
-  st.mode = 3;
+  st.mode = 6;
   st.volume = 0;
   st.pairingSecondsLeft = 0;
   badge::encodeStatus(st, out);
-  CHECK(out[1] == 3, "mode 3 kept");
+  CHECK(out[1] == 6, "mode 6 kept");
   CHECK(out[5] == 0, "volume 0 kept");
   CHECK(out[6] == 0, "secondsLeft 0 kept");
 }

@@ -13,7 +13,9 @@ const size_t STATUS_LEN = 6;             // T4
 const size_t INFO_LEN = 40;              // T1
 const uint32_t RECEIVE_TIMEOUT_MS = 60000;  // G3
 const uint32_t RESTART_DELAY_MS = 1500;     // G5
+const uint32_t HOLD_LIMIT_MS = 16000;       // G16: longer than any call
 const uint32_t NOTIFY_EVERY_CHUNKS = 4;     // G2
+const uint32_t QUIET_STEP_MS = 1000;        // G19
 
 enum State { IDLE = 0, RECEIVING = 1, VERIFYING = 2, DONE = 3, ERROR = 4, PREPARING = 5 };
 enum Error {
@@ -22,6 +24,53 @@ enum Error {
   E_OVERFLOW = 14
 };
 enum Command { CMD_BEGIN = 0x10, CMD_END = 0x11, CMD_ABORT = 0x12, CMD_CONFIRM = 0x13 };
+
+// Does esp_ota_write (OTA_WITH_SEQUENTIAL_WRITES) erase a sector for this chunk? A chunk is shorter than a sector.
+// Not exact with flash encryption, which this build does not have.
+bool erasesSector(uint32_t offset, size_t len);
+
+// Before an erase the badge waits until the phone has acknowledged its packets (G22).
+const uint32_t SEND_WAIT_MS = 300;       // per erase
+const uint32_t SEND_FIRST_LOOK_MS = 20;  // at BEGIN
+
+// Free places for LE packets, and the request they answer
+struct SendLook { uint32_t number; uint16_t inController, inHost; };
+
+// What the wait needs from the badge
+class SendSource {
+public:
+  virtual ~SendSource() {}
+  virtual bool ask(uint32_t number) = 0;  // false: the request did not go out
+  virtual SendLook answer() = 0;          // the latest
+  virtual bool linkGone() = 0;            // the link of this transfer
+  virtual uint32_t nowMs() = 0;
+  virtual void pause() = 0;              // about 1 ms
+};
+
+class SendWait {
+public:
+  enum Answer { WAIT, GO, GIVE_UP };
+  struct Tally { uint32_t erases, waits, totalMs, longestMs, givenUp; };
+  SendWait() : mostController_(0), mostHost_(0), unsent_(0), lost_(0), number_(0), tally_() {}
+  // A new transfer. The host's number starts over: Bluedroid never gives back the place of a notification whose link
+  // went away.
+  void begin(SendSource &from);
+  void beforeErase(SendSource &from);    // returns when the erase may begin, after SEND_WAIT_MS at the latest
+  const Tally &tally() const { return tally_; }
+  void clearTally() { tally_ = Tally(); }
+
+  void look(uint16_t freeInController, uint16_t freeInHost);  // the most seen free is all there is
+  Answer answer(uint32_t waitedMs);
+  uint32_t unsent() const { return unsent_; }
+private:
+  bool ask(SendSource &from, uint32_t sinceMs, uint32_t limitMs);  // false: no answer in time, or the link is gone
+  uint16_t mostController_;
+  uint16_t mostHost_;
+  uint32_t unsent_;
+  uint32_t lost_;      // given up: they do not hold back an erase again
+  uint32_t number_;    // of the last request
+  Tally tally_;
+};
 
 // FIPS 180-4 SHA-256.
 class Sha256 {
@@ -59,6 +108,20 @@ struct Link {
   bool encrypted;
 };
 
+// The links by conn_id. The caller locks: the Bluetooth task writes, the OTA task reads.
+class LinkTable {
+public:
+  static const int MAX_CONN = 8;
+  LinkTable() : generation_(), up_() {}
+  void up(uint16_t connId) { generation_[connId % MAX_CONN]++; up_[connId % MAX_CONN] = true; }
+  void down(uint16_t connId) { up_[connId % MAX_CONN] = false; }
+  uint32_t generation(uint16_t connId) const { return generation_[connId % MAX_CONN]; }
+  bool alive(const Link &l) const { return up_[l.connId % MAX_CONN] && generation(l.connId) == l.generation; }
+private:
+  uint32_t generation_[MAX_CONN];
+  bool up_[MAX_CONN];
+};
+
 struct Status {
   uint8_t state;      // State
   uint8_t error;      // Error
@@ -85,8 +148,8 @@ public:
   // A link disconnected (G5: cancels an uncommitted transfer it owns).
   void linkDropped(const Link &link);
   // Runs the slow steps (PREPARING: flash.begin; VERIFYING: end, read-back hash, set boot) and the timeouts;
-  // `playing` aborts an uncommitted transfer (G6).
-  void tick(bool playing, uint32_t nowMs);
+  // `playing` aborts an uncommitted transfer (G6); `calling` keeps it in PREPARING for a while (G16).
+  void tick(bool playing, uint32_t nowMs, bool calling = false);
 
   Status status() const;
   bool active() const;                       // PREPARING, RECEIVING or VERIFYING
@@ -123,6 +186,21 @@ private:
   bool hasRejection_;
   Link rejectedLink_;
   Error rejectedError_;
+};
+
+// When a transfer has gone quiet and what to do about it (G19).
+class QuietWatch {
+public:
+  QuietWatch() : lastMs_(0), steps_(0), longestMs_(0) {}
+  void begin(uint32_t nowMs);            // RECEIVING starts
+  // `dataMs`: when the last chunk arrived. True once at 1 s of quiet and at every further second.
+  bool look(uint32_t dataMs, uint32_t nowMs);
+  uint32_t lastMs() const { return lastMs_; }    // the last chunk seen, or begin()
+  uint32_t longestMs() const { return longestMs_; }
+private:
+  uint32_t lastMs_;
+  uint32_t steps_;
+  uint32_t longestMs_;
 };
 
 }  // namespace ota
