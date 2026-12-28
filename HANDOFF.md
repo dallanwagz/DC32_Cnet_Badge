@@ -356,7 +356,7 @@ The first use pairs: hold Play for 3 s first.
    incremental erase (`OTA_WITH_SEQUENTIAL_WRITES`, G14) and a long supervision timeout (G15), and never do large
    flash work in a BLE callback. **Even one 4 KB erase can kill the link** if it begins while a notification of the
    badge is still unacknowledged: chunks stop, and 6 s later the link is down with reason 0x08. That was
-   behind most drops of builds 11 to 18: 24 of 42 test transfers were lost without the wait of G22 and 1 of 42 with
+   behind most drops of builds 11 to 18: 26 of 47 test transfers were lost without the wait of G22 and 1 of 48 with
    it, and that one was of another, rarer kind (H26). So send, wait for the acknowledgement, then erase. The log line
    `[ota] erases: …` at the end of a transfer shows the waits; many "given up" mean packets that never left the badge.
 7. **This Mac couldn't see the badge's adverts at all late in the project** (the phone could). We couldn't fix

@@ -215,9 +215,9 @@ What later runs added (builds 15 to 18 and trial builds). The missing numbers ar
   | 3 | 6 s | 2 of 41 | 0 of 40 |
   | 4 | 6 s | 4 of 40 | 0 of 40 |
   | 6, trials 1 to 60 | 45 s | 17 of 30 | 0 of 30 |
-  | 6, trials 1 to 84 | 45 s | 24 of 42 | 1 of 42 (H26) |
+  | 6, all 95 trials | 45 s | 26 of 47 | 1 of 48 (H26) |
 
-  The rule for run 6 was fixed before it began (pass: at least 5 of 30 lost without the wait, 0 of 30 with it). The run went on after that; the second line is as of 2026-12-27, 15:35. In all 17 losses of the first 60 the last erase began 0.1 ms after a chunk and 3 to 8 ms after a status, with a packet unsent (one in 16 of them,
+  The rule for run 6 was fixed before it began (pass: at least 5 of 30 lost without the wait, 0 of 30 with it). The run went on after that; the second line is the whole run, ended by hand on 2026-12-27 at 15:42. Build 19 then took 16 complete updates in a row, all confirmed, with no lost link. In all 17 losses of the first 60 the last erase began 0.1 ms after a chunk and 3 to 8 ms after a status, with a packet unsent (one in 16 of them,
   four in the other, on a link with lost packets, H13). In runs 3 and 4 the wait still counted wrongly and gave up once in most transfers; run 6 had the version of G22.
   In the first 60, with the wait, 5 of 6032 erases began with a packet unsent, 4 waits were given up, and it took 2.3 s of 45 s. The transfers were no slower (median 845 KB against 824 KB in 45 s).
 - H25 Still not known: what goes wrong inside the controller, and whether the empty queue or only the later erase helps. Most erases with a packet unsent do not end the link (740 of 757 in run 6).
