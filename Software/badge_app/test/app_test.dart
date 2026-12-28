@@ -489,6 +489,10 @@ void main() {
       link.pushNowPlaying(const NowPlaying(duration: Duration(minutes: 3)));
       await settle(tester, 100);
       expect(find.text('Playing'), findsOneWidget);
+      link.pushNowPlaying(const NowPlaying(title: 'Not Provided')); // Android without a track (PA17)
+      await settle(tester, 100);
+      expect(find.text('Not Provided'), findsNothing);
+      expect(find.text('Playing'), findsOneWidget);
       link.pushNowPlaying(const NowPlaying(title: 'Déjà Vu', artist: 'CSNY'));
       await settle(tester, 100);
       expect(find.text('Déjà Vu'), findsOneWidget);

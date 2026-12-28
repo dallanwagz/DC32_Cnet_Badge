@@ -174,3 +174,18 @@ Code review findings (2026-12-22, GPT-6):
   no splice could happen. The callback now also checks for itself, so NA3 does not rest on the library.
 - NA18 (N15, NA7) Accepted by the coordinator: a settings write or restarted music wakes the badge, and it stays dark
   when the source ignores the pause.
+
+Found on a Pixel 8 with Android 17 (2026-12-27):
+
+- NA19 (N5, N11) Android never sends an empty title. When there is no player, or the player gave no title, it sends a
+  placeholder, with an empty artist and album unless the player gave those (AOSP `audio_util/helpers`,
+  `Metadata.useDefaults`, `Util.empty_data`). The placeholder is exactly `Not Provided`, except that Android 14 and 15
+  use the phone's language for a player without a title (string `not_provided`, 75 texts, at most 60 bytes, so the
+  badge never cuts one).
+  - **Apps** treat a title that equals one of these texts, whole and case-sensitive, as empty when artist and album are
+    both empty. The duration does not matter: a player can give it without a title. With an artist or an album the
+    title is kept, and so is a longer title that contains the text.
+  - **The badge** passes on what the source sent, and so does `badgectl.py`. The badge shows no track text itself, apps
+    need the rule anyway for older firmware, and a changed list then needs no firmware update.
+- NV9 (NA19, apps only) `01 00 00 00 00 0C 00 00 4E 6F 74 20 50 72 6F 76 69 64 65 64` decodes to the title
+  "Not Provided"; under NA19 it is the empty state of N5.

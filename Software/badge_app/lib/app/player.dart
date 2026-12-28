@@ -72,7 +72,7 @@ class PlayerSync {
     }
     if (_state.hasNowPlaying) {
       _trackSub = link.nowPlayingUpdates().listen((t) {
-        _track = t;
+        _track = t.withoutPlaceholder;
         onChanged();
       }, onError: (Object _) {});
     } else {

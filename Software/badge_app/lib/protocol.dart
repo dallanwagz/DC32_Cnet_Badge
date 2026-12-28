@@ -6,6 +6,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'android_no_title.dart';
+
 // ---------------------------------------------------------------------------
 // P1: UUIDs and advertised name
 // ---------------------------------------------------------------------------
@@ -962,6 +964,11 @@ class NowPlaying {
   static const NowPlaying empty = NowPlaying();
 
   bool get isEmpty => title.isEmpty && artist.isEmpty && album.isEmpty && duration == null;
+
+  /// Without the text that Android sends in place of a missing title (NA19). With an artist or album it is kept.
+  NowPlaying get withoutPlaceholder => artist.isEmpty && album.isEmpty && androidNoTitle.contains(title)
+      ? NowPlaying(duration: duration)
+      : this;
 
   /// The wire value. The badge cuts the texts to its limits; this does not.
   Uint8List encode() {

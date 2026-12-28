@@ -213,6 +213,8 @@ Pull request review by the coordinator (2026-12-22):
   itself on that screen.
 - PA16 (P2, P3) The 100 ms volume gap and a command still being written belong to their link; neither delays the first
   command on the next one.
+- PA17 (P5) Android's text for a missing title counts as no title (SPEC-PLAYER NA19), so before anything has played the card
+  says "Playing" or "Paused".
 
 ## SR. Store readiness (2026-12-22)
 

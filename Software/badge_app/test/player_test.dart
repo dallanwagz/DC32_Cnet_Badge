@@ -1,5 +1,8 @@
-// SPEC-PLAYER.md: vectors NV1..NV7 and the fake badge's player behaviour.
+// SPEC-PLAYER.md: vectors NV1..NV7, NV9 and the fake badge's player behaviour.
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fony_bitman/android_no_title.dart';
 import 'package:fony_bitman/badge_link.dart';
 import 'package:fony_bitman/protocol.dart';
 
@@ -43,6 +46,33 @@ void main() {
       final cut = hex(nv5)..removeLast();
       expect(NowPlaying.decode(cut), isNull);
       expect(NowPlaying.decode(<int>[...hex(nv5), 0, 0])!.artist, 'CSNY', reason: 'reads are zero padded (NA3)');
+    });
+
+    test("NV9 Android's text for a missing title is no title (NA19)", () {
+      final n = NowPlaying.decode(hex('01 00 00 00 00 0C 00 00 4E 6F 74 20 50 72 6F 76 69 64 65 64'))!;
+      expect(n.title, 'Not Provided');
+      expect(n.withoutPlaceholder.isEmpty, isTrue);
+      for (final title in const <String>['Not provided', 'Keine Angabe', 'Non fourni', '未提供', '제공되지 않음']) {
+        expect(NowPlaying(title: title).withoutPlaceholder.isEmpty, isTrue, reason: title);
+      }
+      const minute = Duration(minutes: 1);
+      final timed = const NowPlaying(title: 'Not Provided', duration: minute).withoutPlaceholder;
+      expect((timed.title, timed.duration), ('', minute));
+      expect(androidNoTitle, hasLength(75));
+      expect(androidNoTitle.every((t) => t.trim() == t && utf8.encode(t).length <= 60), isTrue);
+    });
+
+    test('a real track keeps its title (NA19)', () {
+      for (final track in const <NowPlaying>[
+        NowPlaying(title: 'Not Provided', artist: 'CSNY'),
+        NowPlaying(title: 'Not Provided', album: 'Live'),
+        NowPlaying(title: 'Not Provided (Remix)'),
+        NowPlaying(title: 'NOT PROVIDED'),
+        NowPlaying(title: 'Song'),
+        NowPlaying(artist: 'CSNY'),
+      ]) {
+        expect(track.withoutPlaceholder, same(track), reason: '$track');
+      }
     });
 
     test('NV6 LED_FRAME', () {
