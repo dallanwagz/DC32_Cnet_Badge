@@ -147,4 +147,34 @@ private:
   uint32_t starts_;
 };
 
+// AVRCP pass-through keys (esp_avrc_pt_cmd_t)
+const uint8_t KEY_PLAY = 0x44;
+const uint8_t KEY_PAUSE = 0x46;
+const uint8_t KEY_NEXT = 0x4B;
+const uint8_t KEY_PREVIOUS = 0x4C;
+
+// NA20: one play, pause, next or previous on its way to the phone, for the log
+const uint32_t KEY_ANSWER_WAIT_MS = 1000;
+const int KEY_LINE_MAX = 240;
+class KeyTrace {
+public:
+  KeyTrace();
+  // `channel`: the library says AVRCP is up. `features`: the phone's, 0 = not told.
+  void begin(uint8_t key, bool channel, uint32_t features);
+  void sending(bool release, uint32_t nowMs);  // before the call: the answer can come before it returns
+  void result(bool release, int err);          // what the call returned, 0 = ok
+  void answer(uint8_t key, bool release, uint8_t code, uint32_t nowMs);  // the phone's response
+  void end();                                  // nothing more will be sent
+  bool active() const { return active_; }
+  bool finished(uint32_t nowMs) const;         // ended, and every part is answered, failed or too late
+  void line(char out[KEY_LINE_MAX]) const;
+  void clear() { active_ = false; }
+private:
+  struct Part { bool sent, answered; int err; uint8_t code; uint32_t sentAt, answeredAt; };
+  Part part_[2];  // press, release
+  bool active_, ended_, channel_;
+  uint8_t key_;
+  uint32_t features_;
+};
+
 }  // namespace player

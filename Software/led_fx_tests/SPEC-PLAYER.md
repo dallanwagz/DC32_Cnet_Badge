@@ -187,5 +187,15 @@ Found on a Pixel 8 with Android 17 (2026-12-27):
     title is kept, and so is a longer title that contains the text.
   - **The badge** passes on what the source sent, and so does `badgectl.py`. The badge shows no track text itself, apps
     need the rule anyway for older firmware, and a changed list then needs no firmware update.
+- NA20 (N8, N10) A log line for transport. ESP-IDF returns "ok" once a pass-through command is queued, and drops it later
+  without a word when it does not have the phone down as an AVRCP target or as connected. So when a phone does not react,
+  the badge could not say whether it had sent anything. It now prints one line for each play, pause, next and previous,
+  from a pad, the app or the sleep timer:
+  - Example: `[avrc] pause 0x46, channel up, phone features 0x25b; press queued, accepted (9) after 12 ms; release queued,
+    accepted (9) after 9 ms`. The features are ESP-IDF's mask; bit 0 = the phone is a target, 0 = never told.
+  - A part can also be `failed: <esp_err_t>`, `not sent` (the press failed), or `queued, no answer` after 1000 ms, or
+    when the next command starts first.
+  - `[avrc] <key> not sent: no audio source` or `update running` when the badge itself refuses it.
+  - Callbacks only note the answer; `loop()` prints. What is sent, and when, is unchanged (label 0, 100 ms apart).
 - NV9 (NA19, apps only) `01 00 00 00 00 0C 00 00 4E 6F 74 20 50 72 6F 76 69 64 65 64` decodes to the title
   "Not Provided"; under NA19 it is the empty state of N5.
