@@ -1,4 +1,5 @@
 #include "badge_player.h"
+#include <stdio.h>
 #include <string.h>
 
 namespace player {
@@ -285,6 +286,65 @@ uint8_t SleepTimer::scale(uint32_t nowMs) const {
   uint32_t elapsed = (uint32_t)(nowMs - since_);
   if (elapsed >= SLEEP_FADE_MS) return 0;
   return (uint8_t)(255u * (SLEEP_FADE_MS - elapsed) / SLEEP_FADE_MS);
+}
+
+// --- Key trace (NA20) ---------------------------------------------------------------------------------------
+
+KeyTrace::KeyTrace() : part_(), active_(false), ended_(false), channel_(false), key_(0), features_(0) {}
+
+void KeyTrace::begin(uint8_t key, bool channel, uint32_t features) {
+  *this = KeyTrace();
+  active_ = true;
+  key_ = key;
+  channel_ = channel;
+  features_ = features;
+}
+
+void KeyTrace::sending(bool release, uint32_t nowMs) {
+  part_[release].sent = true;
+  part_[release].sentAt = nowMs;
+}
+
+void KeyTrace::result(bool release, int err) { part_[release].err = err; }
+
+void KeyTrace::answer(uint8_t key, bool release, uint8_t code, uint32_t nowMs) {
+  Part &p = part_[release];
+  if (!active_ || key != key_ || !p.sent || p.answered) return;
+  p.answered = true;
+  p.code = code;
+  p.answeredAt = nowMs;
+}
+
+void KeyTrace::end() { ended_ = true; }
+
+bool KeyTrace::finished(uint32_t nowMs) const {
+  if (!active_ || !ended_) return false;
+  for (const Part &p : part_) {
+    if (p.sent && p.err == 0 && !p.answered && (uint32_t)(nowMs - p.sentAt) < KEY_ANSWER_WAIT_MS) return false;
+  }
+  return true;
+}
+
+void KeyTrace::line(char out[KEY_LINE_MAX]) const {
+  const char *name = key_ == KEY_PLAY ? "play" : key_ == KEY_PAUSE ? "pause" : key_ == KEY_NEXT ? "next"
+                   : key_ == KEY_PREVIOUS ? "previous" : "key";
+  int n = snprintf(out, KEY_LINE_MAX, "[avrc] %s 0x%02x, channel %s, phone features 0x%03x", name, key_,
+                   channel_ ? "up" : "down", (unsigned)features_);
+  for (int i = 0; i < 2; ++i) {
+    const Part &p = part_[i];
+    const char *what = i == 0 ? "press" : "release";
+    if (!p.sent) {
+      n += snprintf(out + n, KEY_LINE_MAX - n, "; %s not sent", what);
+    } else if (p.err != 0) {
+      n += snprintf(out + n, KEY_LINE_MAX - n, "; %s failed: %d", what, p.err);
+    } else if (!p.answered) {
+      n += snprintf(out + n, KEY_LINE_MAX - n, "; %s queued, no answer", what);
+    } else {
+      const char *code = p.code == 8 ? "not implemented" : p.code == 9 ? "accepted" : p.code == 10 ? "rejected" : "code";
+      n += snprintf(out + n, KEY_LINE_MAX - n, "; %s queued, %s (%u) after %u ms", what, code, p.code,
+                    (unsigned)(p.answeredAt - p.sentAt));
+    }
+  }
 }
 
 }  // namespace player

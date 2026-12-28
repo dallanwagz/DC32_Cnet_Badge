@@ -106,7 +106,53 @@ Adafruit_NeoPixel pixels(NUMPIXELS, LEDPIN, NEO_GRB + NEO_KHZ800);
 
 // The library's own reconnect stays off (SPEC-PAIR F7, K26); reconnectLoop() does it.
 class BadgeSink : public BluetoothA2DPSink {
+public:
+	// From loop(): one line per play, pause, next or previous, with the phone's answer (SPEC-PLAYER NA20)
+	void logKeys(uint32_t now, bool flush = false) {
+		portENTER_CRITICAL(&keyMux);
+		const player::KeyTrace done = keyTrace;
+		const bool print = done.active() && (flush || done.finished(now));
+		if (print) keyTrace.clear();
+		portEXIT_CRITICAL(&keyMux);
+		if (!print) return;
+		char line[player::KEY_LINE_MAX];
+		done.line(line);
+		Serial.println(line);
+	}
+
 protected:
+	// As in the library (label 0, 100 ms between press and release), but it keeps what came of it
+	void execute_avrc_command(int key) override {
+		logKeys(millis(), true);  // the one before, answered or not
+		portENTER_CRITICAL(&keyMux);
+		keyTrace.begin(key, is_avrc_connected(), phoneFeatures);
+		portEXIT_CRITICAL(&keyMux);
+		if (sendKey(key, false)) {
+			delay(100);
+			sendKey(key, true);
+		}
+		portENTER_CRITICAL(&keyMux);
+		keyTrace.end();
+		portEXIT_CRITICAL(&keyMux);
+	}
+
+	// Library task: only notes what the phone said; loop() prints it
+	void av_hdl_avrc_evt(uint16_t event, void *param) override {
+		const esp_avrc_ct_cb_param_t *rc = (const esp_avrc_ct_cb_param_t *)param;
+		if (event == ESP_AVRC_CT_PASSTHROUGH_RSP_EVT) {
+			const uint32_t now = millis();
+			portENTER_CRITICAL(&keyMux);
+			keyTrace.answer(rc->psth_rsp.key_code, rc->psth_rsp.key_state == ESP_AVRC_PT_CMD_STATE_RELEASED,
+				rc->psth_rsp.rsp_code, now);
+			portEXIT_CRITICAL(&keyMux);
+		} else if (event == ESP_AVRC_CT_REMOTE_FEATURES_EVT) {
+			phoneFeatures = rc->rmt_feats.feat_mask;
+		} else if (event == ESP_AVRC_CT_CONNECTION_STATE_EVT && !rc->conn_stat.connected) {
+			phoneFeatures = 0;
+		}
+		BluetoothA2DPSink::av_hdl_avrc_evt(event, param);
+	}
+
 	// The stack turns down a call that comes too late, because another phone has just connected, by reporting
 	// "disconnected" for the phone it did not call. The library would end the live audio for it (SPEC-PAIR K31).
 	void handle_connection_state(uint16_t event, void *param) override {
@@ -130,6 +176,22 @@ protected:
 	}
 
 private:
+	bool sendKey(int key, bool release) {
+		portENTER_CRITICAL(&keyMux);
+		keyTrace.sending(release, millis());
+		portEXIT_CRITICAL(&keyMux);
+		const esp_err_t err = esp_avrc_ct_send_passthrough_cmd(0, key,
+			release ? ESP_AVRC_PT_CMD_STATE_RELEASED : ESP_AVRC_PT_CMD_STATE_PRESSED);
+		portENTER_CRITICAL(&keyMux);
+		keyTrace.result(release, err);
+		portEXIT_CRITICAL(&keyMux);
+		return err == ESP_OK;
+	}
+
+	portMUX_TYPE keyMux = portMUX_INITIALIZER_UNLOCKED;
+	player::KeyTrace keyTrace;
+	std::atomic<uint32_t> phoneFeatures{0};
+
 	// Not the library's peer_bd_addr: a pairing request from anybody overwrites that
 	esp_bd_addr_t connectedPhone = {};
 };
@@ -541,16 +603,18 @@ void setVolumeFromApp(int volume) {
 	setVolume(volume);
 }
 
+void keyNotSent(const char *key, const char *why) { Serial.printf("[avrc] %s not sent: %s\n", key, why); }  // NA20
+
 // Play or pause, from a pad or the app
 void playPause() {
-	if (!a2dp_sink.is_connected()) return;
-	if (otasvc::active() && !isPlaying()) return;  // no music during an update (SPEC-OTA G6)
+	if (!a2dp_sink.is_connected()) return keyNotSent("play/pause", "no audio source");
+	if (otasvc::active() && !isPlaying()) return keyNotSent("play", "update running");  // SPEC-OTA G6
 	if (isPlaying()) a2dp_sink.pause();
 	else a2dp_sink.play();
 }
 
 void skipTrack(bool forward) {
-	if (!a2dp_sink.is_connected()) return;
+	if (!a2dp_sink.is_connected()) return keyNotSent(forward ? "next" : "previous", "no audio source");
 	if (forward) a2dp_sink.next();
 	else a2dp_sink.previous();
 }
@@ -941,8 +1005,9 @@ void runCommand(const player::Command &command, uint32_t now) {
 		case player::OP_PLAY_PAUSE: playPause(); break;
 		case player::OP_NEXT:
 		case player::OP_PREVIOUS:
-			if (otasvc::active()) break;  // a skip can start the music (NA11)
-			skipTrack(command.op == player::OP_NEXT);
+			// a skip can start the music (NA11)
+			if (otasvc::active()) keyNotSent(command.op == player::OP_NEXT ? "next" : "previous", "update running");
+			else skipTrack(command.op == player::OP_NEXT);
 			break;
 		case player::OP_MUTE_TOGGLE: muteOnOff(now); break;
 		case player::OP_SET_VOLUME:
@@ -968,6 +1033,7 @@ void playerLoop(uint32_t now) {
 	if (playersvc::nextCommand(now, &command)) runCommand(command, now);
 
 	if (playersvc::sleepTimer().tick(now, isPlaying()) && a2dp_sink.is_connected()) a2dp_sink.pause();  // N14
+	a2dp_sink.logKeys(now);
 	const playersvc::Lights lights = { renderer.dimmedOff(), lightsSwitchedOff, padChangesShown };
 	playersvc::loop(now, a2dp_sink.is_connected(), lights);
 }

@@ -1,4 +1,5 @@
-// Player link (SPEC-PLAYER.md): vectors NV1..NV8, the command queue, metadata batching, frame scheduling, sleep timer
+// Player link (SPEC-PLAYER.md): vectors NV1..NV8, the command queue, metadata batching, frame scheduling, sleep timer,
+// the key trace
 #include <stdio.h>
 #include <string.h>
 #include <string>
@@ -181,6 +182,65 @@ static void sleep() {
   CHECK(s.minutesSet() == 240, "0 is ignored");
 }
 
+static std::string line(const KeyTrace &k) {
+  char out[KEY_LINE_MAX];
+  k.line(out);
+  return out;
+}
+
+static void keyTrace() {  // NA20
+  const uint32_t t = 0xFFFFFFF0u;  // millis() wraps on the way
+  KeyTrace k;
+  CHECK(!k.active() && !k.finished(t), "nothing yet");
+  k.answer(KEY_PAUSE, false, 9, t);
+  CHECK(!k.active(), "an answer to nothing");
+
+  k.begin(KEY_PAUSE, true, 0x25B);
+  k.sending(false, t);
+  k.result(false, 0);
+  k.answer(KEY_NEXT, false, 9, t + 5);     // of an older command
+  k.answer(KEY_PAUSE, true, 9, t + 5);     // the release is not sent yet
+  k.answer(KEY_PAUSE, false, 9, t + 12);
+  k.answer(KEY_PAUSE, false, 10, t + 50);  // the first one counts
+  CHECK(!k.finished(t + 5000), "the release is still to come");
+  k.sending(true, t + 100);
+  k.answer(KEY_PAUSE, true, 9, t + 109);   // can come before the call returns
+  k.result(true, 0);
+  CHECK(!k.finished(t + 109), "not ended");
+  k.end();
+  CHECK(k.finished(t + 109), "both answered");
+  CHECK(line(k) == "[avrc] pause 0x46, channel up, phone features 0x25b; press queued, accepted (9) after 12 ms; "
+                   "release queued, accepted (9) after 9 ms", "accepted");
+  k.clear();
+  CHECK(!k.active() && !k.finished(t + 5000), "printed once");
+
+  k.begin(KEY_NEXT, false, 0);
+  k.sending(false, t);
+  k.result(false, 0);
+  k.sending(true, t + 100);
+  k.result(true, 0);
+  k.end();
+  CHECK(!k.finished(t + 1099) && k.finished(t + 1100), "waits 1000 ms after the last part");
+  CHECK(line(k) == "[avrc] next 0x4b, channel down, phone features 0x000; press queued, no answer; "
+                   "release queued, no answer", "no answer");
+
+  k.begin(KEY_PLAY, true, 1);
+  k.sending(false, t);
+  k.result(false, 259);
+  k.end();
+  CHECK(k.finished(t), "a failed press is not waited for");
+  CHECK(line(k) == "[avrc] play 0x44, channel up, phone features 0x001; press failed: 259; release not sent", "failed");
+
+  k.begin(KEY_PREVIOUS, false, 0xFFFFFFFFu);
+  for (int i = 0; i < 2; ++i) {
+    k.sending(i == 1, t);
+    k.answer(KEY_PREVIOUS, i == 1, 8, t - 1);
+  }
+  const std::string longest = line(k);
+  const std::string tail = "release queued, not implemented (8) after 4294967295 ms";
+  CHECK(longest.size() < (size_t)KEY_LINE_MAX - 4 && longest.substr(longest.size() - tail.size()) == tail, "the longest fits");
+}
+
 int main() {
   vectors();
   text();
@@ -188,6 +248,7 @@ int main() {
   metadata();
   frames();
   sleep();
+  keyTrace();
   printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed ? 1 : 0;
 }
