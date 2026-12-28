@@ -405,6 +405,8 @@ The first use pairs: hold Play for 3 s first.
 - **Badge-to-badge effects over BLE advertising:** link budget and coexistence need measuring.
 - **Equaliser or bass boost:** the audio path passes through `audioLevelReader`; DSP costs CPU in the Bluetooth
   task, so measure.
-- **Android release:** builds and its manifest is checked, but it is untested on a device.
-- **OTA hardening:** test power cuts, music during updates and a second phone; consider signed images.
+- **Android release:** works on one phone (Pixel 8, Android 17, 2026-12-27): pairing with sound, music, player
+  buttons, reconnecting and a firmware update. Older Android versions and other makers are untested, and the release
+  build here is signed with the debug key unless a release key is set up.
+- **OTA hardening:** test power cuts and a second phone; consider signed images.
 - **Mac/PC tool parity:** a desktop UI over the same protocol.
