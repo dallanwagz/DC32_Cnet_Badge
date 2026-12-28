@@ -7,6 +7,7 @@
 #include <string.h>
 #include <atomic>
 #include "esp_attr.h"
+#include "esp_idf_version.h"
 #include "mbedtls/aes.h"
 #include "bt_task.h"
 
@@ -40,7 +41,27 @@ bool btc_config_get_bin(const char *section, const char *key, uint8_t *value, si
 bool btc_config_remove(const char *section, const char *key);
 }
 // Posts every stored LE bond to Bluedroid's own task, as at its start (K36, K40). It writes a missing address type to flash.
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(4, 4, 7)
 extern "C" int btc_storage_load_bonded_ble_devices(void);
+const bool LIST_IS_BY_AGE = true;        // the newest section first
+const bool LOAD_AFTER_PAIRING = false;   // only when K36 has removed something
+#else  // K47, test core only: one bond at a time, with the store locked
+extern "C" int _btc_storage_in_fetch_bonded_ble_device(const char *section, int add);
+extern "C" bool btc_config_get_int(const char *section, const char *key, int *value);
+const bool LIST_IS_BY_AGE = false;       // the last connected section first
+const bool LOAD_AFTER_PAIRING = true;
+static void btc_storage_load_bonded_ble_devices() {
+  btc_config_lock();
+  for (const void *s = btc_config_section_begin(); s != btc_config_section_end(); s = btc_config_section_next(s)) {
+    const char *name = btc_config_section_name(s);
+    unsigned a[6];
+    int type = 0;  // bit 1: LE
+    if (strlen(name) != 17 || sscanf(name, "%2x:%2x:%2x:%2x:%2x:%2x", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) != 6) continue;
+    if (btc_config_get_int(name, "DevType", &type) && (type & 2)) _btc_storage_in_fetch_bonded_ble_device(name, 1);
+  }
+  btc_config_unlock();
+}
+#endif
 
 // K33: LINK_MARK while a Classic link is up. Survives a reset; after a power cut it holds anything.
 const uint32_t LINK_MARK = 0x4C494E4B;
@@ -390,6 +411,7 @@ void pairingEnded(const esp_ble_auth_cmpl_t &info) {
   }
   bondsChanged = true;
   if (end.paired) bondsDue = true;                             // K36
+  if (LOAD_AFTER_PAIRING && end.paired) reloadLe = true;       // K47
   if (end.paired || end.wasOffered) wantConnectable = true;    // K12, K5
 }
 
@@ -593,6 +615,7 @@ int removeOlderBonds() {
     for (int i = 0; i < 6; ++i) b.addr[i] = (uint8_t)a[i];
     memcpy(b.identity, pid + 17, 6);
     b.order = count++;
+    if (!LIST_IS_BY_AGE) b.order = 0;  // K47: equal ones replace nobody
     // Pairing again at an old address leaves the bond at its place in the list
     for (int i = 0; i < madeCount; ++i) {
       if (memcmp(made[i], b.addr, 6) == 0) b.order = -1 - i;

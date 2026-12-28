@@ -1,4 +1,4 @@
-// SPEC-PAIR KV25..KV30: the real pair_service.cpp on a fake Bluedroid.
+// SPEC-PAIR KV25..KV31: the real pair_service.cpp on a fake Bluedroid, that of ESP-IDF 4.4.5 or of 4.4.7 (K47).
 #include "fake_stack.h"
 #include <stdarg.h>
 #include <stdlib.h>
@@ -47,6 +47,8 @@ typedef std::list<std::pair<std::string, Entries> > Store;
 static Store gStore;
 static std::map<std::string, std::string> gMemory;
 static int gFlushes = 0, gLoads = 0;
+static const bool NEW = FAKE_IDF_PATCH >= 7;
+static bool gLoading = false;
 static void (*gInLoad)() = NULL;
 static Entries *section(const std::string &n) {
   for (auto &s : gStore) if (s.first == n) return &s.second;
@@ -58,7 +60,11 @@ static void put(const std::string &s, const char *k, const std::string &v) {
 }
 extern "C" {
 void btc_config_lock(void) { CHECK(!gLocked && gDepth == 0, "the store's lock: once, and not in a critical section"); gLocked = true; }
-void btc_config_unlock(void) { gLocked = false; race(); }
+void btc_config_unlock(void) {
+  gLocked = false;
+  if (gLoading) { gLoading = false; if (gInLoad != NULL) { void (*f)() = gInLoad; gInLoad = NULL; f(); } }
+  race();
+}
 void btc_config_flush(void) {
   ++gFlushes;
   for (auto i = gStore.begin(); i != gStore.end();) i = i->second.empty() ? gStore.erase(i) : ++i;
@@ -80,12 +86,28 @@ bool btc_config_get_bin(const char *s, const char *k, uint8_t *v, size_t *len) {
   return true;
 }
 bool btc_config_remove(const char *s, const char *k) { CHECK(gLocked, "changed with the lock"); return section(s) && section(s)->erase(k); }
+static void intoMemory(Entries &e) { if (e.count("LE_KEY_PID")) gMemory[e["LE_KEY_PID"].substr(17)] = e["LE_KEY_PENC"]; }
+#if FAKE_IDF_PATCH < 7
 int btc_storage_load_bonded_ble_devices(void) {
   ++gLoads;
   if (gInLoad != NULL) { void (*f)() = gInLoad; gInLoad = NULL; f(); }
-  for (auto &s : gStore) if (s.second.count("LE_KEY_PID")) gMemory[s.second["LE_KEY_PID"].substr(17)] = s.second["LE_KEY_PENC"];
+  for (auto &s : gStore) intoMemory(s.second);
   return 0;
 }
+#else
+bool btc_config_get_int(const char *s, const char *k, int *v) {
+  if (!btc_config_exist(s, k)) return false;
+  *v = atoi((*section(s))[k].c_str());
+  return true;
+}
+int _btc_storage_in_fetch_bonded_ble_device(const char *s, int add) {
+  CHECK(gLocked && add == 1 && section(s) && section(s)->count("LE_KEY_PID"), "an LE bond, loaded with the lock");
+  if (!gLoading) ++gLoads;
+  gLoading = true;
+  intoMemory(*section(s));
+  return 0;
+}
+#endif
 uint8_t bte_appl_cfg[8] = { 0x0D, 0x04, 0x0F, 0x0F, 0x10, 0x07, 0x00, 0x00 };
 uint16_t BTM_ReadConnectability(uint16_t *, uint16_t *) { return 0; }
 uint16_t BTM_ReadDiscoverability(uint16_t *, uint16_t *) { return 0; }
@@ -125,10 +147,10 @@ static std::vector<Addr> bonds(const char *key) {
   for (auto &s : gStore) if (s.second.count(key)) r.push_back(parse(s.first));
   return r;
 }
-int esp_ble_get_bond_device_num() { return (int)bonds("DevType").size(); }
+int esp_ble_get_bond_device_num() { return (int)bonds("LE_KEY_PID").size(); }
 esp_err_t esp_ble_get_bond_device_list(int *count, esp_ble_bond_dev_t *list) {
   int n = 0;
-  for (const Addr &a : bonds("DevType")) {
+  for (const Addr &a : bonds("LE_KEY_PID")) {
     if (n == *count) break;
     const std::string pid = (*section(a.text()))["LE_KEY_PID"];
     memcpy(list[n].bd_addr, a.b, 6);
@@ -176,6 +198,24 @@ static void storeLe(const Addr &at, const Addr &phone, char key) {
   put(s, "LE_KEY_LENC", std::string(20, key));
   put(s, "LE_KEY_LID", "");
 }
+// ESP-IDF 4.4.7: the entry of a phone that connects moves to the front
+static void toFront(const Addr &a) {
+  for (auto i = gStore.begin(); NEW && i != gStore.end(); ++i) if (i->first == a.text()) { gStore.splice(gStore.begin(), gStore, i); return; }
+}
+// ... and before the keys of a pairing are stored, the phone's other LE bonds go, in flash only
+static void stackDropsOthers(const Addr &at, const Addr &phone) {
+  if (!NEW) return;
+  for (const Addr &a : bonds("LE_KEY_PID")) {
+    if (a.bytes() != at.bytes() && (*section(a.text()))["LE_KEY_PID"].substr(17) == phone.bytes()) stackDeletesLe(a);
+  }
+}
+static void stackLoads() { for (auto &s : gStore) intoMemory(s.second); }
+static void stackStarts() {  // the first in the list stays, then the keys are loaded
+  for (const Addr &a : bonds("LE_KEY_PID")) {
+    if (section(a.text()) && section(a.text())->count("LE_KEY_PID")) stackDropsOthers(a, copyOf((const uint8_t *)(*section(a.text()))["LE_KEY_PID"].data() + 17));
+  }
+  stackLoads();
+}
 static void storeClassic(const Addr &phone, char key) {
   put(phone.text(), "LinkKey", std::string(16, key));
   put(phone.text(), "LinkKeyType", "8");
@@ -193,6 +233,7 @@ static void connects(const Addr &a) {
   p.connect.conn_id = ++gConn;
   memcpy(p.connect.remote_bda, a.b, 6);
   gUp.push_back(gConn);
+  toFront(a);
   pairsvc::gattsEvent(ESP_GATTS_CONNECT_EVT, 1, &p);
 }
 static void allLeave() {
@@ -230,6 +271,7 @@ static void pairs(const Addr &at, const Addr &phone, char k) {  // the rest, aft
   e.ble_security.ble_key.key_type = ESP_LE_KEY_PENC;
   pairsvc::gapEvent(ESP_GAP_BLE_KEY_EVT, &e);
   if (offeredKey()) storeClassic(phone, k);
+  stackDropsOthers(at, phone);
   storeLe(at, phone, k);
   gMemory[phone.bytes()] = std::string(28, k);
   result(at, true);
@@ -263,7 +305,7 @@ static void begin(const char *name) {  // a badge that knows A, with both keys
   turns();
   storeLe(A1, A, '1');
   storeClassic(A, '1');
-  btc_storage_load_bonded_ble_devices();
+  stackLoads();
   gLog.clear();
   gFlushes = gLoads = gCloses = 0;
 }
@@ -274,8 +316,8 @@ static void start() {
   storeLe(B1, B, 'b');
   storeLe(A2, A, '2');
   storeClassic(A1, 'c');  // somebody's Classic bond in the same section
-  btc_storage_load_bonded_ble_devices();
-  CHECK(memory(A) == '1', "the oldest keys count (F13)");
+  stackStarts();
+  CHECK(memory(A) == (NEW ? '2' : '1'), "4.4.5: the oldest keys count (F13); 4.4.7 has removed that bond");
   pairsvc::startForget(gNow);
   const Store before = gStore;
   pairsvc::bondLoop(gNow, false);
@@ -284,7 +326,7 @@ static void start() {
   gStore = before;
   pairsvc::bondLoop(gNow += 1000, false);
   CHECK(le(A2) == '2' && le(A1) == '-' && le(B1) == 'b' && classic(A1) == 'c' && memory(A) == '2', "the newest stays, in flash and in memory");
-  CHECK(section(A1.text())->size() == 2 && gFlushes == 1, "nothing of the LE bond is left, and Classic is whole");
+  CHECK(section(A1.text())->size() == 2 && gFlushes == (NEW ? 0 : 1), "nothing of the LE bond is left, and Classic is whole");
 }
 
 static void pairsAgain() {
@@ -376,9 +418,9 @@ static void oneEach() {
   turns(5000, true);
   CHECK(gStore == before && gFlushes == 0 && gLoads == 0, "not during an update");
   turns();
-  CHECK(le(A1) == '-' && le(A2) == '2' && le(B1) == 'b' && memory(A) == '2' && gFlushes == 1 && gCloses == 0, "afterwards, with one write");
+  CHECK(le(A1) == '-' && le(A2) == '2' && le(B1) == 'b' && memory(A) == '2' && gFlushes == (NEW ? 0 : 1) && gCloses == 0, "afterwards, with one write");
   turns(5000);
-  CHECK(gFlushes == 1 && gLoads == 1, "and once");
+  CHECK(gFlushes == (NEW ? 0 : 1) && gLoads == 1, "and once");
 
   begin("KV27 paired again at the older address");
   connects(A2); asks(A2, true); pairs(A2, A, '2'); allLeave();
@@ -422,7 +464,7 @@ static void reload() {
 
 static void pairsAtA1() { connects(A1); asks(A1, true); pairs(A1, A, '9'); }
 static void asksAtA1() { connects(A1); asks(A1, true); }
-static void storesAtA1() { asksAtA1(); storeLe(A1, A, '9'); gMemory[A.bytes()] = "9"; }  // the stack stores the bond before it reports the pairing
+static void storesAtA1() { asksAtA1(); stackDropsOthers(A1, A); storeLe(A1, A, '9'); gMemory[A.bytes()] = "9"; }  // the stack stores the bond before it reports the pairing
 static void races() {
   void (*const what[3])() = { pairsAtA1, asksAtA1, storesAtA1 };
   int ran[3] = {};
@@ -447,6 +489,37 @@ static void races() {
   CHECK(ran[0] >= 3 && ran[1] >= 3 && ran[2] >= 3, "really in the middle");
 }
 
+static void lastConnectedFirst() {  // KV31
+  if (!NEW) return;
+  begin("KV31 the older of two bonds is first in the list");
+  storeLe(A2, A, '2');                                 // the newer one, but nobody saw the pairing
+  connects(A1); allLeave();
+  CHECK(gStore.front().first == A1.text(), "the older one is in front");
+  connects(B1); asks(B1, true); pairs(B1, B, 'b'); allLeave();
+  turns();
+  CHECK(le(A1) == '1' && le(A2) == '2' && le(B1) == 'b' && gFlushes == 0, "nothing goes because of its place");
+
+  begin("KV31 a pairing that was seen counts, not the place");
+  connects(A2); asks(A2, true); pairs(A2, A, '2');
+  storeLe(A1, A, '1');                                 // as if the stack had left the older one
+  allLeave();
+  connects(A1); allLeave();
+  turns();
+  CHECK(le(A2) == '2' && le(A1) == '-' && memory(A) == '2', "the bond just made stays");
+
+  begin("KV31 nothing to remove, and an older key in memory");
+  storeClassic(C, 'c');                                // no LE in it: not loaded (the fake checks)
+  put(B.text(), "DevType", "1");                       // nor here
+  put("Adapter", "DevType", "2");                      // nor what is not a phone
+  connects(A1); asks(A1, true); pairs(A1, A, '3');
+  gMemory[A.bytes()] = "1";
+  turns(5000);
+  CHECK(gLoads == 0, "not while the link is up");
+  allLeave();
+  turns(5000);
+  CHECK(gLoads == 1 && memory(A) == '3', "loaded once, the new key");
+}
+
 int main() {
   static BLEService service;
   pairsvc::takeOverClassicEvents(NULL);
@@ -459,6 +532,7 @@ int main() {
   manyBonds();
   reload();
   races();
+  lastConnectedFirst();
   printf("%d passed, %d failed\n", gPassed, gFailed);
   return gFailed != 0;
 }

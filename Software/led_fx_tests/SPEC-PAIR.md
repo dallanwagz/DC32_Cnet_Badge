@@ -109,6 +109,13 @@ A phone that forgot the badge must be able to pair again, with the audio key, wh
   asked, whether or not other addresses have a link: the stack uses one address for the request and for its result (`pairing_bda`).
 - K45 (2026-12-26) "Forget all phones" can also be started on the badge itself: Rwd and Mute held together for 10 s (SPEC-PADS PF). It is K6 and K24 unchanged: the note in flash first, then the links, then the bonds. Both ways check for an
   update and start under the OTA Gate (K32). It is meant for a phone that cannot get an encrypted link, which 0x02 needs.
+- K47 (TEST CORE ONLY: applies when the firmware is built with ESP-IDF 4.4.7 or later, core 2.0.17. Releases use 2.0.12, where nothing changes.) The stack handles bonds differently there. Read in its source:
+  it removes the older LE bonds of a phone itself, at the start and just before it stores a new pairing, but only in flash; it moves the entry of a known phone to the front when that phone connects, so the list is no longer
+  "newest first" but "last connected first"; and the function that loads the LE keys (K36, K40) is gone. Hence:
+  1. **The place in the list removes nothing.** K36 removes a bond only when a later pairing of the same phone was seen to complete since the start. Of two bonds without such a pairing both stay.
+  2. The LE keys are loaded entry by entry, under the lock of the bond store: every entry with an address for a name and a device type that includes LE. Classic keys are not loaded again.
+  3. They are loaded after every LE pairing that completed, also when K36 removed nothing. K43 applies: only when no LE link is up and no update runs.
+  *Limit:* the stack's own clean-up at the start goes by the place in the list. It finds something only when two bonds of one phone are left over from 2.0.12, and then the list is still in the order of 2.0.12.
 
 ## Protocol
 
@@ -255,6 +262,8 @@ A phone that forgot the badge must be able to pair again, with the audio key, wh
   new; a stranger = the bonds of the other phone untouched. KV27 not while a link is up or an update runs, then one write. KV28 K40: not loaded while a link is up or an update runs; a phone
   that connects during the load and is reported before the load call returns = loaded once more after it has gone. KV29 a pairing that begins, stores its bond or ends in every gap of loop() = its bond stays.
   KV30 a late result of a phone whose link is gone, or a second request = the running pairing goes on.
+- KV31 K47: `test_bonds.cpp` runs a second time as ESP-IDF 4.4.7, on a stack that behaves as K47 says. All of KV25 to KV30 holds. Two bonds of phone A, the older one moved to the front by connecting, then phone B pairs: both bonds of A stay.
+  A pairs at A2 and the older A1 is moved to the front: A2 stays. A pairing that leaves K36 nothing to remove = the keys are loaded once, after the link has gone, and the new key is in memory. An entry without LE = not loaded.
 
 ## Review (2026-12-22, Gemma 4 31B through `harness`; GPT-6 was out of credit and Gemini out of quota)
 

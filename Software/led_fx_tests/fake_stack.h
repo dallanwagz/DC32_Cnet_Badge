@@ -6,6 +6,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef FAKE_IDF_PATCH
+#define FAKE_IDF_PATCH 5
+#endif
+#define ESP_IDF_VERSION_VAL(major, minor, patch) ((major << 16) | (minor << 8) | (patch))
+#define ESP_IDF_VERSION ESP_IDF_VERSION_VAL(4, 4, FAKE_IDF_PATCH)
 #define RTC_NOINIT_ATTR
 uint32_t millis();
 struct FakeSerial {
